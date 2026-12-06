@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.database.session import get_db
-from app.core.dependencies import get_current_user, check_project_access, require_role
+from app.core.dependencies import get_current_user, check_project_access, require_role, is_demo_account
 from app.models.all_models import (
     Project, ProjectMembership, Document, Task, Risk, User, UserRole, AuditLog
 )
@@ -17,8 +17,15 @@ def list_projects(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    if current_user.role == UserRole.ADMIN.value:
+    if current_user.role == UserRole.ADMIN.value and not is_demo_account(current_user):
         projects = db.query(Project).all()
+    elif is_demo_account(current_user):
+        member_proj_ids = [
+            m.project_id for m in db.query(ProjectMembership).filter(ProjectMembership.user_id == current_user.id).all()
+        ]
+        projects = db.query(Project).filter(
+            (Project.owner_id == current_user.id) | (Project.id.in_(member_proj_ids)) | (Project.is_demo == True)
+        ).all()
     else:
         # Projects owned or memberships
         member_proj_ids = [
@@ -218,6 +225,15 @@ def get_global_audit_logs(
 ):
     """Retrieve global system audit logs with pagination (Admin only)."""
     query = db.query(AuditLog)
+    if is_demo_account(current_user):
+        demo_or_owned_ids = [
+            p.id for p in db.query(Project).filter(
+                (Project.owner_id == current_user.id) | (Project.is_demo == True)
+            ).all()
+        ]
+        query = query.filter(
+            (AuditLog.user_id == current_user.id) | (AuditLog.project_id.in_(demo_or_owned_ids))
+        )
     if action:
         query = query.filter(AuditLog.action == action)
     total = query.count()

@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     AI_MODEL: str = "gemini-1.5-flash"
     EMBEDDING_MODEL: str = "all-MiniLM-L6-v2"
     LOW_MEMORY_MODE: bool = False  # Set true on <=512MB RAM plans to avoid PyTorch OOM
+    AUTO_SEED_DEMO: bool = True    # Background-seeds baseline demo account/project when DB is empty
 
     # Vector Store Configuration (chroma | qdrant)
     VECTOR_STORE_PROVIDER: str = "chroma"
@@ -100,7 +101,11 @@ class Settings(BaseSettings):
             if "VECTOR_STORE_PROVIDER" not in os.environ:
                 self.VECTOR_STORE_PROVIDER = "qdrant"
 
-        # 4. Populate trusted cloud deployment origins BEFORE CORSMiddleware binds
+        # 4. Protect Render Free Tier (512 MB RAM) from PyTorch OOM unless explicitly overridden
+        if os.environ.get("RENDER", "").lower() == "true" and "LOW_MEMORY_MODE" not in os.environ:
+            self.LOW_MEMORY_MODE = True
+
+        # 5. Populate trusted cloud deployment origins BEFORE CORSMiddleware binds
         if isinstance(self.CORS_ORIGINS, str):
             self.CORS_ORIGINS = [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
 

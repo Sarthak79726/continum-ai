@@ -5,7 +5,8 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from app.main import app
+from app.main import app, ensure_demo_admin_user
+from app.database.session import Base, engine
 from app.core.security import get_password_hash, verify_password, create_access_token
 from app.services.document_processor.cleaner import clean_text
 from app.services.document_processor.chunker import chunk_document_pages
@@ -13,6 +14,8 @@ from app.services.document_processor.pipeline import process_document_file
 from app.services.sample_data.generator import generate_sample_files_on_disk
 from app.services.handover_generator.pdf_exporter import generate_handover_pdf
 
+Base.metadata.create_all(bind=engine)
+ensure_demo_admin_user()
 client = TestClient(app)
 
 def test_cleaner_and_chunker():
@@ -76,7 +79,7 @@ def test_auth_workflow():
     reg_resp = client.post("/api/auth/register", json={
         "name": "Alex Tester",
         "email": random_email,
-        "password": "securepassword123",
+        "password": "SecurePassword123!",
         "role": "TEAM_MEMBER"
     })
     assert reg_resp.status_code == 201

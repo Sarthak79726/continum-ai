@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 from app.database.session import get_db
-from app.core.dependencies import get_current_user
+from app.core.dependencies import get_current_user, is_demo_account
 from app.models.all_models import HandoverReport, Project, User, UserRole
 from app.schemas.all_schemas import HandoverResponse, ReviewResponse
 
@@ -14,8 +14,12 @@ def list_review_center_reports(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ) -> Dict[str, Any]:
-    if current_user.role == UserRole.ADMIN.value:
+    if current_user.role == UserRole.ADMIN.value and not is_demo_account(current_user):
         reports = db.query(HandoverReport).order_by(HandoverReport.updated_at.desc()).all()
+    elif is_demo_account(current_user):
+        reports = db.query(HandoverReport).join(Project).filter(
+            (Project.owner_id == current_user.id) | (Project.is_demo == True)
+        ).order_by(HandoverReport.updated_at.desc()).all()
     else:
         # Projects user owns or is manager of
         reports = db.query(HandoverReport).join(Project).filter(

@@ -252,7 +252,7 @@ class AskProjectAIService:
 
         # 7. Semantic RAG fallback over document chunks
         else:
-            chunks = vector_store.search(project_id=project_id, query_text=question, n_results=3)
+            chunks = vector_store.search(project_id=project_id, query=question, n_results=3)
             if chunks:
                 combined_quotes = "\n\n".join([f"Quote from Document: \"{c['text']}\"" for c in chunks])
                 answer = (

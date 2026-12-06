@@ -7,6 +7,12 @@ from app.database.session import get_db
 from app.core.security import decode_access_token
 from app.models.all_models import User, Project, ProjectMembership, UserRole, AuditLog
 
+DEMO_ACCOUNT_EMAILS = {"demo@continuum.ai"}
+
+def is_demo_account(user: Optional[User]) -> bool:
+    """Identifies shared demonstration accounts that must remain isolated from private user projects."""
+    return bool(user and (user.email or "").strip().lower() in DEMO_ACCOUNT_EMAILS)
+
 security_scheme = HTTPBearer(auto_error=False)
 
 def get_current_user(
@@ -107,8 +113,27 @@ def check_project_access(
             detail=f"Project {project_id} not found."
         )
     
-    # Global admin has full access across all projects
+    # Global admin has full access across all projects, EXCEPT shared demo accounts
+    # which must never read or modify private projects owned by other real users.
     if user.role == UserRole.ADMIN.value:
+        if is_demo_account(user) and project.owner_id != user.id and not project.is_demo:
+            membership = db.query(ProjectMembership).filter(
+                ProjectMembership.project_id == project_id,
+                ProjectMembership.user_id == user.id
+            ).first()
+            if not membership:
+                audit = AuditLog(
+                    user_id=user.id,
+                    project_id=project_id,
+                    action="ACCESS_DENIED_DEMO_ISOLATION",
+                    details="Demo account attempted access to a non-demo private project."
+                )
+                db.add(audit)
+                db.commit()
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Access denied: Demo accounts cannot access private user projects."
+                )
         return project
 
     # Project owner has PROJECT_MANAGER privileges for this project

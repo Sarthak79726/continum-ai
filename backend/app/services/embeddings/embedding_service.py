@@ -70,19 +70,27 @@ class ContinuumEmbeddingFunction(chromadb.EmbeddingFunction[Documents]):
             return [x / norm for x in vec]
         return vec
 
-    def __call__(self, input: Documents) -> Embeddings:
+    def embed_texts(self, input: Documents) -> List[List[float]]:
+        """
+        Generates pure JSON-serializable Python float lists of length self.dimension.
+        Safe for direct REST serialization (e.g. Qdrant) without ChromaDB ndarray wrapping.
+        """
+        texts = list(input)
         model = self._get_model()
         if model is not None:
             try:
-                vectors = model.encode(list(input), normalize_embeddings=True)
-                return [v.tolist() for v in vectors]
+                vectors = model.encode(texts, normalize_embeddings=True)
+                return [[float(x) for x in v.tolist()] for v in vectors]
             except Exception as e:
                 print(f"[EmbeddingService Inference Error] {e}. Using local fallback.")
 
-        embeddings: List[List[float]] = []
-        for doc in input:
-            embeddings.append(self._generate_fallback_vector(doc))
-        return embeddings
+        return [
+            [float(x) for x in self._generate_fallback_vector(doc)]
+            for doc in texts
+        ]
+
+    def __call__(self, input: Documents) -> Embeddings:
+        return self.embed_texts(input)
 
 def get_embedding_function() -> ContinuumEmbeddingFunction:
     return ContinuumEmbeddingFunction()

@@ -127,6 +127,13 @@ class ChromaVectorStore:
         except Exception:
             pass
 
+    def health_check(self):
+        try:
+            self.client.heartbeat()
+            return True, "connected"
+        except Exception as exc:
+            return False, type(exc).__name__
+
 def get_vector_store():
     """Returns Qdrant Cloud store when configured, otherwise persistent/HTTP ChromaDB."""
     if settings.VECTOR_STORE_PROVIDER.lower().strip() == "qdrant" and settings.QDRANT_URL.strip():

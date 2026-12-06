@@ -1,17 +1,18 @@
 import logging
+import os
+import threading
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.responses import Response
+from fastapi.responses import JSONResponse, FileResponse
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
-from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.database.session import engine, Base, SessionLocal
 from app.core.security import get_password_hash
 from app.models.all_models import User, UserRole, Project
+from app.services.vector_store.chroma_service import vector_store
 
 # Import API Routers
 from app.api.auth import router as auth_router
@@ -33,12 +34,24 @@ from app.api.sources import router as sources_router
 from app.api.conflicts import router as conflicts_router
 from app.api.ask_ai import router as ask_ai_router
 
-logger = logging.getLogger("continuum.security")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logger = logging.getLogger("continuum.startup")
 
-# Initialize DB tables and seed default admin
-Base.metadata.create_all(bind=engine)
+_seed_lock = threading.Lock()
+_startup_state = {
+    "security": "pending",
+    "schema": "pending",
+    "demo_admin": "pending",
+    "background_seed": "pending",
+}
 
-def seed_default_admin():
+
+def ensure_demo_admin_user() -> None:
+    """Fast, idempotent single-row check ensuring demo@continuum.ai exists when AUTO_SEED_DEMO is enabled."""
+    if not settings.AUTO_SEED_DEMO:
+        _startup_state["demo_admin"] = "disabled"
+        return
+
     db = SessionLocal()
     try:
         admin_user = db.query(User).filter(User.email == "demo@continuum.ai").first()
@@ -48,38 +61,92 @@ def seed_default_admin():
                 email="demo@continuum.ai",
                 password_hash=get_password_hash("password123"),
                 role=UserRole.ADMIN.value,
-                is_active=True
+                is_active=True,
             )
             db.add(admin_user)
             db.commit()
-            db.refresh(admin_user)
-
-        # Ensure demo project exists for evaluation
-        if db.query(Project).count() == 0:
-            try:
-                from app.services.sample_data.generator import load_sample_dataset
-                logger.info("Initializing baseline demonstration project for evaluation...")
-                load_sample_dataset(db, admin_user)
-                logger.info("Baseline demonstration project initialized successfully.")
-            except Exception as e:
-                logger.warning(f"Demo project auto-seed notice: {e}")
-    except Exception as ex:
-        logger.warning(f"Database bootstrap notice: {ex}")
+        _startup_state["demo_admin"] = "ready"
+    except Exception as exc:
+        _startup_state["demo_admin"] = f"error:{type(exc).__name__}"
+        logger.warning(f"Demo user bootstrap notice: {type(exc).__name__}")
     finally:
         db.close()
 
-seed_default_admin()
+
+def _run_background_demo_seed() -> None:
+    """
+    Runs non-essential sample project ingestion and vector indexing in a background thread
+    AFTER Uvicorn binds the listening port, preventing cloud port-scan timeouts.
+    """
+    if not settings.AUTO_SEED_DEMO:
+        _startup_state["background_seed"] = "disabled"
+        return
+
+    if not _seed_lock.acquire(blocking=False):
+        return
+
+    db = SessionLocal()
+    try:
+        _startup_state["background_seed"] = "running"
+        if db.query(Project).count() > 0:
+            _startup_state["background_seed"] = "skipped_existing_data"
+            logger.info("[Background Seed] Existing projects found; preserving database state.")
+            return
+
+        admin_user = db.query(User).filter(User.email == "demo@continuum.ai").first()
+        if not admin_user:
+            ensure_demo_admin_user()
+            admin_user = db.query(User).filter(User.email == "demo@continuum.ai").first()
+
+        if admin_user:
+            from app.services.sample_data.generator import load_sample_dataset
+            logger.info("[Background Seed] Initializing Smart Campus demonstration project...")
+            load_sample_dataset(db, admin_user)
+            _startup_state["background_seed"] = "completed"
+            logger.info("[Background Seed] Smart Campus demonstration project initialized.")
+        else:
+            _startup_state["background_seed"] = "skipped_no_demo_user"
+    except Exception as exc:
+        _startup_state["background_seed"] = f"error:{type(exc).__name__}"
+        logger.warning(f"[Background Seed] Failed safely: {type(exc).__name__}: {exc}")
+    finally:
+        db.close()
+        _seed_lock.release()
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    logger.info("[Startup 1/4] Validating environment and security configuration...")
     settings.validate_production_security()
+    _startup_state["security"] = "ready"
+
+    logger.info("[Startup 2/4] Ensuring database schema tables...")
+    try:
+        Base.metadata.create_all(bind=engine)
+        _startup_state["schema"] = "ready"
+    except Exception as exc:
+        _startup_state["schema"] = f"error:{type(exc).__name__}"
+        logger.error(f"[Startup 2/4] Database schema verification error: {type(exc).__name__}")
+
+    logger.info("[Startup 3/4] Ensuring demo evaluator account (non-blocking)...")
+    ensure_demo_admin_user()
+
+    logger.info("[Startup 4/4] Scheduling background demo dataset bootstrap...")
+    if settings.AUTO_SEED_DEMO:
+        seed_thread = threading.Thread(target=_run_background_demo_seed, name="continuum-demo-seed", daemon=True)
+        seed_thread.start()
+    else:
+        _startup_state["background_seed"] = "disabled"
+
+    logger.info("[Startup Complete] FastAPI ready; Uvicorn binding port...")
     yield
+
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
     version=settings.VERSION,
     description="Intelligent Knowledge Handover & Project Continuity Platform",
-    lifespan=lifespan
+    lifespan=lifespan,
 )
 
 # Security Headers Pure ASGI Middleware
@@ -88,8 +155,9 @@ SECURITY_HEADERS = [
     (b"x-frame-options", b"DENY"),
     (b"x-xss-protection", b"1; mode=block"),
     (b"referrer-policy", b"strict-origin-when-cross-origin"),
-    (b"content-security-policy", b"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' http: https:;")
+    (b"content-security-policy", b"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' http: https:;"),
 ]
+
 
 class SecurityHeadersMiddleware:
     def __init__(self, app):
@@ -109,6 +177,7 @@ class SecurityHeadersMiddleware:
 
         await self.app(scope, receive, send_wrapper)
 
+
 app.add_middleware(SecurityHeadersMiddleware)
 
 # CORS Configuration with strict origin allowlist
@@ -121,9 +190,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
-    logger.exception(f"Unhandled exception on {request.method} {request.url.path}: {exc}")
+    logger.exception(f"Unhandled exception on {request.method} {request.url.path}: {type(exc).__name__}")
     if settings.ENVIRONMENT.lower() in ["production", "staging"]:
         return JSONResponse(
             status_code=500,
@@ -133,6 +203,7 @@ async def global_exception_handler(request: Request, exc: Exception):
         status_code=500,
         content={"detail": str(exc)}
     )
+
 
 # Mount Routes under /api
 app.include_router(auth_router, prefix=settings.API_V1_STR)
@@ -154,30 +225,75 @@ app.include_router(sources_router, prefix=settings.API_V1_STR)
 app.include_router(conflicts_router, prefix=settings.API_V1_STR)
 app.include_router(ask_ai_router, prefix=settings.API_V1_STR)
 
-@app.get("/api/health")
-@app.get("/health")
-def health_check():
-    db_status = "connected"
-    try:
-        with engine.connect() as conn:
-            conn.execute(text("SELECT 1"))
-    except Exception as exc:
-        db_status = f"error: {type(exc).__name__}"
 
+@app.get("/api/health/live")
+@app.get("/health")
+def liveness_check():
+    """Lightweight process liveness probe (does not query external dependencies)."""
     return {
-        "status": "healthy" if db_status == "connected" else "degraded",
+        "status": "alive",
         "service": settings.PROJECT_NAME,
         "version": settings.VERSION,
         "environment": settings.ENVIRONMENT,
-        "database": db_status,
-        "vector_store": settings.VECTOR_STORE_PROVIDER,
+        "startup": dict(_startup_state),
     }
 
-# Serve frontend static assets if built in container
-import os
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
 
+@app.get("/api/health")
+@app.get("/api/health/ready")
+def readiness_health_check():
+    """
+    Readiness and dependency health check.
+    Returns HTTP 200 only when critical dependencies (database and configured vector store) are reachable.
+    Returns HTTP 503 if any critical dependency is unavailable.
+    """
+    db_backend = "postgresql" if settings.DATABASE_URL.startswith("postgresql") else "sqlite"
+    db_ready = False
+    db_detail = "unknown"
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        db_ready = True
+        db_detail = "connected"
+    except Exception as exc:
+        db_detail = f"unavailable:{type(exc).__name__}"
+
+    vector_provider = settings.VECTOR_STORE_PROVIDER.lower().strip()
+    vector_ready, vector_detail = vector_store.health_check()
+
+    # Database is always critical; Qdrant is critical when explicitly selected & configured
+    is_qdrant_configured = vector_provider == "qdrant" and bool(settings.QDRANT_URL.strip())
+    all_ready = db_ready and (vector_ready if is_qdrant_configured or vector_provider == "chroma" else True)
+
+    payload = {
+        "status": "healthy" if all_ready else "unhealthy",
+        "liveness": "alive",
+        "readiness": "ready" if all_ready else "not_ready",
+        "service": settings.PROJECT_NAME,
+        "version": settings.VERSION,
+        "environment": settings.ENVIRONMENT,
+        "low_memory_mode": settings.LOW_MEMORY_MODE,
+        "dependencies": {
+            "database": {
+                "status": "ready" if db_ready else "unavailable",
+                "backend": db_backend,
+                "detail": db_detail,
+            },
+            "vector_store": {
+                "status": "ready" if vector_ready else "unavailable",
+                "provider": vector_provider,
+                "detail": vector_detail,
+            },
+        },
+        "startup": dict(_startup_state),
+    }
+
+    if not all_ready:
+        return JSONResponse(status_code=503, content=payload)
+    return payload
+
+
+# Serve frontend static assets if built in container
 frontend_dist = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../frontend/dist"))
 if os.path.exists(frontend_dist):
     assets_dir = os.path.join(frontend_dist, "assets")
@@ -200,5 +316,6 @@ else:
             "version": settings.VERSION,
             "status": "running",
             "health": "/api/health",
-            "docs": "/docs"
+            "liveness": "/api/health/live",
+            "docs": "/docs",
         }

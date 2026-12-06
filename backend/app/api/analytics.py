@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 from app.database.session import get_db
-from app.core.dependencies import get_current_user
+from app.core.dependencies import get_current_user, is_demo_account
 from app.models.all_models import (
     Project, Document, Task, Risk, HandoverReport, AuditLog, User, UserRole, ProjectMembership
 )
@@ -16,8 +16,16 @@ def get_dashboard_analytics(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    if current_user.role == UserRole.ADMIN.value:
+    if current_user.role == UserRole.ADMIN.value and not is_demo_account(current_user):
         projects = db.query(Project).all()
+        proj_ids = [p.id for p in projects]
+    elif is_demo_account(current_user):
+        member_proj_ids = [
+            m.project_id for m in db.query(ProjectMembership).filter(ProjectMembership.user_id == current_user.id).all()
+        ]
+        projects = db.query(Project).filter(
+            (Project.owner_id == current_user.id) | (Project.id.in_(member_proj_ids)) | (Project.is_demo == True)
+        ).all()
         proj_ids = [p.id for p in projects]
     else:
         member_proj_ids = [
