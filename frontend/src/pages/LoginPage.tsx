@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
+import { API_BASE_URL } from '../services/api';
 import { Eye, EyeOff, Lock, Mail, User, Sparkles, ArrowRight, AlertCircle, CheckCircle2, RefreshCw } from 'lucide-react';
 
 export const LoginPage: React.FC = () => {
@@ -18,10 +19,14 @@ export const LoginPage: React.FC = () => {
   const [password, setPassword] = useState('');
   const [role, setRole] = useState('TEAM_MEMBER');
 
+  const isLocalHost =
+    typeof window !== 'undefined' &&
+    (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
+
   const checkBackend = async () => {
     setBackendStatus('checking');
     try {
-      const res = await fetch('/api/health');
+      const res = await fetch(`${API_BASE_URL}/health`);
       if (res.ok) {
         setBackendStatus('online');
       } else {
@@ -53,7 +58,9 @@ export const LoginPage: React.FC = () => {
       err.response?.status === 504 ||
       (typeof err.response?.data === 'string' && err.response.data.includes('ECONNREFUSED'))
     ) {
-      return 'Backend API is offline or unreachable at http://127.0.0.1:8000. Please launch the backend server using start.bat or terminal.';
+      return isLocalHost
+        ? 'Backend API is offline or unreachable at http://127.0.0.1:8000. Please launch the backend server using start.bat or terminal.'
+        : 'Backend API is currently unreachable or waking up from cold start. Please retry in a few seconds or verify VITE_API_BASE_URL.';
     }
     return err.message || 'Authentication failed. Please verify your credentials.';
   };
@@ -117,13 +124,13 @@ export const LoginPage: React.FC = () => {
           {backendStatus === 'online' && (
             <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 shadow-xs">
               <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-              Backend Connected (Port 8000)
+              {isLocalHost ? 'Backend Connected (Port 8000)' : 'Backend API Connected'}
             </span>
           )}
           {backendStatus === 'offline' && (
             <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium bg-amber-500/10 text-amber-300 border border-amber-500/20 shadow-xs">
               <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
-              Backend Offline (Port 8000)
+              {isLocalHost ? 'Backend Offline (Port 8000)' : 'Backend API Unreachable'}
               <button
                 type="button"
                 onClick={checkBackend}
@@ -150,14 +157,22 @@ export const LoginPage: React.FC = () => {
           <div className="mb-5 p-3.5 bg-amber-500/10 border border-amber-500/30 rounded-xl text-amber-200 text-xs space-y-2">
             <div className="flex items-center gap-2 font-semibold text-amber-300">
               <AlertCircle className="w-4 h-4 shrink-0 text-amber-400" />
-              <span>Backend Server is Not Running</span>
+              <span>{isLocalHost ? 'Backend Server is Not Running' : 'Backend Service Unreachable'}</span>
             </div>
-            <p className="text-[11px] text-amber-200/90 leading-relaxed">
-              Login requires the FastAPI backend on port 8000. Launch it with <strong className="text-white">start.bat</strong> or run in your terminal:
-            </p>
-            <div className="bg-slate-950 p-2 rounded text-[11px] font-mono text-teal-300 select-all border border-slate-800 break-all">
-              python -m uvicorn app.main:app --app-dir ./backend --reload --port 8000
-            </div>
+            {isLocalHost ? (
+              <>
+                <p className="text-[11px] text-amber-200/90 leading-relaxed">
+                  Login requires the FastAPI backend on port 8000. Launch it with <strong className="text-white">start.bat</strong> or run in your terminal:
+                </p>
+                <div className="bg-slate-950 p-2 rounded text-[11px] font-mono text-teal-300 select-all border border-slate-800 break-all">
+                  python -m uvicorn app.main:app --app-dir ./backend --reload --port 8000
+                </div>
+              </>
+            ) : (
+              <p className="text-[11px] text-amber-200/90 leading-relaxed">
+                Unable to reach the backend API at <code className="text-teal-300">{API_BASE_URL}</code>. If running on Render free tier, the service may be waking up (30–50s) — click the refresh icon above to retry.
+              </p>
+            )}
           </div>
         )}
 

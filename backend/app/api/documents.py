@@ -277,8 +277,14 @@ def download_document(
     check_project_access(doc.project_id, current_user, db)
 
     canonical_upload_root = os.path.abspath(settings.UPLOAD_DIRECTORY)
+    canonical_sample_root = os.path.abspath("./data/sample_documents")
     canonical_file_path = os.path.abspath(doc.storage_path)
-    if not canonical_file_path.startswith(canonical_upload_root):
+    allowed_roots = [canonical_upload_root, canonical_sample_root]
+    is_allowed = any(
+        os.path.commonpath([root, canonical_file_path]) == root
+        for root in allowed_roots
+    )
+    if not is_allowed:
         raise HTTPException(status_code=403, detail="Access to file path is forbidden.")
 
     if not os.path.exists(doc.storage_path):
@@ -320,7 +326,7 @@ def delete_document(
     # Delete local file if exists within canonical upload root
     canonical_upload_root = os.path.abspath(settings.UPLOAD_DIRECTORY)
     canonical_file_path = os.path.abspath(doc.storage_path)
-    if canonical_file_path.startswith(canonical_upload_root) and os.path.exists(doc.storage_path):
+    if os.path.commonpath([canonical_upload_root, canonical_file_path]) == canonical_upload_root and os.path.exists(doc.storage_path):
         try:
             os.remove(doc.storage_path)
         except Exception:

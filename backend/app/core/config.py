@@ -20,16 +20,27 @@ class Settings(BaseSettings):
     MAX_LOGIN_ATTEMPTS: int = 5
     LOCKOUT_MINUTES: int = 15
 
-    # AI Configuration
+    # AI & Embedding Configuration
     AI_PROVIDER: str = "demo"  # options: demo, gemini, openai, anthropic, groq, ollama
     AI_API_KEY: str = ""
     AI_MODEL: str = "gemini-1.5-flash"
     EMBEDDING_MODEL: str = "all-MiniLM-L6-v2"
+    LOW_MEMORY_MODE: bool = False  # Set true on <=512MB RAM plans to avoid PyTorch OOM
 
+    # Vector Store Configuration (chroma | qdrant)
+    VECTOR_STORE_PROVIDER: str = "chroma"
     CHROMA_PERSIST_DIRECTORY: str = "./chroma_data"
+    CHROMA_HOST: str = ""
+    CHROMA_PORT: int = 8000
+    CHROMA_SSL: bool = False
+    QDRANT_URL: str = ""
+    QDRANT_API_KEY: str = ""
+
     UPLOAD_DIRECTORY: str = "./uploads"
     MAX_UPLOAD_SIZE: int = 20 * 1024 * 1024  # 20 MB
 
+    FRONTEND_URL: str = ""
+    CORS_ORIGIN_REGEX: str = ""
     CORS_ORIGINS: Union[List[str], str] = [
         "http://localhost:5173",
         "http://127.0.0.1:5173",
@@ -64,6 +75,13 @@ class Settings(BaseSettings):
     }
 
     def model_post_init(self, __context):
+        # 1. Normalize PostgreSQL URLs for SQLAlchemy 2.0 + psycopg2 (Neon / Render)
+        if self.DATABASE_URL.startswith("postgres://"):
+            self.DATABASE_URL = "postgresql+psycopg2://" + self.DATABASE_URL[len("postgres://"):]
+        elif self.DATABASE_URL.startswith("postgresql://"):
+            self.DATABASE_URL = "postgresql+psycopg2://" + self.DATABASE_URL[len("postgresql://"):]
+
+        # 2. Persistent storage volume auto-configuration (Render Disk / Railway Volume)
         persistent_dir = os.environ.get("PERSISTENT_STORAGE_PATH") or os.environ.get("RAILWAY_VOLUME_MOUNT_PATH")
         if persistent_dir:
             try:
@@ -77,13 +95,40 @@ class Settings(BaseSettings):
             if self.UPLOAD_DIRECTORY == "./uploads":
                 self.UPLOAD_DIRECTORY = os.path.join(persistent_dir, "uploads").replace(os.sep, '/')
 
+        # 3. Auto-select Qdrant Cloud if QDRANT_URL is provided and provider wasn't forced to chroma
+        if self.QDRANT_URL and self.QDRANT_URL.strip() and self.VECTOR_STORE_PROVIDER.lower() != "qdrant":
+            if "VECTOR_STORE_PROVIDER" not in os.environ:
+                self.VECTOR_STORE_PROVIDER = "qdrant"
+
+        # 4. Populate trusted cloud deployment origins BEFORE CORSMiddleware binds
+        if isinstance(self.CORS_ORIGINS, str):
+            self.CORS_ORIGINS = [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
+
+        def _append_origin(origin_value: str):
+            if not origin_value:
+                return
+            normalized = origin_value.strip().rstrip("/")
+            if not normalized.startswith("http"):
+                normalized = f"https://{normalized}"
+            if normalized not in self.CORS_ORIGINS and normalized != "*":
+                self.CORS_ORIGINS.append(normalized)
+
+        if self.FRONTEND_URL:
+            for item in self.FRONTEND_URL.split(","):
+                if item.strip():
+                    _append_origin(item.strip())
+
+        render_host = os.environ.get("RENDER_EXTERNAL_HOSTNAME")
+        if render_host:
+            _append_origin(render_host)
+
+        railway_domain = os.environ.get("RAILWAY_PUBLIC_DOMAIN") or os.environ.get("RAILWAY_STATIC_URL")
+        if railway_domain:
+            _append_origin(railway_domain)
+
     def validate_production_security(self):
         """Enforces security standards in staging and production environments."""
         if self.ENVIRONMENT.lower() in ["production", "staging"]:
-            import secrets
-            import logging
-            logger = logging.getLogger("continuum.security")
-
             insecure_defaults = [
                 "continuum-ai-super-secret-key-change-in-production-2025",
                 "secret", "changeme", "password"
@@ -108,18 +153,10 @@ class Settings(BaseSettings):
                     "Specify exact allowed origins via CORS_ORIGINS environment variable."
                 )
 
-            # Automatically ensure Render and Railway domains are allowed for unified service
-            render_host = os.environ.get("RENDER_EXTERNAL_HOSTNAME")
-            if render_host:
-                render_origin = f"https://{render_host}"
-                if render_origin not in self.CORS_ORIGINS:
-                    self.CORS_ORIGINS.append(render_origin)
-
-            railway_domain = os.environ.get("RAILWAY_PUBLIC_DOMAIN") or os.environ.get("RAILWAY_STATIC_URL")
-            if railway_domain:
-                railway_origin = railway_domain if railway_domain.startswith("http") else f"https://{railway_domain}"
-                if railway_origin not in self.CORS_ORIGINS:
-                    self.CORS_ORIGINS.append(railway_origin)
+            if self.CORS_ORIGIN_REGEX.strip() in (".*", "^.*$", "*"):
+                raise RuntimeError(
+                    "CRITICAL SECURITY FAILURE: Wildcard CORS_ORIGIN_REGEX is forbidden in production."
+                )
 
 settings = Settings()
 

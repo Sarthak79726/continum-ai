@@ -1,0 +1,41 @@
+# Backend-only Production / Staging Dockerfile for Render (Frontend served by Vercel)
+FROM python:3.11-slim
+
+WORKDIR /app
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    OMP_NUM_THREADS=1 \
+    MALLOC_ARENA_MAX=2 \
+    TOKENIZERS_PARALLELISM=false \
+    PORT=8000
+
+# System libraries: libgomp1 (PyTorch/OpenMP), libpq5 (PostgreSQL), fonts (ReportLab), curl (healthcheck)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    libgomp1 \
+    libpq5 \
+    curl \
+    libfontconfig1 \
+    libfreetype6 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install CPU-only PyTorch first to avoid ~2.5 GB CUDA wheel bloat
+RUN pip install --no-cache-dir torch --extra-index-url https://download.pytorch.org/whl/cpu
+
+# Install backend Python dependencies
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Copy Alembic config, backend source, and sample documents
+COPY alembic.ini .
+COPY backend/ ./backend/
+COPY data/ ./data/
+
+# Ensure runtime storage directories exist (can be overridden by PERSISTENT_STORAGE_PATH)
+RUN mkdir -p uploads chroma_data data/sample_documents
+
+EXPOSE 8000
+
+# Run Alembic schema migrations before starting single-worker Uvicorn server on cloud $PORT
+CMD ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --app-dir ./backend --host 0.0.0.0 --port ${PORT:-8000} --workers 1"]

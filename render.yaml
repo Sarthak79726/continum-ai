@@ -1,24 +1,43 @@
 services:
-  # Backend + Frontend Unified Web Service (Docker)
+  # Continuum AI Backend API Service (Docker - Render)
+  # Paired with Vercel (Frontend), Neon (PostgreSQL), and Qdrant Cloud (Vector DB)
   - type: web
-    name: continuum-ai
+    name: continuum-ai-api
     env: docker
     plan: free
     region: oregon
-    dockerfilePath: ./Dockerfile
+    branch: main
+    autoDeploy: true
+    dockerfilePath: ./Dockerfile.backend
     healthCheckPath: /api/health
     envVars:
       - key: ENVIRONMENT
-        value: production
+        value: staging
       - key: DATABASE_URL
-        value: sqlite:///./continuum_ai.db
+        sync: false  # Set to Neon PostgreSQL URL: postgresql://user:pass@ep-xxx.neon.tech/neondb?sslmode=require
       - key: JWT_SECRET_KEY
         generateValue: true
+      - key: FRONTEND_URL
+        sync: false  # Set to Vercel URL, e.g. https://continuum-ai.vercel.app
+      - key: CORS_ORIGINS
+        sync: false  # JSON array or comma-separated list, e.g. ["https://continuum-ai.vercel.app"]
+      - key: CORS_ORIGIN_REGEX
+        sync: false  # Optional for Vercel previews, e.g. ^https://.*\.vercel\.app$
+      - key: VECTOR_STORE_PROVIDER
+        value: qdrant
+      - key: QDRANT_URL
+        sync: false  # Set to Qdrant Cloud cluster URL: https://xxx.cloud.qdrant.io:6333
+      - key: QDRANT_API_KEY
+        sync: false
+      - key: LOW_MEMORY_MODE
+        value: "true"  # Recommended for Render Free (512 MB RAM); set to "false" on >=2 GB plans
       - key: AI_PROVIDER
         value: demo
+      - key: AI_API_KEY
+        sync: false  # Optional: Gemini / OpenAI / Groq API key
+      - key: AI_MODEL
+        value: gemini-1.5-flash
       - key: CHROMA_PERSIST_DIRECTORY
         value: ./chroma_data
       - key: UPLOAD_DIRECTORY
         value: ./uploads
-
-

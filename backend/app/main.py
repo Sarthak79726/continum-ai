@@ -5,6 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -69,10 +70,16 @@ def seed_default_admin():
 
 seed_default_admin()
 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings.validate_production_security()
+    yield
+
 app = FastAPI(
     title=settings.PROJECT_NAME,
     version=settings.VERSION,
-    description="Intelligent Knowledge Handover & Project Continuity Platform"
+    description="Intelligent Knowledge Handover & Project Continuity Platform",
+    lifespan=lifespan
 )
 
 # Security Headers Pure ASGI Middleware
@@ -108,19 +115,16 @@ app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS,
+    allow_origin_regex=settings.CORS_ORIGIN_REGEX.strip() or None,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"],
     allow_headers=["*"],
 )
 
-@app.on_event("startup")
-def startup_security_checks():
-    settings.validate_production_security()
-
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     logger.exception(f"Unhandled exception on {request.method} {request.url.path}: {exc}")
-    if settings.ENVIRONMENT == "production":
+    if settings.ENVIRONMENT.lower() in ["production", "staging"]:
         return JSONResponse(
             status_code=500,
             content={"detail": "An internal server error occurred."}
@@ -153,10 +157,20 @@ app.include_router(ask_ai_router, prefix=settings.API_V1_STR)
 @app.get("/api/health")
 @app.get("/health")
 def health_check():
+    db_status = "connected"
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+    except Exception as exc:
+        db_status = f"error: {type(exc).__name__}"
+
     return {
-        "status": "healthy",
+        "status": "healthy" if db_status == "connected" else "degraded",
         "service": settings.PROJECT_NAME,
-        "version": settings.VERSION
+        "version": settings.VERSION,
+        "environment": settings.ENVIRONMENT,
+        "database": db_status,
+        "vector_store": settings.VECTOR_STORE_PROVIDER,
     }
 
 # Serve frontend static assets if built in container
@@ -173,8 +187,18 @@ if os.path.exists(frontend_dist):
     @app.get("/{full_path:path}")
     async def serve_spa(full_path: str):
         if full_path.startswith("api"):
-            return {"error": "Not Found"}
+            return JSONResponse(status_code=404, content={"detail": "API endpoint not found"})
         target_file = os.path.join(frontend_dist, full_path)
         if os.path.isfile(target_file):
             return FileResponse(target_file)
         return FileResponse(os.path.join(frontend_dist, "index.html"))
+else:
+    @app.get("/")
+    async def api_root():
+        return {
+            "service": settings.PROJECT_NAME,
+            "version": settings.VERSION,
+            "status": "running",
+            "health": "/api/health",
+            "docs": "/docs"
+        }

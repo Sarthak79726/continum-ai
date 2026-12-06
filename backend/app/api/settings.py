@@ -19,6 +19,11 @@ def get_system_settings_status(
 ) -> Dict[str, Any]:
     has_api_key = bool(settings.AI_API_KEY and len(settings.AI_API_KEY.strip()) > 5)
     
+    is_postgres = settings.DATABASE_URL.startswith("postgresql")
+    is_qdrant = settings.VECTOR_STORE_PROVIDER.lower().strip() == "qdrant" and bool(settings.QDRANT_URL.strip())
+    db_label = "PostgreSQL (Neon / SQLAlchemy)" if is_postgres else "SQLite (SQLAlchemy with PostgreSQL Parity)"
+    vector_label = "Qdrant Cloud Persistent Vector Store" if is_qdrant else "ChromaDB Persistent Store"
+
     return {
         "user": {
             "id": current_user.id,
@@ -30,15 +35,18 @@ def get_system_settings_status(
             "provider": settings.AI_PROVIDER,
             "model": settings.AI_MODEL,
             "embedding_model": settings.EMBEDDING_MODEL,
+            "low_memory_mode": settings.LOW_MEMORY_MODE,
             "is_api_key_configured": has_api_key,
-            "mode": "Live AI API" if has_api_key else "SentenceTransformers / Local Engine",
+            "mode": "Live AI API" if has_api_key else (
+                "Lightweight Vector Engine (Low-Memory Mode)" if settings.LOW_MEMORY_MODE else "SentenceTransformers / Local Engine"
+            ),
             "provider_switchable": True
         },
         "storage": {
-            "vector_store": "ChromaDB Persistent Store",
-            "vector_dir": settings.CHROMA_PERSIST_DIRECTORY if current_user.role == "ADMIN" else "[RESTRICTED]",
+            "vector_store": vector_label,
+            "vector_dir": (settings.QDRANT_URL if is_qdrant else settings.CHROMA_PERSIST_DIRECTORY) if current_user.role == "ADMIN" else "[RESTRICTED]",
             "upload_dir": settings.UPLOAD_DIRECTORY if current_user.role == "ADMIN" else "[RESTRICTED]",
-            "database": "SQLite (SQLAlchemy with PostgreSQL Parity)"
+            "database": db_label
         },
         "app_info": {
             "name": settings.PROJECT_NAME,

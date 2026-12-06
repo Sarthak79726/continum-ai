@@ -8,12 +8,26 @@ from app.services.embeddings.embedding_service import get_embedding_function
 class ChromaVectorStore:
     def __init__(self, persist_dir: Optional[str] = None):
         self.persist_dir = persist_dir or settings.CHROMA_PERSIST_DIRECTORY
-        os.makedirs(self.persist_dir, exist_ok=True)
-        self.client = chromadb.PersistentClient(
-            path=self.persist_dir,
-            settings=ChromaSettings(anonymized_telemetry=False)
-        )
+        self._client = None
         self.embedding_fn = get_embedding_function()
+
+    @property
+    def client(self):
+        if self._client is None:
+            if settings.CHROMA_HOST and settings.CHROMA_HOST.strip():
+                self._client = chromadb.HttpClient(
+                    host=settings.CHROMA_HOST.strip(),
+                    port=settings.CHROMA_PORT,
+                    ssl=settings.CHROMA_SSL,
+                    settings=ChromaSettings(anonymized_telemetry=False)
+                )
+            else:
+                os.makedirs(self.persist_dir, exist_ok=True)
+                self._client = chromadb.PersistentClient(
+                    path=self.persist_dir,
+                    settings=ChromaSettings(anonymized_telemetry=False)
+                )
+        return self._client
 
     def get_collection_name(self, project_id: int) -> str:
         return f"continuum_proj_{project_id}"
@@ -113,6 +127,13 @@ class ChromaVectorStore:
         except Exception:
             pass
 
+def get_vector_store():
+    """Returns Qdrant Cloud store when configured, otherwise persistent/HTTP ChromaDB."""
+    if settings.VECTOR_STORE_PROVIDER.lower().strip() == "qdrant" and settings.QDRANT_URL.strip():
+        from app.services.vector_store.qdrant_service import QdrantVectorStore
+        return QdrantVectorStore()
+    return ChromaVectorStore()
+
 # Global vector store instance
-vector_store = ChromaVectorStore()
+vector_store = get_vector_store()
 

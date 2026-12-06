@@ -19,8 +19,16 @@ class ContinuumEmbeddingFunction(chromadb.EmbeddingFunction[Documents]):
         self._model = None
 
     def _get_model(self):
+        if settings.LOW_MEMORY_MODE:
+            return None
         if self._model is None:
             try:
+                os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+                import torch
+                try:
+                    torch.set_num_threads(1)
+                except Exception:
+                    pass
                 from sentence_transformers import SentenceTransformer
                 # Try local cached weights first for speed & offline reliability
                 try:
