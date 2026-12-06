@@ -109,7 +109,7 @@ def _run_background_demo_seed() -> None:
             _startup_state["background_seed"] = "skipped_no_demo_user"
     except Exception as exc:
         _startup_state["background_seed"] = f"error:{type(exc).__name__}"
-        logger.warning(f"[Background Seed] Failed safely: {type(exc).__name__}: {exc}")
+        logger.warning(f"[Background Seed] Failed safely: {type(exc).__name__}")
     finally:
         db.close()
         _seed_lock.release()

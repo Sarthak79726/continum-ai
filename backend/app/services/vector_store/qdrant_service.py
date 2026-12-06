@@ -1,7 +1,9 @@
 import math
+import re
 import time
 import uuid
 from typing import List, Dict, Any, Optional, Tuple
+from urllib.parse import urlparse, urljoin
 import httpx
 import numpy as np
 from app.core.config import settings
@@ -51,6 +53,46 @@ class QdrantVectorStore:
         if self.api_key:
             headers["api-key"] = self.api_key
         return headers
+
+    def _redact_secrets(self, text: str) -> str:
+        """Masks API keys and URI credentials from diagnostic messages."""
+        if not text:
+            return ""
+        sanitized = str(text)
+        if self.api_key:
+            sanitized = sanitized.replace(self.api_key, "[REDACTED]")
+        sanitized = re.sub(r"://([^:@/\s]+):([^@/\s]+)@", "://***:***@", sanitized)
+        sanitized = re.sub(r"(?i)(api[-_]?key|bearer|authorization)\s*[:=]\s*[^\s,;\"']+", r"\1=[REDACTED]", sanitized)
+        return sanitized
+
+    def _effective_port(self, parsed) -> int:
+        if parsed.port is not None:
+            return parsed.port
+        return 443 if parsed.scheme == "https" else 80
+
+    def _is_trusted_redirect(self, current_url: str, target_url: str) -> bool:
+        """
+        Restricts redirects strictly to the configured Qdrant origin and blocks
+        HTTPS-to-HTTP protocol downgrades or cross-host credential forwarding.
+        """
+        base = urlparse(self.base_url)
+        cur = urlparse(current_url)
+        tgt = urlparse(target_url)
+
+        if tgt.scheme not in ("http", "https") or not tgt.hostname:
+            return False
+        # Forbid HTTPS -> HTTP downgrade
+        if (base.scheme == "https" or cur.scheme == "https") and tgt.scheme != "https":
+            return False
+        # Require exact same trusted hostname
+        if not base.hostname or tgt.hostname.lower() != base.hostname.lower():
+            return False
+        # Require matching port (or standard 80 -> 443 upgrade if scheme upgraded)
+        base_port = self._effective_port(base)
+        tgt_port = self._effective_port(tgt)
+        if base.scheme == "http" and tgt.scheme == "https" and base.port is None and tgt.port is None:
+            return True
+        return tgt_port == base_port
 
     def get_collection_name(self, project_id: int) -> str:
         return f"continuum_proj_{project_id}"
@@ -111,15 +153,40 @@ class QdrantVectorStore:
         return [self._normalize_vector(v) for v in raw_vectors]
 
     def _request_with_retry(self, method: str, path: str, timeout: Optional[httpx.Timeout] = None, **kwargs) -> httpx.Response:
-        """Executes a Qdrant REST request with bounded retries on transient transport/5xx errors."""
+        """
+        Executes a Qdrant REST request with strict origin-locked redirect validation
+        (never forwarding api-key across hosts or downgrading HTTPS) and bounded retries.
+        """
         last_exc: Optional[Exception] = None
-        url = f"{self.base_url}{path}"
+        initial_url = f"{self.base_url}{path}"
         req_timeout = timeout or self._timeout
         include_ct = "json" in kwargs and kwargs["json"] is not None
+
         for attempt in range(2):
             try:
-                with httpx.Client(timeout=req_timeout, follow_redirects=True) as client:
-                    res = client.request(method, url, headers=self._headers(include_content_type=include_ct), **kwargs)
+                current_url = initial_url
+                with httpx.Client(timeout=req_timeout, follow_redirects=False) as client:
+                    for _hop in range(3):
+                        res = client.request(
+                            method,
+                            current_url,
+                            headers=self._headers(include_content_type=include_ct),
+                            **kwargs,
+                        )
+                        if res.status_code in (301, 302, 303, 307, 308):
+                            location = res.headers.get("location") or res.headers.get("Location")
+                            if not location:
+                                return res
+                            next_url = urljoin(current_url, location)
+                            if not self._is_trusted_redirect(current_url, next_url):
+                                raise ValueError("Blocked untrusted or protocol-downgraded Qdrant redirect")
+                            # Do not change mutating methods across 301/302/303; only re-send on 307/308 or GET/HEAD
+                            if method.upper() not in ("GET", "HEAD") and res.status_code not in (307, 308):
+                                raise ValueError(f"Blocked unsafe {res.status_code} redirect for {method}")
+                            current_url = next_url
+                            continue
+                        break
+
                 if res.status_code in (502, 503, 504) and attempt == 0:
                     time.sleep(0.3)
                     continue
@@ -138,39 +205,60 @@ class QdrantVectorStore:
             if isinstance(body, dict):
                 status_val = body.get("status")
                 if isinstance(status_val, dict) and status_val.get("error"):
-                    return str(status_val["error"])[:160]
+                    return self._redact_secrets(str(status_val["error"]))[:160]
                 if body.get("detail"):
-                    return str(body["detail"])[:160]
+                    return self._redact_secrets(str(body["detail"]))[:160]
         except Exception:
             pass
         text_val = (res.text or "").strip().replace("\n", " ")
-        return text_val[:120] if text_val else "no body"
+        return self._redact_secrets(text_val)[:120] if text_val else "no body"
 
     def health_check(self) -> Tuple[bool, str]:
+        """
+        Non-destructive authenticated Qdrant readiness check:
+        1. Calls GET /collections and validates HTTP 200 + valid Qdrant collections JSON payload.
+        2. Never treats HTTP 404 or 403 as operational readiness.
+        3. If existing collections are returned, performs a non-destructive authenticated
+           points/count read check on the first discovered collection (no hardcoded project ID).
+        """
         if not self.base_url:
             return False, "QDRANT_URL not configured"
         health_timeout = httpx.Timeout(connect=5.0, read=8.0, write=5.0, pool=5.0)
         try:
             res = self._request_with_retry("GET", "/collections", timeout=health_timeout)
-            if res.status_code == 200:
-                return True, "connected"
-
-            # Some Qdrant Cloud keys are scoped to specific collections rather than cluster-wide /collections
-            if res.status_code == 403:
-                scoped_res = self._request_with_retry(
-                    "GET",
-                    f"/collections/{self.get_collection_name(1)}",
-                    timeout=health_timeout,
-                )
-                if scoped_res.status_code in (200, 404):
-                    return True, "connected_scoped_key"
+            if res.status_code != 200:
                 err_msg = self._extract_error_detail(res)
-                return False, f"HTTP 403 ({err_msg}; api_key_set={bool(self.api_key)})"
+                return False, f"HTTP {res.status_code} ({err_msg})"
 
-            err_msg = self._extract_error_detail(res)
-            return False, f"HTTP {res.status_code} ({err_msg})"
+            try:
+                body = res.json()
+            except Exception:
+                return False, "Invalid JSON response from Qdrant /collections"
+
+            collections = (body.get("result") or {}).get("collections")
+            if not isinstance(collections, list):
+                return False, "Unexpected /collections payload format"
+
+            # Verify collection-level read permission non-destructively on an existing discovered collection
+            existing_names = [
+                c.get("name") for c in collections
+                if isinstance(c, dict) and isinstance(c.get("name"), str) and c.get("name")
+            ]
+            target_col = next((n for n in existing_names if n.startswith("continuum_proj_")), existing_names[0] if existing_names else None)
+            if target_col:
+                count_res = self._request_with_retry(
+                    "POST",
+                    f"/collections/{target_col}/points/count",
+                    timeout=health_timeout,
+                    json={"exact": False},
+                )
+                if count_res.status_code != 200:
+                    err_msg = self._extract_error_detail(count_res)
+                    return False, f"Collection permission check HTTP {count_res.status_code} ({err_msg})"
+
+            return True, "connected"
         except Exception as exc:
-            return False, f"{type(exc).__name__}: {str(exc)[:120]}"
+            return False, self._redact_secrets(f"{type(exc).__name__}: {str(exc)[:120]}")
 
     def get_or_create_collection(self, project_id: int) -> str:
         col_name = self.get_collection_name(project_id)
@@ -196,7 +284,7 @@ class QdrantVectorStore:
                 check.raise_for_status()
             self._ensured_collections.add(col_name)
         except Exception as e:
-            print(f"[QdrantVectorStore Warning] Collection init failed for {col_name}: {e}")
+            print(f"[QdrantVectorStore Warning] Collection init failed for {col_name}: {self._redact_secrets(str(e))}")
         return col_name
 
     def add_chunks(self, project_id: int, chunks: List[Dict[str, Any]]):
@@ -234,7 +322,7 @@ class QdrantVectorStore:
             )
             res.raise_for_status()
         except Exception as e:
-            print(f"[QdrantVectorStore Warning] Upsert failed for project {project_id}: {e}")
+            print(f"[QdrantVectorStore Warning] Upsert failed for project {project_id}: {self._redact_secrets(str(e))}")
 
     def search(
         self,
@@ -273,7 +361,7 @@ class QdrantVectorStore:
             res.raise_for_status()
             data = res.json()
         except Exception as e:
-            print(f"[QdrantVectorStore Warning] Search failed for project {project_id}: {e}")
+            print(f"[QdrantVectorStore Warning] Search failed for project {project_id}: {self._redact_secrets(str(e))}")
             return []
 
         hits: List[Dict[str, Any]] = []

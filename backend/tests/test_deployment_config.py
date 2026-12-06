@@ -337,6 +337,7 @@ def test_qdrant_url_and_api_key_sanitization_and_health_headers():
     def fake_get(method, url, headers=None, **kwargs):
         captured_headers.append((method, url, dict(headers or {})))
         res = MagicMock(status_code=200)
+        res.json.return_value = {"status": "ok", "result": {"collections": []}}
         return res
 
     mock_client = MagicMock()
@@ -356,40 +357,160 @@ def test_qdrant_url_and_api_key_sanitization_and_health_headers():
     assert "Content-Type" not in hdrs
 
 
-def test_qdrant_health_check_403_scoped_vs_invalid_key():
+def test_qdrant_health_check_rejects_403_404_and_verifies_collection_permissions():
     store = QdrantVectorStore(
         url="https://cluster-abc.us-east4-0.gcp.cloud.qdrant.io:6333",
-        api_key="scoped-or-bad-key",
+        api_key="super-secret-qdrant-api-key",
     )
 
-    # Case 1: Invalid key returns 403 on both /collections and /collections/continuum_proj_1 -> False (503)
-    def fake_bad_key(method, url, headers=None, **kwargs):
-        res = MagicMock(status_code=403, text='{"status":{"error":"Invalid api-key"}}')
-        res.json.return_value = {"status": {"error": "Invalid api-key"}}
+    # Case 1: HTTP 403 must return False and redact API key from diagnostic output
+    def fake_403(method, url, headers=None, **kwargs):
+        res = MagicMock(
+            status_code=403,
+            text='{"status":{"error":"Forbidden for super-secret-qdrant-api-key"}}',
+        )
+        res.json.return_value = {
+            "status": {"error": "Forbidden for super-secret-qdrant-api-key"}
+        }
         return res
 
-    mock_client_bad = MagicMock()
-    mock_client_bad.request.side_effect = fake_bad_key
+    mock_403 = MagicMock()
+    mock_403.request.side_effect = fake_403
     with patch("app.services.vector_store.qdrant_service.httpx.Client") as client_cls:
-        client_cls.return_value.__enter__.return_value = mock_client_bad
+        client_cls.return_value.__enter__.return_value = mock_403
         ok, detail = store.health_check()
     assert ok is False
     assert "HTTP 403" in detail
-    assert "scoped-or-bad-key" not in detail
+    assert "super-secret-qdrant-api-key" not in detail
+    assert "[REDACTED]" in detail
 
-    # Case 2: Collection-scoped key returns 403 on /collections but 404/200 on /collections/continuum_proj_1 -> True
-    def fake_scoped_key(method, url, headers=None, **kwargs):
-        if url.endswith("/collections"):
-            res = MagicMock(status_code=403, text='{"status":{"error":"Forbidden"}}')
-            res.json.return_value = {"status": {"error": "Forbidden"}}
-            return res
-        return MagicMock(status_code=404, text='{"status":{"error":"Not found"}}')
-
-    mock_client_scoped = MagicMock()
-    mock_client_scoped.request.side_effect = fake_scoped_key
+    # Case 2: HTTP 404 must NEVER be treated as operational readiness
+    mock_404 = MagicMock()
+    mock_404.request.return_value = MagicMock(status_code=404, text='{"status":{"error":"Not found"}}')
     with patch("app.services.vector_store.qdrant_service.httpx.Client") as client_cls:
-        client_cls.return_value.__enter__.return_value = mock_client_scoped
+        client_cls.return_value.__enter__.return_value = mock_404
+        ok_404, detail_404 = store.health_check()
+    assert ok_404 is False
+    assert "HTTP 404" in detail_404
+
+    # Case 3: Discovered collection permission check uses non-destructive POST /points/count (no hardcoded ID)
+    calls = []
+
+    def fake_discovered_col(method, url, headers=None, **kwargs):
+        calls.append((method, url, kwargs.get("json")))
+        if method == "GET" and url.endswith("/collections"):
+            r = MagicMock(status_code=200)
+            r.json.return_value = {
+                "status": "ok",
+                "result": {"collections": [{"name": "continuum_proj_99"}]},
+            }
+            return r
+        if method == "POST" and url.endswith("/collections/continuum_proj_99/points/count"):
+            r = MagicMock(status_code=200)
+            r.json.return_value = {"status": "ok", "result": {"count": 12}}
+            return r
+        return MagicMock(status_code=403, text="Forbidden")
+
+    mock_col = MagicMock()
+    mock_col.request.side_effect = fake_discovered_col
+    with patch("app.services.vector_store.qdrant_service.httpx.Client") as client_cls:
+        client_cls.return_value.__enter__.return_value = mock_col
+        ok_col, detail_col = store.health_check()
+    assert ok_col is True
+    assert detail_col == "connected"
+    assert calls[1] == (
+        "POST",
+        "https://cluster-abc.us-east4-0.gcp.cloud.qdrant.io:6333/collections/continuum_proj_99/points/count",
+        {"exact": False},
+    )
+
+    # Case 4: If /collections returns 200 but collection points/count returns 403 -> False
+    def fake_col_denied(method, url, headers=None, **kwargs):
+        if method == "GET" and url.endswith("/collections"):
+            r = MagicMock(status_code=200)
+            r.json.return_value = {
+                "status": "ok",
+                "result": {"collections": [{"name": "continuum_proj_99"}]},
+            }
+            return r
+        r = MagicMock(status_code=403, text='{"status":{"error":"Collection read denied"}}')
+        r.json.return_value = {"status": {"error": "Collection read denied"}}
+        return r
+
+    mock_denied = MagicMock()
+    mock_denied.request.side_effect = fake_col_denied
+    with patch("app.services.vector_store.qdrant_service.httpx.Client") as client_cls:
+        client_cls.return_value.__enter__.return_value = mock_denied
+        ok_denied, detail_denied = store.health_check()
+    assert ok_denied is False
+    assert "Collection permission check HTTP 403" in detail_denied
+
+
+def test_qdrant_redirects_restricted_to_trusted_origin_and_no_https_downgrade():
+    store = QdrantVectorStore(
+        url="https://cluster-abc.us-east4-0.gcp.cloud.qdrant.io:6333",
+        api_key="super-secret-qdrant-api-key",
+    )
+
+    # 1. Cross-host redirect must be blocked (api-key never sent to evil.example.com)
+    sent_urls = []
+
+    def fake_cross_host(method, url, headers=None, **kwargs):
+        sent_urls.append(url)
+        return MagicMock(
+            status_code=302,
+            headers={"Location": "https://evil.example.com:6333/collections"},
+        )
+
+    mock_cross = MagicMock()
+    mock_cross.request.side_effect = fake_cross_host
+    with patch("app.services.vector_store.qdrant_service.httpx.Client") as client_cls:
+        client_cls.return_value.__enter__.return_value = mock_cross
         ok, detail = store.health_check()
-    assert ok is True
-    assert detail == "connected_scoped_key"
+    assert ok is False
+    assert "Blocked untrusted" in detail
+    assert sent_urls == ["https://cluster-abc.us-east4-0.gcp.cloud.qdrant.io:6333/collections"]
+
+    # 2. HTTPS -> HTTP downgrade redirect on same host must be blocked
+    downgrade_urls = []
+
+    def fake_downgrade(method, url, headers=None, **kwargs):
+        downgrade_urls.append(url)
+        return MagicMock(
+            status_code=301,
+            headers={"Location": "http://cluster-abc.us-east4-0.gcp.cloud.qdrant.io:6333/collections"},
+        )
+
+    mock_down = MagicMock()
+    mock_down.request.side_effect = fake_downgrade
+    with patch("app.services.vector_store.qdrant_service.httpx.Client") as client_cls:
+        client_cls.return_value.__enter__.return_value = mock_down
+        ok_down, detail_down = store.health_check()
+    assert ok_down is False
+    assert "Blocked untrusted" in detail_down
+    assert downgrade_urls == ["https://cluster-abc.us-east4-0.gcp.cloud.qdrant.io:6333/collections"]
+
+    # 3. Same-origin HTTPS redirect (e.g. trailing slash path normalization) succeeds
+    same_origin_urls = []
+
+    def fake_same_origin(method, url, headers=None, **kwargs):
+        same_origin_urls.append(url)
+        if len(same_origin_urls) == 1:
+            return MagicMock(
+                status_code=308,
+                headers={"Location": "https://cluster-abc.us-east4-0.gcp.cloud.qdrant.io:6333/collections/"},
+            )
+        r = MagicMock(status_code=200)
+        r.json.return_value = {"status": "ok", "result": {"collections": []}}
+        return r
+
+    mock_same = MagicMock()
+    mock_same.request.side_effect = fake_same_origin
+    with patch("app.services.vector_store.qdrant_service.httpx.Client") as client_cls:
+        client_cls.return_value.__enter__.return_value = mock_same
+        ok_same, detail_same = store.health_check()
+    assert ok_same is True
+    assert detail_same == "connected"
+    assert len(same_origin_urls) == 2
+
 
