@@ -2,6 +2,7 @@ import logging
 import os
 import threading
 from contextlib import asynccontextmanager
+from urllib.parse import urlparse
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, FileResponse
@@ -138,6 +139,18 @@ async def lifespan(app: FastAPI):
     else:
         _startup_state["background_seed"] = "disabled"
 
+    parsed_qdrant = urlparse(settings.QDRANT_URL) if settings.QDRANT_URL else None
+    qdrant_host = f"{parsed_qdrant.scheme}://{parsed_qdrant.netloc}" if parsed_qdrant and parsed_qdrant.netloc else "not_configured"
+    logger.info(
+        "[Startup Summary] env=%s db=%s vector_provider=%s qdrant_endpoint=%s qdrant_key_set=%s(len=%d) low_memory_mode=%s",
+        settings.ENVIRONMENT,
+        "postgresql" if settings.DATABASE_URL.startswith("postgresql") else "sqlite",
+        settings.VECTOR_STORE_PROVIDER,
+        qdrant_host,
+        bool(settings.QDRANT_API_KEY),
+        len(settings.QDRANT_API_KEY or ""),
+        settings.LOW_MEMORY_MODE,
+    )
     logger.info("[Startup Complete] FastAPI ready; Uvicorn binding port...")
     yield
 
@@ -261,9 +274,18 @@ def readiness_health_check():
     vector_provider = settings.VECTOR_STORE_PROVIDER.lower().strip()
     vector_ready, vector_detail = vector_store.health_check()
 
-    # Database is always critical; Qdrant is critical when explicitly selected & configured
-    is_qdrant_configured = vector_provider == "qdrant" and bool(settings.QDRANT_URL.strip())
-    all_ready = db_ready and (vector_ready if is_qdrant_configured or vector_provider == "chroma" else True)
+    # Database is always critical; Qdrant is critical when configured as provider
+    all_ready = db_ready and (vector_ready if vector_provider in ("qdrant", "chroma") else True)
+
+    if not all_ready:
+        logger.warning(
+            "[Health Check 503] db_ready=%s (%s) | vector_ready=%s (%s, provider=%s)",
+            db_ready,
+            db_detail,
+            vector_ready,
+            vector_detail,
+            vector_provider,
+        )
 
     payload = {
         "status": "healthy" if all_ready else "unhealthy",

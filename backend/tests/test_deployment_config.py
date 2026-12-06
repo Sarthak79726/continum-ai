@@ -313,3 +313,83 @@ def test_demo_account_cannot_access_private_user_projects():
             db.delete(private_user)
         db.commit()
         db.close()
+
+
+def test_qdrant_url_and_api_key_sanitization_and_health_headers():
+    # Surrounding quotes, Bearer prefix, and trailing /collections must be stripped cleanly
+    s = Settings(
+        VECTOR_STORE_PROVIDER="qdrant",
+        QDRANT_URL=' "https://cluster-abc.us-east4-0.gcp.cloud.qdrant.io:6333/collections/" ',
+        QDRANT_API_KEY=' "Bearer my-secret-qdrant-key-123" ',
+    )
+    assert s.QDRANT_URL == "https://cluster-abc.us-east4-0.gcp.cloud.qdrant.io:6333"
+    assert s.QDRANT_API_KEY == "my-secret-qdrant-key-123"
+
+    store = QdrantVectorStore(
+        url=' "https://cluster-abc.us-east4-0.gcp.cloud.qdrant.io:6333/" ',
+        api_key=' "Bearer test-qdrant-key" ',
+    )
+    assert store.base_url == "https://cluster-abc.us-east4-0.gcp.cloud.qdrant.io:6333"
+    assert store.api_key == "test-qdrant-key"
+
+    captured_headers = []
+
+    def fake_get(method, url, headers=None, **kwargs):
+        captured_headers.append((method, url, dict(headers or {})))
+        res = MagicMock(status_code=200)
+        return res
+
+    mock_client = MagicMock()
+    mock_client.request.side_effect = fake_get
+
+    with patch("app.services.vector_store.qdrant_service.httpx.Client") as client_cls:
+        client_cls.return_value.__enter__.return_value = mock_client
+        ok, detail = store.health_check()
+
+    assert ok is True
+    assert detail == "connected"
+    assert len(captured_headers) == 1
+    method, url, hdrs = captured_headers[0]
+    assert method == "GET"
+    assert url == "https://cluster-abc.us-east4-0.gcp.cloud.qdrant.io:6333/collections"
+    assert hdrs.get("api-key") == "test-qdrant-key"
+    assert "Content-Type" not in hdrs
+
+
+def test_qdrant_health_check_403_scoped_vs_invalid_key():
+    store = QdrantVectorStore(
+        url="https://cluster-abc.us-east4-0.gcp.cloud.qdrant.io:6333",
+        api_key="scoped-or-bad-key",
+    )
+
+    # Case 1: Invalid key returns 403 on both /collections and /collections/continuum_proj_1 -> False (503)
+    def fake_bad_key(method, url, headers=None, **kwargs):
+        res = MagicMock(status_code=403, text='{"status":{"error":"Invalid api-key"}}')
+        res.json.return_value = {"status": {"error": "Invalid api-key"}}
+        return res
+
+    mock_client_bad = MagicMock()
+    mock_client_bad.request.side_effect = fake_bad_key
+    with patch("app.services.vector_store.qdrant_service.httpx.Client") as client_cls:
+        client_cls.return_value.__enter__.return_value = mock_client_bad
+        ok, detail = store.health_check()
+    assert ok is False
+    assert "HTTP 403" in detail
+    assert "scoped-or-bad-key" not in detail
+
+    # Case 2: Collection-scoped key returns 403 on /collections but 404/200 on /collections/continuum_proj_1 -> True
+    def fake_scoped_key(method, url, headers=None, **kwargs):
+        if url.endswith("/collections"):
+            res = MagicMock(status_code=403, text='{"status":{"error":"Forbidden"}}')
+            res.json.return_value = {"status": {"error": "Forbidden"}}
+            return res
+        return MagicMock(status_code=404, text='{"status":{"error":"Not found"}}')
+
+    mock_client_scoped = MagicMock()
+    mock_client_scoped.request.side_effect = fake_scoped_key
+    with patch("app.services.vector_store.qdrant_service.httpx.Client") as client_cls:
+        client_cls.return_value.__enter__.return_value = mock_client_scoped
+        ok, detail = store.health_check()
+    assert ok is True
+    assert detail == "connected_scoped_key"
+

@@ -76,6 +76,31 @@ class Settings(BaseSettings):
     }
 
     def model_post_init(self, __context):
+        def _clean_env_str(val: str) -> str:
+            cleaned = (val or "").strip()
+            if len(cleaned) >= 2 and (
+                (cleaned.startswith('"') and cleaned.endswith('"'))
+                or (cleaned.startswith("'") and cleaned.endswith("'"))
+            ):
+                cleaned = cleaned[1:-1].strip()
+            return cleaned
+
+        self.DATABASE_URL = _clean_env_str(self.DATABASE_URL)
+        self.QDRANT_URL = _clean_env_str(self.QDRANT_URL).rstrip("/")
+        for suffix in ("/collections", "/dashboard"):
+            if self.QDRANT_URL.lower().endswith(suffix):
+                self.QDRANT_URL = self.QDRANT_URL[: -len(suffix)].rstrip("/")
+        if self.QDRANT_URL and not self.QDRANT_URL.startswith(("http://", "https://")):
+            self.QDRANT_URL = f"https://{self.QDRANT_URL}"
+
+        self.QDRANT_API_KEY = _clean_env_str(self.QDRANT_API_KEY)
+        if self.QDRANT_API_KEY.lower().startswith("bearer "):
+            self.QDRANT_API_KEY = self.QDRANT_API_KEY[7:].strip()
+
+        self.FRONTEND_URL = _clean_env_str(self.FRONTEND_URL)
+        self.AI_API_KEY = _clean_env_str(self.AI_API_KEY)
+        self.CORS_ORIGIN_REGEX = _clean_env_str(self.CORS_ORIGIN_REGEX)
+
         # 1. Normalize PostgreSQL URLs for SQLAlchemy 2.0 + psycopg2 (Neon / Render)
         if self.DATABASE_URL.startswith("postgres://"):
             self.DATABASE_URL = "postgresql+psycopg2://" + self.DATABASE_URL[len("postgres://"):]

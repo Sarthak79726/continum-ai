@@ -136,7 +136,7 @@ class ChromaVectorStore:
 
 def get_vector_store():
     """Returns Qdrant Cloud store when configured, otherwise persistent/HTTP ChromaDB."""
-    if settings.VECTOR_STORE_PROVIDER.lower().strip() == "qdrant" and settings.QDRANT_URL.strip():
+    if settings.VECTOR_STORE_PROVIDER.lower().strip() == "qdrant":
         from app.services.vector_store.qdrant_service import QdrantVectorStore
         return QdrantVectorStore()
     return ChromaVectorStore()

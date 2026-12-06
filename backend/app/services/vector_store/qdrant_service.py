@@ -21,15 +21,33 @@ class QdrantVectorStore:
         api_key: Optional[str] = None,
         dimension: int = 384,
     ):
-        self.base_url = (url or settings.QDRANT_URL).strip().rstrip("/")
-        self.api_key = (api_key if api_key is not None else settings.QDRANT_API_KEY).strip()
+        raw_url = (url if url is not None else settings.QDRANT_URL).strip()
+        if len(raw_url) >= 2 and raw_url[0] == raw_url[-1] and raw_url[0] in ('"', "'"):
+            raw_url = raw_url[1:-1].strip()
+        raw_url = raw_url.rstrip("/")
+        for suffix in ("/collections", "/dashboard"):
+            if raw_url.lower().endswith(suffix):
+                raw_url = raw_url[: -len(suffix)].rstrip("/")
+        if raw_url and not raw_url.startswith(("http://", "https://")):
+            raw_url = f"https://{raw_url}"
+        self.base_url = raw_url
+
+        raw_key = (api_key if api_key is not None else settings.QDRANT_API_KEY).strip()
+        if len(raw_key) >= 2 and raw_key[0] == raw_key[-1] and raw_key[0] in ('"', "'"):
+            raw_key = raw_key[1:-1].strip()
+        if raw_key.lower().startswith("bearer "):
+            raw_key = raw_key[7:].strip()
+        self.api_key = raw_key
+
         self.dimension = dimension
         self.embedding_fn = get_embedding_function()
         self._ensured_collections: set[str] = set()
         self._timeout = httpx.Timeout(connect=5.0, read=15.0, write=15.0, pool=5.0)
 
-    def _headers(self) -> Dict[str, str]:
-        headers = {"Content-Type": "application/json"}
+    def _headers(self, include_content_type: bool = False) -> Dict[str, str]:
+        headers = {"Accept": "application/json"}
+        if include_content_type:
+            headers["Content-Type"] = "application/json"
         if self.api_key:
             headers["api-key"] = self.api_key
         return headers
@@ -97,10 +115,11 @@ class QdrantVectorStore:
         last_exc: Optional[Exception] = None
         url = f"{self.base_url}{path}"
         req_timeout = timeout or self._timeout
+        include_ct = "json" in kwargs and kwargs["json"] is not None
         for attempt in range(2):
             try:
-                with httpx.Client(timeout=req_timeout) as client:
-                    res = client.request(method, url, headers=self._headers(), **kwargs)
+                with httpx.Client(timeout=req_timeout, follow_redirects=True) as client:
+                    res = client.request(method, url, headers=self._headers(include_content_type=include_ct), **kwargs)
                 if res.status_code in (502, 503, 504) and attempt == 0:
                     time.sleep(0.3)
                     continue
@@ -113,20 +132,45 @@ class QdrantVectorStore:
                 raise
         raise last_exc or RuntimeError("Qdrant request failed")
 
+    def _extract_error_detail(self, res: httpx.Response) -> str:
+        try:
+            body = res.json()
+            if isinstance(body, dict):
+                status_val = body.get("status")
+                if isinstance(status_val, dict) and status_val.get("error"):
+                    return str(status_val["error"])[:160]
+                if body.get("detail"):
+                    return str(body["detail"])[:160]
+        except Exception:
+            pass
+        text_val = (res.text or "").strip().replace("\n", " ")
+        return text_val[:120] if text_val else "no body"
+
     def health_check(self) -> Tuple[bool, str]:
         if not self.base_url:
             return False, "QDRANT_URL not configured"
+        health_timeout = httpx.Timeout(connect=5.0, read=8.0, write=5.0, pool=5.0)
         try:
-            res = self._request_with_retry(
-                "GET",
-                "/collections",
-                timeout=httpx.Timeout(connect=2.5, read=3.0, write=3.0, pool=2.5),
-            )
+            res = self._request_with_retry("GET", "/collections", timeout=health_timeout)
             if res.status_code == 200:
                 return True, "connected"
-            return False, f"HTTP {res.status_code}"
+
+            # Some Qdrant Cloud keys are scoped to specific collections rather than cluster-wide /collections
+            if res.status_code == 403:
+                scoped_res = self._request_with_retry(
+                    "GET",
+                    f"/collections/{self.get_collection_name(1)}",
+                    timeout=health_timeout,
+                )
+                if scoped_res.status_code in (200, 404):
+                    return True, "connected_scoped_key"
+                err_msg = self._extract_error_detail(res)
+                return False, f"HTTP 403 ({err_msg}; api_key_set={bool(self.api_key)})"
+
+            err_msg = self._extract_error_detail(res)
+            return False, f"HTTP {res.status_code} ({err_msg})"
         except Exception as exc:
-            return False, type(exc).__name__
+            return False, f"{type(exc).__name__}: {str(exc)[:120]}"
 
     def get_or_create_collection(self, project_id: int) -> str:
         col_name = self.get_collection_name(project_id)
