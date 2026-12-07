@@ -38,12 +38,15 @@ export const AskProjectAIPage: React.FC = () => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const chatBottomRef = useRef<HTMLDivElement>(null);
 
+  const selectedEmployee = employees.find((e) => e.id === Number(selectedEmployeeId));
   const sampleQuestions = [
-    'Why is token blacklist failing in the auth service?',
-    'What APIs did Rahul build and what is still incomplete?',
-    'What database migrations were added in the last sprint?',
-    'What are the active blockers and unresolved bugs?',
-    'Where is the Redis configuration defined and why does it disconnect?'
+    selectedEmployee
+      ? `What did ${selectedEmployee.name} work on and contribute recently?`
+      : 'What did the primary contributor work on recently?',
+    'What APIs or endpoints are implemented in this project?',
+    'What architecture decisions and schemas were extracted?',
+    'What bugs, blockers, or technical debt need attention?',
+    'What tasks are on the continuation checklist?'
   ];
 
   useEffect(() => {
@@ -55,10 +58,13 @@ export const AskProjectAIPage: React.FC = () => {
 
   useEffect(() => {
     if (!selectedProjectId) return;
+    setEmployees([]);
+    setSelectedEmployeeId('');
+    setMessages([]);
     employeeApi.listByProject(selectedProjectId).then((emps) => {
       setEmployees(emps);
-      const rahul = emps.find((e) => e.name.toLowerCase().includes('rahul'));
-      if (rahul) setSelectedEmployeeId(rahul.id);
+      const preferred = emps.find((e) => e.name.toLowerCase().includes('rahul')) || emps[0];
+      if (preferred) setSelectedEmployeeId(preferred.id);
     }).catch(console.error);
   }, [selectedProjectId]);
 

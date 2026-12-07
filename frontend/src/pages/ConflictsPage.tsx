@@ -87,11 +87,11 @@ export const ConflictsPage: React.FC = () => {
             </span>
             <span className="text-xs text-slate-400 font-mono">Documentation vs Code Integrity</span>
           </div>
-          <h1 className="text-2xl font-bold text-white tracking-tight mt-1 flex items-center gap-2">
-            <ShieldAlert className="w-7 h-7 text-rose-400" />
+          <h1 className="text-2xl font-bold text-slate-900 tracking-tight mt-1 flex items-center gap-2">
+            <ShieldAlert className="w-7 h-7 text-rose-500" />
             Artifact & Code Contradiction Radar
           </h1>
-          <p className="text-sm text-slate-400 mt-1">
+          <p className="text-sm text-slate-600 mt-1">
             Detects when PRD documents, tickets, or status updates conflict with true commit history and runtime test reality.
           </p>
         </div>
@@ -253,7 +253,7 @@ export const ConflictsPage: React.FC = () => {
                 <textarea
                   value={resolutionNotes}
                   onChange={(e) => setResolutionNotes(e.target.value)}
-                  placeholder="e.g. Confirmed code reality: Redis cluster connectivity issue is still present. Re-opened CAMPUS-102 for Maya."
+                  placeholder="e.g. Verified code reality in repository commits and updated linked task status accordingly."
                   rows={4}
                   required
                   className="w-full mt-1.5 bg-slate-800 text-slate-200 text-xs p-3 rounded-lg border border-slate-700 focus:outline-hidden focus:border-teal-500"

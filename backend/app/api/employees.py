@@ -223,14 +223,17 @@ def initiate_employee_handover(
         allowed_roles=[UserRole.ADMIN.value, UserRole.PROJECT_MANAGER.value]
     )
 
-    data = passport_service.initiate_handover(
-        project_id=emp.project_id,
-        departing_id=employee_id,
-        successor_id=req.successor_id,
-        notes=req.notes,
-        db=db
-    )
-    return {"status": "success", "message": "Handover initiated and knowledge reconstructed", "data": data}
+    try:
+        data = passport_service.initiate_handover(
+            project_id=emp.project_id,
+            departing_id=employee_id,
+            successor_id=req.successor_id,
+            notes=req.notes,
+            db=db
+        )
+        return {"status": "success", "message": "Handover initiated and knowledge reconstructed", "data": data}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 @router.post("/{employee_id}/handover/acknowledge")
 def acknowledge_employee_handover(
@@ -248,6 +251,7 @@ def acknowledge_employee_handover(
 
     try:
         res = passport_service.acknowledge_handover(employee_id, req.comments, db)
+        res["acknowledged_by"] = current_user.name
         return res
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))

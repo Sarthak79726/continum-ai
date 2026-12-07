@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Compass,
   CheckCircle2,
@@ -15,14 +15,15 @@ import {
   MessageSquareText,
   UserCheck
 } from 'lucide-react';
-import { useNavigate } from 'react-router-dom';
-import { projectApi, employeeApi, askAiApi } from '../services/api';
+import { useNavigate, Link } from 'react-router-dom';
+import { projectApi, employeeApi, askAiApi, handoverApi } from '../services/api';
 import {
   Project,
   EmployeeProfile,
   EmployeePassportData,
   ContinuationActionItem,
-  AskAIResponse
+  AskAIResponse,
+  HandoverReport
 } from '../types';
 
 export const IncomingWorkspacePage: React.FC = () => {
@@ -33,7 +34,10 @@ export const IncomingWorkspacePage: React.FC = () => {
   const [departingEmployee, setDepartingEmployee] = useState<EmployeeProfile | null>(null);
   const [incomingEmployee, setIncomingEmployee] = useState<EmployeeProfile | null>(null);
   const [passportData, setPassportData] = useState<EmployeePassportData | null>(null);
+  const [approvedReports, setApprovedReports] = useState<HandoverReport[]>([]);
   const [isLoading, setIsLoading] = useState(false);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+  const projectReqRef = useRef(0);
 
   // Acknowledgment Modal
   const [showAcknowledgeModal, setShowAcknowledgeModal] = useState(false);
@@ -58,13 +62,51 @@ export const IncomingWorkspacePage: React.FC = () => {
 
   useEffect(() => {
     if (!selectedProjectId) return;
-    employeeApi.listByProject(selectedProjectId).then((emps) => {
-      setEmployees(emps);
-      const departing = emps.find((e) => e.name.toLowerCase().includes('rahul')) || emps[0];
-      const incoming = emps.find((e) => e.name.toLowerCase().includes('maya')) || emps.find((e) => e.id !== departing?.id);
-      setDepartingEmployee(departing || null);
-      setIncomingEmployee(incoming || null);
-    }).catch(console.error);
+    const reqId = ++projectReqRef.current;
+    setEmployees([]);
+    setDepartingEmployee(null);
+    setIncomingEmployee(null);
+    setPassportData(null);
+    setApprovedReports([]);
+    setAcknowledgementInfo(null);
+    setAiAnswer(null);
+    setWorkspaceError(null);
+
+    Promise.all([
+      employeeApi.listByProject(selectedProjectId),
+      handoverApi.list(selectedProjectId).catch(() => [] as HandoverReport[]),
+    ])
+      .then(([emps, reports]) => {
+        if (reqId !== projectReqRef.current) return;
+        setEmployees(emps);
+        setApprovedReports(reports.filter((r) => r.status === 'approved'));
+        const handoverMatch = emps.find(
+          (e) =>
+            Boolean(e.assigned_successor_id) ||
+            ['HANDOVER_INITIATED', 'EVIDENCE_REVIEW', 'PENDING_APPROVAL', 'APPROVED', 'ACKNOWLEDGED', 'COMPLETED'].includes(
+              e.handover_status
+            )
+        );
+        const departing =
+          handoverMatch ||
+          emps.find((e) => e.name.toLowerCase().includes('rahul')) ||
+          emps[0] ||
+          null;
+        const incoming =
+          (departing?.assigned_successor_id
+            ? emps.find((e) => e.id === departing.assigned_successor_id)
+            : undefined) ||
+          emps.find((e) => e.name.toLowerCase().includes('maya') && e.id !== departing?.id) ||
+          emps.find((e) => e.id !== departing?.id) ||
+          null;
+        setDepartingEmployee(departing);
+        setIncomingEmployee(incoming);
+      })
+      .catch((err: any) => {
+        if (reqId !== projectReqRef.current) return;
+        console.error(err);
+        setWorkspaceError(err?.response?.data?.detail || 'Failed to load workspace handover data.');
+      });
   }, [selectedProjectId]);
 
   useEffect(() => {
@@ -76,6 +118,7 @@ export const IncomingWorkspacePage: React.FC = () => {
     let cancelled = false;
     setIsLoading(true);
     setPassportData(null);
+    setAcknowledgementInfo(null);
     employeeApi
       .getPassport(departingEmployee.id, controller.signal)
       .then((data) => {
@@ -83,14 +126,15 @@ export const IncomingWorkspacePage: React.FC = () => {
         setPassportData(data);
         if (departingEmployee.handover_status === 'COMPLETED' || departingEmployee.handover_status === 'ACKNOWLEDGED') {
           setAcknowledgementInfo({
-            acknowledged_at: new Date().toISOString(),
-            acknowledged_by: incomingEmployee?.name || 'Incoming Developer'
+            acknowledged_at: departingEmployee.handover_initiation_date || new Date().toISOString(),
+            acknowledged_by: incomingEmployee?.name || 'Incoming Engineer'
           });
         }
       })
-      .catch((err) => {
+      .catch((err: any) => {
         if (!cancelled && err?.name !== 'CanceledError' && err?.code !== 'ERR_CANCELED') {
           console.error(err);
+          setWorkspaceError(err?.response?.data?.detail || 'Failed to load departing contributor passport.');
         }
       })
       .finally(() => {
@@ -172,27 +216,35 @@ export const IncomingWorkspacePage: React.FC = () => {
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <div className="flex items-center gap-2">
-            <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
+            <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-700 border border-emerald-500/30">
               Incoming Developer Workspace
             </span>
-            <span className="text-xs text-slate-400 font-mono">Day-1 Productivity Guarantee</span>
+            <span className="text-xs text-slate-600 font-mono">Evidence-Grounded Transition</span>
           </div>
-          <h1 className="text-2xl font-bold text-white tracking-tight mt-1 flex items-center gap-2">
-            <Compass className="w-7 h-7 text-emerald-400" />
+          <h1 className="text-2xl font-bold text-slate-900 tracking-tight mt-1 flex items-center gap-2">
+            <Compass className="w-7 h-7 text-emerald-600" />
             Project Continuity Hub
           </h1>
-          <p className="text-sm text-slate-400 mt-1">
-            Tailored continuation workspace for incoming engineer <strong>{incomingEmployee?.name || 'Maya Patel'}</strong> taking over from <strong>{departingEmployee?.name || 'Rahul Sharma'}</strong>.
+          <p className="text-sm text-slate-600 mt-1">
+            {departingEmployee ? (
+              <>
+                Transition workspace for{' '}
+                <strong>{incomingEmployee?.name || 'Incoming Engineer (unassigned)'}</strong>{' '}
+                taking over from <strong>{departingEmployee.name}</strong>.
+              </>
+            ) : (
+              'Select a project with an initiated handover or discovered contributor to inspect transition context.'
+            )}
           </p>
         </div>
 
-        {/* Project Selector */}
-        <div className="flex items-center gap-3">
-          <label className="text-xs font-medium text-slate-400">Project:</label>
+        {/* Project & Departing Contributor Selectors */}
+        <div className="flex flex-wrap items-center gap-3">
+          <label className="text-xs font-medium text-slate-600">Project:</label>
           <select
             value={selectedProjectId || ''}
             onChange={(e) => setSelectedProjectId(Number(e.target.value))}
-            className="bg-slate-800 text-slate-200 text-xs px-3 py-2 rounded-lg border border-slate-700 focus:outline-hidden focus:border-teal-500"
+            className="bg-white text-slate-800 text-xs font-medium px-3 py-2 rounded-lg border border-slate-300 focus:outline-hidden focus:border-teal-500"
           >
             {projects.map((p) => (
               <option key={p.id} value={p.id}>
@@ -200,9 +252,49 @@ export const IncomingWorkspacePage: React.FC = () => {
               </option>
             ))}
           </select>
+          {employees.length > 0 && (
+            <select
+              value={departingEmployee?.id || ''}
+              onChange={(e) => {
+                const emp = employees.find((item) => item.id === Number(e.target.value)) || null;
+                setDepartingEmployee(emp);
+                if (emp?.assigned_successor_id) {
+                  setIncomingEmployee(employees.find((item) => item.id === emp.assigned_successor_id) || null);
+                }
+              }}
+              className="bg-white text-slate-800 text-xs font-medium px-3 py-2 rounded-lg border border-slate-300 focus:outline-hidden focus:border-teal-500"
+            >
+              {employees.map((emp) => (
+                <option key={emp.id} value={emp.id}>
+                  From: {emp.name}
+                </option>
+              ))}
+            </select>
+          )}
         </div>
       </div>
 
+      {workspaceError && (
+        <div className="p-3 bg-rose-500/10 border border-rose-500/40 rounded-xl text-rose-700 text-xs">
+          {workspaceError}
+        </div>
+      )}
+
+      {!departingEmployee ? (
+        <div className="p-10 text-center bg-slate-900 border border-slate-800 rounded-2xl space-y-3">
+          <p className="text-sm font-semibold text-white">No handover package ready for this project yet</p>
+          <p className="text-xs text-slate-400 max-w-md mx-auto">
+            Connect a GitHub repository, reconstruct a contributor's Employee Passport, and initiate handover to populate the Incoming Workspace.
+          </p>
+          <Link
+            to="/employee-passport"
+            className="inline-block px-4 py-2 bg-teal-600 hover:bg-teal-500 text-white text-xs font-semibold rounded-lg"
+          >
+            Open Employee Passports
+          </Link>
+        </div>
+      ) : (
+        <>
       {/* Handover Hero Card */}
       <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 relative overflow-hidden">
         <div className="absolute top-0 right-0 w-96 h-96 bg-teal-500/5 rounded-full blur-3xl -z-10" />
@@ -225,11 +317,17 @@ export const IncomingWorkspacePage: React.FC = () => {
               )}
             </div>
             <h2 className="text-xl font-bold text-white">
-              {incomingEmployee?.name} ← {departingEmployee?.name} Handover
+              {incomingEmployee?.name || 'Incoming Engineer'} ← {departingEmployee.name} Handover
             </h2>
             <p className="text-xs text-slate-400 max-w-2xl leading-relaxed">
-              Rahul has transferred ownership of the backend core services, authentication architecture, and bulk data pipelines. Complete the prioritized Day-1 through Day-30 continuation roadmap below.
+              {departingEmployee.contribution_summary ||
+                `${departingEmployee.name} (${departingEmployee.role_title}) transition dossier and prioritized continuation checklist.`}
             </p>
+            {approvedReports.length > 0 && (
+              <div className="text-[11px] text-emerald-300 font-mono pt-1">
+                Approved Report Available: {approvedReports[0].title} (v{approvedReports[0].version})
+              </div>
+            )}
           </div>
 
           <div className="flex flex-col sm:flex-row items-center gap-3">
@@ -371,10 +469,10 @@ export const IncomingWorkspacePage: React.FC = () => {
           <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
             <div className="flex items-center gap-2 text-teal-400 text-xs font-bold uppercase tracking-wider">
               <Sparkles className="w-4 h-4" />
-              Ask Rahul's Codebase
+              Ask {departingEmployee.name}'s Codebase
             </div>
             <p className="text-xs text-slate-400">
-              Query questions about Rahul's PRs, configuration quirks, or bugs with grounded citations.
+              Query questions about {departingEmployee.name}'s commits, pull requests, modules, or technical debt with grounded citations.
             </p>
 
             <form onSubmit={handleQuickAsk} className="space-y-2">
@@ -382,7 +480,7 @@ export const IncomingWorkspacePage: React.FC = () => {
                 type="text"
                 value={quickQuestion}
                 onChange={(e) => setQuickQuestion(e.target.value)}
-                placeholder="e.g. Why is token blacklist failing in auth?"
+                placeholder={`e.g. What did ${departingEmployee.name} work on recently?`}
                 className="w-full bg-slate-800 text-slate-200 text-xs p-2.5 rounded-lg border border-slate-700 focus:outline-hidden focus:border-teal-500"
               />
               <button
@@ -430,7 +528,10 @@ export const IncomingWorkspacePage: React.FC = () => {
                     {bug.severity}
                   </span>
                 </div>
-                <div className="text-[11px] font-mono text-slate-400">{bug.file_path}:{bug.line_number}</div>
+                <div className="text-[11px] font-mono text-slate-400">
+                  {bug.file_path || bug.affected_module}
+                  {bug.line_number ? `:${bug.line_number}` : ''}
+                </div>
                 <p className="text-[11px] text-slate-300 mt-1">{bug.recommended_next_action}</p>
               </div>
             ))}
@@ -502,6 +603,8 @@ export const IncomingWorkspacePage: React.FC = () => {
             </form>
           </div>
         </div>
+      )}
+        </>
       )}
     </div>
   );

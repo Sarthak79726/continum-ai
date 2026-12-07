@@ -1,6 +1,7 @@
 from typing import Dict, Any, List, Optional
 from datetime import datetime, timezone
 import logging
+import re
 from sqlalchemy.orm import Session
 
 from app.models.all_models import (
@@ -8,14 +9,16 @@ from app.models.all_models import (
     APIEndpointRecord, DatabaseSchemaRecord, BugDebtItem,
     BlockerItem, KnowledgeGapItem, WorkTimelineEvent,
     ContinuationActionItem, ConflictItem, Task, Decision,
-    Risk, DocumentChunk, HandoverReport, HandoverLifecycleStatus,
-    BugClassification, PriorityLevel, VerificationStatus, Project
+    Dependency, Risk, DocumentChunk, HandoverReport, HandoverLifecycleStatus,
+    BugClassification, PriorityLevel, VerificationStatus, Project,
+    SourceConnection
 )
 from app.schemas.all_schemas import (
     EmployeePassportResponse,
     EmployeeProfileResponse,
     normalize_foreign_keys,
 )
+from app.services.sources.github_service import _infer_modules_from_files
 
 logger = logging.getLogger("continuum.passport")
 
@@ -111,9 +114,10 @@ class EmployeePassportService:
 
     def _reconstruct_from_project_artifacts(self, employee: EmployeeProfile, db: Session) -> None:
         """
-        Derives timeline events, blockers, knowledge gaps, and continuation actions
-        solely from genuine database records (tasks, commits, PRs, risks, responsibilities)
-        for non-Rahul or real project employees without fabricating unrelated data.
+        Derives responsibilities, APIs, schemas, decisions, bugs/tech debt, blockers,
+        knowledge gaps, dependencies, and continuation actions solely from genuine
+        ingested repository and project records attributed to this employee/project.
+        Never fabricates unrelated demo data; marks inferred attributions explicitly.
         """
         project_id = employee.project_id
         name_parts = (employee.name or "").strip().split()
@@ -126,22 +130,66 @@ class EmployeePassportService:
             if first_name
             else []
         )
-        emp_commits = db.query(CommitRecord).filter(
-            CommitRecord.project_id == project_id,
-            CommitRecord.employee_id == employee.id,
-        ).all()
+        emp_commits = (
+            db.query(CommitRecord)
+            .filter(CommitRecord.project_id == project_id, CommitRecord.employee_id == employee.id)
+            .order_by(CommitRecord.timestamp.desc())
+            .all()
+        )
         emp_prs = db.query(PullRequestRecord).filter(
             PullRequestRecord.project_id == project_id,
             PullRequestRecord.employee_id == employee.id,
         ).all()
         project_risks = db.query(Risk).filter(Risk.project_id == project_id).all()
+        github_conn = db.query(SourceConnection).filter(
+            SourceConnection.project_id == project_id,
+            SourceConnection.source_type == "github",
+        ).first()
+        conn_meta = (github_conn.metadata_json or {}) if github_conn else {}
+        code_inventory = conn_meta.get("code_inventory") or {}
+        tree_paths: List[str] = conn_meta.get("tree_paths") or []
+        all_employees = db.query(EmployeeProfile).filter(EmployeeProfile.project_id == project_id).all()
 
-        # 1. Ensure timeline entries exist for employee's own tasks if no timeline events exist yet
-        existing_events = db.query(WorkTimelineEvent).filter(
-            WorkTimelineEvent.employee_id == employee.id
-        ).count()
-        if existing_events == 0:
-            for t in emp_tasks:
+        # Gather verified touched files and modules for this contributor
+        touched_files: List[str] = []
+        seen_files = set()
+        touched_modules: List[str] = []
+        seen_modules = set()
+        for c in emp_commits:
+            for f in (c.changed_files or []):
+                if f and f not in seen_files:
+                    seen_files.add(f)
+                    touched_files.append(f)
+            for mod in (c.affected_modules or []):
+                if mod and mod.lower() not in seen_modules:
+                    seen_modules.add(mod.lower())
+                    touched_modules.append(mod)
+
+        # Update honest contribution summary & responsibilities derived from commits/PRs/tasks
+        if emp_commits or emp_prs or emp_tasks:
+            summary_bits = [
+                f"[VERIFIED] {len(emp_commits)} commits, {len(emp_prs)} PRs, {len(emp_tasks)} assigned tasks imported."
+            ]
+            if touched_files:
+                summary_bits.append(f"Observed file ownership across {len(touched_files)} files: {', '.join(touched_files[:6])}.")
+            elif touched_modules:
+                summary_bits.append(f"[INFERRED from commit subjects] Primary focus areas: {', '.join(touched_modules[:5])}.")
+            employee.contribution_summary = " ".join(summary_bits)
+            if touched_modules and not employee.responsibilities:
+                employee.responsibilities = touched_modules[:6]
+            if not employee.role_title or employee.role_title == "Repository Contributor":
+                if any(f.endswith(".py") for f in touched_files) or any("ml" in m.lower() or "nlp" in m.lower() or "api" in m.lower() for m in touched_modules):
+                    employee.role_title = "Backend / ML Contributor"
+
+        # 1. Timeline entries for assigned tasks if not already captured
+        existing_event_refs = {
+            ev.source_reference
+            for ev in db.query(WorkTimelineEvent).filter(WorkTimelineEvent.employee_id == employee.id).all()
+            if ev.source_reference
+        }
+        for t in emp_tasks:
+            ref = f"Task #{t.id}"
+            if ref not in existing_event_refs:
                 db.add(WorkTimelineEvent(
                     project_id=project_id,
                     employee_id=employee.id,
@@ -149,16 +197,158 @@ class EmployeePassportService:
                     event_type="task_completed" if t.status == "completed" else "task_started",
                     title=f"Task ({t.status}): {t.title}",
                     description=t.description or "Extracted from project task records.",
-                    source_reference=t.source_reference or "Project Tasks",
-                    verification_status=VerificationStatus.VERIFIED.value if t.source_reference else VerificationStatus.UNVERIFIED.value,
+                    source_reference=ref,
+                    verification_status=VerificationStatus.VERIFIED.value if t.source_reference else VerificationStatus.NEEDS_REVIEW.value,
                 ))
 
-        # 2. Ground blockers in blocked tasks owned by employee (if none exist yet)
-        existing_blockers = db.query(BlockerItem).filter(
+        # 2. Traceable API endpoints observed in fetched repository source files
+        repo_endpoints = code_inventory.get("endpoints") or []
+        if repo_endpoints and db.query(APIEndpointRecord).filter(
+            APIEndpointRecord.project_id == project_id,
+            APIEndpointRecord.employee_id == employee.id,
+        ).count() == 0:
+            test_files_in_tree = [p for p in tree_paths if "test" in p.lower()]
+            for ep in repo_endpoints[:20]:
+                mod_path = ep.get("backend_module") or ""
+                verified_owner = mod_path in seen_files
+                single_or_top_owner = len(all_employees) <= 2 and len(emp_commits) > 0
+                if not verified_owner and not single_or_top_owner:
+                    continue
+                attribution_note = "[VERIFIED file edit match]" if verified_owner else "[AI-INFERRED repository attribution]"
+                db.add(APIEndpointRecord(
+                    project_id=project_id,
+                    employee_id=employee.id,
+                    method=(ep.get("method") or "GET")[:10],
+                    endpoint_path=(ep.get("endpoint_path") or "/")[:255],
+                    description=f"{attribution_note} {ep.get('description') or ''}".strip(),
+                    backend_module=mod_path[:100] or "repository",
+                    auth_required=bool(ep.get("auth_required", False)),
+                    permissions_required="Authenticated" if ep.get("auth_required") else "Public / Unspecified",
+                    test_coverage_status="PARTIALLY_TESTED" if test_files_in_tree else "MISSING_TESTS",
+                    implementation_status="COMPLETED",
+                    source_reference=(ep.get("source_reference") or mod_path)[:255],
+                ))
+
+        # 3. Database schemas ONLY if real SQLAlchemy / SQL models were detected in repo files
+        repo_schemas = code_inventory.get("schemas") or []
+        if repo_schemas and db.query(DatabaseSchemaRecord).filter(
+            DatabaseSchemaRecord.project_id == project_id,
+            DatabaseSchemaRecord.employee_id == employee.id,
+        ).count() == 0:
+            for sc in repo_schemas[:15]:
+                db.add(DatabaseSchemaRecord(
+                    project_id=project_id,
+                    employee_id=employee.id,
+                    model_name=(sc.get("model_name") or "Model")[:100],
+                    table_name=(sc.get("table_name") or "table")[:100],
+                    description=sc.get("description"),
+                    columns=sc.get("columns") or [],
+                    relationships=sc.get("relationships") or [],
+                    foreign_keys=normalize_foreign_keys(sc.get("foreign_keys") or [], drop_malformed=True),
+                    indexes=sc.get("indexes") or [],
+                    migration_script=sc.get("migration_script"),
+                    is_pending=bool(sc.get("is_pending", False)),
+                    dependent_modules=sc.get("dependent_modules") or [],
+                ))
+
+        # 4. Architectural Decisions grounded in README sections or commit history (no invented rationale)
+        existing_decision_titles = {
+            d.title.lower() for d in db.query(Decision).filter(Decision.project_id == project_id).all()
+        }
+        for dec in (code_inventory.get("decisions") or [])[:6]:
+            title = (dec.get("title") or "").strip()[:255]
+            if title and title.lower() not in existing_decision_titles:
+                existing_decision_titles.add(title.lower())
+                db.add(Decision(
+                    project_id=project_id,
+                    title=title,
+                    description=dec.get("description") or title,
+                    reasoning="Documented in repository README; extended rationale not separately recorded.",
+                    source_reference=f"[VERIFIED] {dec.get('source_reference') or 'README.md'}",
+                ))
+        for c in emp_commits[:20]:
+            first_line = (c.message or "").splitlines()[0].strip()
+            if re.match(r"^(arch|feat|refactor)\b", first_line, re.I) or any(
+                kw in first_line.lower() for kw in ("fastapi", "model", "tfidf", "vercel", "pipeline", "api", "migrate")
+            ):
+                clean_title = first_line[:220]
+                if clean_title.lower() not in existing_decision_titles and len(existing_decision_titles) < 6:
+                    existing_decision_titles.add(clean_title.lower())
+                    db.add(Decision(
+                        project_id=project_id,
+                        title=clean_title,
+                        description=f"[AI-INFERRED from commit] Author {employee.name} recorded architectural/implementation change: {c.message[:350]}",
+                        reasoning="Inferred from commit history; explicit written ADR rationale not found in repo.",
+                        source_reference=f"Commit {c.commit_hash[:12]}",
+                    ))
+
+        # 5. Technical debt / needs-investigation findings grounded in repo code & tests (never fabricated)
+        existing_bugs = db.query(BugDebtItem).filter(
+            BugDebtItem.project_id == project_id,
+            BugDebtItem.employee_id == employee.id,
+        ).count()
+        if existing_bugs == 0:
+            code_idx = 0
+            # Flag commits with fix/hotfix/workaround messages that lack test files
+            for c in emp_commits:
+                msg_line = (c.message or "").splitlines()[0]
+                if re.search(r"\b(fix|bug|workaround|hack|todo|hotfix)\b", msg_line, re.I) and not c.has_tests and code_idx < 3:
+                    code_idx += 1
+                    first_file = (c.changed_files[0] if c.changed_files else None)
+                    db.add(BugDebtItem(
+                        project_id=project_id,
+                        employee_id=employee.id,
+                        issue_code=f"DEBT-{employee.id}-{code_idx}",
+                        title=f"Verify regression coverage for fix commit: {msg_line[:160]}",
+                        description=(
+                            f"[AI-INFERRED from commit {c.commit_hash[:8]}] Contributor committed a fix without accompanying automated test changes."
+                        ),
+                        classification=BugClassification.NEEDS_INVESTIGATION.value,
+                        severity=PriorityLevel.MEDIUM.value,
+                        priority="medium",
+                        affected_module=(c.affected_modules[0] if c.affected_modules else "Repository"),
+                        file_path=first_file[:255] if first_file else None,
+                        evidence_snippet=f"Commit {c.commit_hash[:12]}: {msg_line}",
+                        why_unresolved="No automated test update recorded in commit diff.",
+                        recommended_next_action="Verify existing test assertions cover this change path.",
+                        confidence_level="MEDIUM",
+                    ))
+            # Flag untested core Python/TypeScript source files edited by contributor
+            has_any_test_in_repo = any("test" in p.lower() for p in tree_paths)
+            for fpath in touched_files[:4]:
+                low_f = fpath.lower()
+                if low_f.endswith((".py", ".ts", ".tsx", ".js")) and "test" not in low_f and code_idx < 4:
+                    matching_test = any(
+                        "test" in tp.lower() and fpath.rsplit("/", 1)[-1].split(".")[0].lower() in tp.lower()
+                        for tp in tree_paths
+                    )
+                    if not matching_test:
+                        code_idx += 1
+                        db.add(BugDebtItem(
+                            project_id=project_id,
+                            employee_id=employee.id,
+                            issue_code=f"DEBT-{employee.id}-{code_idx}",
+                            title=f"Missing dedicated unit tests for {fpath}",
+                            description=(
+                                f"[VERIFIED repo tree scan] Contributor modified `{fpath}`, and no module-specific test file matching its name was found"
+                                + (" (general test suite exists in repo)." if has_any_test_in_repo else ".")
+                            ),
+                            classification=BugClassification.POTENTIAL_BUG.value,
+                            severity=PriorityLevel.LOW.value if has_any_test_in_repo else PriorityLevel.MEDIUM.value,
+                            priority="medium",
+                            affected_module=(_infer_modules_from_files([fpath]) or ["Codebase"])[0],
+                            file_path=fpath[:255],
+                            evidence_snippet=f"Touched in contributor commits; absent from repo test tree ({len(tree_paths)} files scanned).",
+                            why_unresolved="Module-level test coverage could not be verified automatically.",
+                            recommended_next_action=f"Add or verify automated tests covering {fpath}.",
+                            confidence_level="MEDIUM",
+                        ))
+
+        # 6. Grounded blockers ONLY from genuinely blocked tasks / open unmerged PRs
+        if db.query(BlockerItem).filter(
             BlockerItem.project_id == project_id,
             BlockerItem.employee_id == employee.id,
-        ).count()
-        if existing_blockers == 0:
+        ).count() == 0:
             for t in emp_tasks:
                 if (t.status or "").lower() in ("blocked", "pending"):
                     db.add(BlockerItem(
@@ -170,25 +360,59 @@ class EmployeePassportService:
                         required_assistance="Review task status and unblock dependencies during handover.",
                         status="active",
                     ))
+            for pr in emp_prs:
+                if not pr.is_merged:
+                    db.add(BlockerItem(
+                        project_id=project_id,
+                        employee_id=employee.id,
+                        title=f"Open unmerged PR #{pr.pr_number}: {pr.title[:180]}",
+                        description=pr.review_notes or pr.description or f"Pull request from {pr.source_branch} -> {pr.target_branch} remains open.",
+                        external_dependency=pr.source_url or f"PR #{pr.pr_number}",
+                        required_assistance="Complete PR review and merge before concluding handover.",
+                        status="active",
+                    ))
 
-        # 3. Ground knowledge gaps in missing test/doc evidence for employee commits/PRs/responsibilities
-        existing_gaps = db.query(KnowledgeGapItem).filter(
+        # 7. Grounded Knowledge Gaps
+        if db.query(KnowledgeGapItem).filter(
             KnowledgeGapItem.project_id == project_id,
             KnowledgeGapItem.employee_id == employee.id,
-        ).count()
-        if existing_gaps == 0:
-            untested_prs = [pr for pr in emp_prs if not pr.has_tests]
-            for pr in untested_prs:
+        ).count() == 0:
+            for pr in [p for p in emp_prs if not p.has_tests]:
                 db.add(KnowledgeGapItem(
                     project_id=project_id,
                     employee_id=employee.id,
-                    title=f"PR #{pr.pr_number} ({pr.title}) lacks automated test coverage",
+                    title=f"PR #{pr.pr_number} ({pr.title[:140]}) lacks test evidence",
                     category="code_without_tests",
-                    description=pr.review_notes or f"Pull request '{pr.title}' on branch '{pr.source_branch}' has no recorded tests.",
-                    affected_component=pr.source_branch,
+                    description=pr.review_notes or f"Pull request on '{pr.source_branch}' showed no modified test files.",
+                    affected_component=pr.source_branch[:100],
                     severity="medium",
                 ))
-            if not emp_commits and not emp_prs and not emp_tasks:
+            if emp_commits:
+                focus_area = ", ".join(touched_modules[:3]) if touched_modules else (employee.department or "Repository")
+                db.add(KnowledgeGapItem(
+                    project_id=project_id,
+                    employee_id=employee.id,
+                    title=f"Concentration & handover risk across {focus_area}",
+                    category="unclear_ownership",
+                    description=(
+                        f"[VERIFIED] {employee.name} authored {len(emp_commits)} synced commits"
+                        + (f" ({len(touched_files)} inspected files)" if touched_files else "")
+                        + f". Pair walkthrough recommended to verify implicit operational assumptions."
+                    ),
+                    affected_component=focus_area[:100],
+                    severity="medium" if len(emp_commits) >= 10 else "low",
+                ))
+                if conn_meta.get("partial_sync") and conn_meta.get("sync_warning"):
+                    db.add(KnowledgeGapItem(
+                        project_id=project_id,
+                        employee_id=employee.id,
+                        title="Incomplete commit file diffs due to unauthenticated GitHub rate limit",
+                        category="missing_documentation",
+                        description=conn_meta["sync_warning"],
+                        affected_component="GitHub Integration",
+                        severity="low",
+                    ))
+            elif not emp_prs and not emp_tasks:
                 doc_count = db.query(DocumentChunk).filter(DocumentChunk.project_id == project_id).count()
                 db.add(KnowledgeGapItem(
                     project_id=project_id,
@@ -196,26 +420,52 @@ class EmployeePassportService:
                     title=f"Limited attributed repository/task records for {employee.name}",
                     category="missing_documentation",
                     description=(
-                        f"Scanned {doc_count} project document chunks, 0 authored commits, and 0 assigned tasks for {employee.name} "
-                        f"({employee.role_title}). Connect a repository or upload role documentation to enrich evidence."
+                        f"Scanned {doc_count} project document chunks, 0 authored commits, and 0 assigned tasks for {employee.name}."
                     ),
                     affected_component=employee.department or "Engineering",
                     severity="low",
                 ))
 
-        # 4. Generate grounded continuation checklist items if none exist yet
-        existing_actions = db.query(ContinuationActionItem).filter(
+        # 8. Grounded Dependencies from requirements/manifest if project has none yet
+        deps_list = code_inventory.get("dependencies") or []
+        if deps_list and db.query(Dependency).filter(Dependency.project_id == project_id).count() == 0:
+            top_pkgs = ", ".join(deps_list[:8])
+            db.add(Dependency(
+                project_id=project_id,
+                source_title=(github_conn.connection_name if github_conn else "Application Runtime"),
+                target_title=f"Runtime Packages ({len(deps_list)})",
+                description=f"[VERIFIED manifest] Project depends on: {top_pkgs}.",
+                evidence="requirements.txt / package manifest",
+            ))
+
+        # 9. Grounded Continuation Action Plan
+        if db.query(ContinuationActionItem).filter(
             ContinuationActionItem.project_id == project_id,
             ContinuationActionItem.departing_employee_id == employee.id,
-        ).count()
-        if existing_actions == 0:
+        ).count() == 0:
+            docs_in_tree = [p for p in tree_paths if p.lower().endswith(".md")][:3]
+            db.add(ContinuationActionItem(
+                project_id=project_id,
+                departing_employee_id=employee.id,
+                successor_id=employee.assigned_successor_id,
+                phase="DAY_1",
+                title=f"Audit {employee.name}'s core repository modules and runtime setup",
+                description=(
+                    f"Review {len(emp_commits)} synced commits by {employee.name} and verify environment setup"
+                    + (f" via {', '.join(docs_in_tree)}." if docs_in_tree else ".")
+                ),
+                priority="high",
+                is_completed=False,
+                relevant_files=touched_files[:6] or docs_in_tree,
+                evidence_snippet=f"{len(emp_commits)} commits in repository history",
+            ))
             for t in emp_tasks:
                 if (t.status or "").lower() != "completed":
                     db.add(ContinuationActionItem(
                         project_id=project_id,
                         departing_employee_id=employee.id,
                         successor_id=employee.assigned_successor_id,
-                        phase="DAY_1" if (t.priority or "").lower() in ("critical", "high") else "WEEK_1",
+                        phase="DAY_2_3" if (t.priority or "").lower() in ("critical", "high") else "WEEK_1",
                         title=f"Continue: {t.title}",
                         description=t.description or f"Assigned to {employee.name} (status: {t.status}).",
                         priority=(t.priority or "medium").lower() if (t.priority or "").lower() in ("critical", "high", "medium") else "medium",
@@ -230,30 +480,26 @@ class EmployeePassportService:
                         departing_employee_id=employee.id,
                         successor_id=employee.assigned_successor_id,
                         phase="DAY_2_3",
-                        title=f"Review and resolve open PR #{pr.pr_number}: {pr.title}",
-                        description=pr.review_notes or pr.description or f"Open pull request from {pr.source_branch} to {pr.target_branch}.",
+                        title=f"Review and merge open PR #{pr.pr_number}: {pr.title[:140]}",
+                        description=pr.review_notes or pr.description or f"Open PR from {pr.source_branch} to {pr.target_branch}.",
                         priority="high",
                         is_completed=False,
                         relevant_files=[],
                         evidence_snippet=f"Pull Request #{pr.pr_number}",
                     ))
-            if not emp_tasks and not emp_prs:
-                resps = employee.responsibilities or []
-                scope_text = ", ".join(resps) if resps else employee.role_title
+            if touched_files:
                 db.add(ContinuationActionItem(
                     project_id=project_id,
                     departing_employee_id=employee.id,
                     successor_id=employee.assigned_successor_id,
-                    phase="DAY_1",
-                    title=f"Review handover scope for {employee.name} ({employee.role_title})",
-                    description=f"Verify operational ownership and documentation covering: {scope_text}.",
+                    phase="WEEK_1",
+                    title=f"Walk through modified files owned by {employee.name}",
+                    description=f"Inspect implementation details and edge cases in: {', '.join(touched_files[:5])}.",
                     priority="medium",
                     is_completed=False,
-                    relevant_files=[],
-                    evidence_snippet=f"Employee profile {employee.employee_id_code or employee.id}",
+                    relevant_files=touched_files[:5],
+                    evidence_snippet="Git commit diff history",
                 ))
-
-            # Surface high-severity project risks once if relevant
             for risk in project_risks[:1]:
                 db.add(ContinuationActionItem(
                     project_id=project_id,
@@ -354,15 +600,27 @@ class EmployeePassportService:
         }
 
     def initiate_handover(self, project_id: int, departing_id: int, successor_id: Optional[int], notes: Optional[str], db: Session) -> Dict[str, Any]:
-        """Manager initiates handover for an employee."""
-        emp = db.query(EmployeeProfile).filter(EmployeeProfile.id == departing_id).first()
+        """Manager initiates handover for an employee within the same project."""
+        emp = db.query(EmployeeProfile).filter(
+            EmployeeProfile.id == departing_id,
+            EmployeeProfile.project_id == project_id,
+        ).first()
         if not emp:
-            raise ValueError("Departing employee not found")
+            raise ValueError("Departing employee not found in this project")
+
+        if successor_id:
+            succ = db.query(EmployeeProfile).filter(
+                EmployeeProfile.id == successor_id,
+                EmployeeProfile.project_id == project_id,
+            ).first()
+            if not succ:
+                raise ValueError("Designated successor must belong to the same project")
+            if successor_id == departing_id:
+                raise ValueError("Departing employee and successor must be different profiles")
+            emp.assigned_successor_id = successor_id
 
         emp.handover_status = HandoverLifecycleStatus.HANDOVER_INITIATED.value
         emp.handover_initiation_date = datetime.now(timezone.utc).isoformat()
-        if successor_id:
-            emp.assigned_successor_id = successor_id
 
         # Timeline event
         event = WorkTimelineEvent(

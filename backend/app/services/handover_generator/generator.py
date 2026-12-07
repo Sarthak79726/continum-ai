@@ -59,17 +59,21 @@ def build_handover_content(
     knowledge_gaps = db.query(KnowledgeGapItem).filter(KnowledgeGapItem.project_id == project.id).all()
     action_items = db.query(ContinuationActionItem).filter(ContinuationActionItem.project_id == project.id).all()
 
-    # Team roles from DB or fallback
+    # Team roles from DB or neutral owner fallback
     if employees:
         team_roles = [
             {"role": emp.role_title, "name": emp.name, "responsibility": ", ".join(emp.responsibilities) if isinstance(emp.responsibilities, list) else str(emp.responsibilities)}
             for emp in employees
         ]
-    else:
+    elif project.is_demo:
         team_roles = [
             {"role": "Outgoing Developer", "name": "Rahul", "responsibility": "Authentication, Payment Gateway API, Database Setup"},
             {"role": "Incoming Member", "name": "Successor Engineer", "responsibility": "Complete Payment Sandbox Integration & Testing"},
             {"role": "Project Owner", "name": project.owner.name if project.owner else "Admin", "responsibility": "Sprint Review & Architecture Sign-off"}
+        ]
+    else:
+        team_roles = [
+            {"role": "Project Owner", "name": project.owner.name if project.owner else "Project Owner", "responsibility": "Project oversight, contributor assignment, and handover sign-off"}
         ]
 
     # Format 14 Sections
@@ -189,11 +193,17 @@ def build_handover_content(
         "12_recommended_next_actions": {
             "title": "12. Continuity Blueprint — Actionable Next Steps",
             "items": [f"[{act.phase}] {act.title}: {act.description}" for act in action_items] if action_items else (
-                [t.title for t in recommendations] if recommendations else [
-                    "Obtain payment gateway sandbox credentials from finance department",
-                    "Complete webhook payment callback validation logic",
-                    "Execute end-to-end user signup and checkout test suite"
-                ]
+                [t.title for t in recommendations] if recommendations else (
+                    [
+                        "Obtain payment gateway sandbox credentials from finance department",
+                        "Complete webhook payment callback validation logic",
+                        "Execute end-to-end user signup and checkout test suite"
+                    ] if project.is_demo else [
+                        "Review connected repository commits and documentation in Project Sources",
+                        "Run Reconstruct AI on each departing contributor's Employee Passport",
+                        "Assign an incoming team member and verify continuation checklist items"
+                    ]
+                )
             )
         },
         "13_supporting_evidence": {

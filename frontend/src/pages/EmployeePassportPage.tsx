@@ -20,9 +20,11 @@ import {
   FileText,
   UserPlus
 } from 'lucide-react';
+import { Link } from 'react-router-dom';
 import {
   projectApi,
-  employeeApi
+  employeeApi,
+  handoverApi
 } from '../services/api';
 import {
   formatForeignKeyReference,
@@ -55,6 +57,16 @@ export const EmployeePassportPage: React.FC = () => {
   const [showInitiateModal, setShowInitiateModal] = useState(false);
   const [successorId, setSuccessorId] = useState<number | ''>('');
   const [handoverNotes, setHandoverNotes] = useState('');
+  const [generateFormalReport, setGenerateFormalReport] = useState(true);
+  const [isInitiating, setIsInitiating] = useState(false);
+
+  // Modal for Adding/Inviting Contributor or Incoming Employee Profile
+  const [showAddEmployeeModal, setShowAddEmployeeModal] = useState(false);
+  const [newEmpName, setNewEmpName] = useState('');
+  const [newEmpRole, setNewEmpRole] = useState('Incoming Software Engineer');
+  const [newEmpDept, setNewEmpDept] = useState('Engineering');
+  const [isCreatingEmployee, setIsCreatingEmployee] = useState(false);
+
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [passportError, setPassportError] = useState<string | null>(null);
@@ -244,24 +256,68 @@ export const EmployeePassportPage: React.FC = () => {
   const handleInitiateHandover = async (e: React.FormEvent) => {
     e.preventDefault();
     const targetEmpId = selectedEmployeeId;
-    if (!targetEmpId) return;
+    if (!targetEmpId || !selectedProjectId) return;
     try {
+      setIsInitiating(true);
       setErrorMessage(null);
       await employeeApi.initiateHandover(targetEmpId, {
         departing_employee_id: targetEmpId,
         successor_id: successorId ? Number(successorId) : undefined,
         notes: handoverNotes
       });
+      if (generateFormalReport) {
+        await handoverApi.generate(selectedProjectId, {
+          title: `Knowledge Handover — ${activeEmployee?.name || 'Contributor'}`,
+          view_mode: 'incoming_member_view',
+        });
+      }
       setShowInitiateModal(false);
-      setStatusMessage('Handover initiated successfully!');
+      const updatedEmps = await employeeApi.listByProject(selectedProjectId);
+      setEmployees(updatedEmps);
+      setStatusMessage(
+        generateFormalReport
+          ? 'Handover initiated and formal Handover Report queued in Review Centre!'
+          : 'Handover initiated successfully!'
+      );
       loadPassport(targetEmpId);
-      setTimeout(() => setStatusMessage(null), 4000);
+      setTimeout(() => setStatusMessage(null), 5000);
     } catch (err: any) {
       console.error(err);
       const detail = err?.response?.data?.detail;
       setErrorMessage(
         typeof detail === 'string' && detail.trim() ? detail : 'Failed to initiate handover.'
       );
+    } finally {
+      setIsInitiating(false);
+    }
+  };
+
+  const handleCreateEmployee = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedProjectId || !newEmpName.trim()) return;
+    try {
+      setIsCreatingEmployee(true);
+      setErrorMessage(null);
+      const created = await employeeApi.create(selectedProjectId, {
+        name: newEmpName.trim(),
+        role_title: newEmpRole.trim() || 'Incoming Software Engineer',
+        department: newEmpDept.trim() || 'Engineering',
+        handover_status: 'ACTIVE',
+      });
+      setEmployees((prev) => [...prev, created]);
+      setShowAddEmployeeModal(false);
+      setNewEmpName('');
+      if (!selectedEmployeeId) {
+        setSelectedEmployeeId(created.id);
+      }
+      setStatusMessage(`Added profile for ${created.name}. You can now select them as a handover successor.`);
+      setTimeout(() => setStatusMessage(null), 5000);
+    } catch (err: any) {
+      console.error(err);
+      const detail = err?.response?.data?.detail;
+      setErrorMessage(typeof detail === 'string' && detail.trim() ? detail : 'Failed to create employee profile.');
+    } finally {
+      setIsCreatingEmployee(false);
     }
   };
 
@@ -289,27 +345,27 @@ export const EmployeePassportPage: React.FC = () => {
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <div className="flex items-center gap-2">
-            <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-teal-500/10 text-teal-400 border border-teal-500/30">
+            <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-teal-500/10 text-teal-700 border border-teal-500/30">
               Continuity Intelligence
             </span>
-            <span className="text-xs text-slate-400 font-mono">ISO/IEC 27001 Evidence Grounded</span>
+            <span className="text-xs text-slate-600 font-mono">ISO/IEC 27001 Evidence Grounded</span>
           </div>
-          <h1 className="text-2xl font-bold text-white tracking-tight mt-1 flex items-center gap-2">
-            <UserCheck className="w-7 h-7 text-teal-400" />
+          <h1 className="text-2xl font-bold text-slate-900 tracking-tight mt-1 flex items-center gap-2">
+            <UserCheck className="w-7 h-7 text-teal-600" />
             Employee Knowledge Passport
           </h1>
-          <p className="text-sm text-slate-400 mt-1">
+          <p className="text-sm text-slate-600 mt-1">
             Authoritative institutional memory passport reconstructing what departing engineers built, decided, left incomplete, and blocked.
           </p>
         </div>
 
-        {/* Project Selector */}
+        {/* Project Selector & Add Profile */}
         <div className="flex items-center gap-3">
-          <label className="text-xs font-medium text-slate-400">Project:</label>
+          <label className="text-xs font-medium text-slate-600">Project:</label>
           <select
             value={selectedProjectId || ''}
             onChange={(e) => setSelectedProjectId(Number(e.target.value))}
-            className="bg-slate-800 text-slate-200 text-xs px-3 py-2 rounded-lg border border-slate-700 focus:outline-hidden focus:border-teal-500"
+            className="bg-white text-slate-800 text-xs font-medium px-3 py-2 rounded-lg border border-slate-300 focus:outline-hidden focus:border-teal-500"
           >
             {projects.map((p) => (
               <option key={p.id} value={p.id}>
@@ -317,6 +373,14 @@ export const EmployeePassportPage: React.FC = () => {
               </option>
             ))}
           </select>
+          <button
+            onClick={() => setShowAddEmployeeModal(true)}
+            disabled={!selectedProjectId}
+            className="px-3 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg flex items-center gap-1.5 disabled:opacity-50"
+          >
+            <UserPlus className="w-3.5 h-3.5 text-teal-400" />
+            Add Profile
+          </button>
         </div>
       </div>
 
@@ -1028,6 +1092,27 @@ export const EmployeePassportPage: React.FC = () => {
             Retry Loading Passport
           </button>
         </div>
+      ) : employees.length === 0 ? (
+        <div className="p-10 text-center bg-slate-900 border border-slate-800 rounded-2xl space-y-3">
+          <p className="text-sm font-semibold text-white">No contributor profiles found for this project</p>
+          <p className="text-xs text-slate-400 max-w-md mx-auto">
+            Connect and synchronize a GitHub repository in Project Sources to automatically discover repository contributors, or add an employee profile manually.
+          </p>
+          <div className="flex items-center justify-center gap-3 pt-1">
+            <Link
+              to="/sources"
+              className="px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-500 text-white text-xs font-semibold"
+            >
+              Go to Project Sources
+            </Link>
+            <button
+              onClick={() => setShowAddEmployeeModal(true)}
+              className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold"
+            >
+              Add Profile Manually
+            </button>
+          </div>
+        </div>
       ) : (
         <div className="p-12 text-center text-slate-500 bg-slate-900 border border-slate-800 rounded-2xl">
           <p className="text-xs">No employee profile selected.</p>
@@ -1073,19 +1158,94 @@ export const EmployeePassportPage: React.FC = () => {
                 />
               </div>
 
+              <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={generateFormalReport}
+                  onChange={(e) => setGenerateFormalReport(e.target.checked)}
+                  className="rounded border-slate-700 bg-slate-800 text-teal-500"
+                />
+                Generate formal Handover Report for Review Centre approval
+              </label>
+
               <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-800">
                 <button
                   type="button"
                   onClick={() => setShowInitiateModal(false)}
+                  disabled={isInitiating}
                   className="px-4 py-2 text-xs text-slate-400 hover:text-white"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 bg-teal-600 hover:bg-teal-500 text-white text-xs font-semibold rounded-lg shadow-sm"
+                  disabled={isInitiating}
+                  className="px-4 py-2 bg-teal-600 hover:bg-teal-500 text-white text-xs font-semibold rounded-lg shadow-sm disabled:opacity-50"
                 >
-                  Confirm & Initiate Handover
+                  {isInitiating ? 'Initiating...' : 'Confirm & Initiate Handover'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Add Contributor / Incoming Employee Modal */}
+      {showAddEmployeeModal && (
+        <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-fadeIn">
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-6 shadow-2xl">
+            <h3 className="text-lg font-bold text-white flex items-center gap-2">
+              <UserPlus className="w-5 h-5 text-teal-400" />
+              Add Employee / Incoming Successor Profile
+            </h3>
+            <p className="text-xs text-slate-400 mt-1">
+              Register a contributor or incoming team member profile for this project so handovers can be assigned cleanly.
+            </p>
+            <form onSubmit={handleCreateEmployee} className="mt-4 space-y-4">
+              <div>
+                <label className="text-xs font-medium text-slate-300">Full Name</label>
+                <input
+                  type="text"
+                  value={newEmpName}
+                  onChange={(e) => setNewEmpName(e.target.value)}
+                  required
+                  placeholder="e.g. Incoming Engineer"
+                  className="w-full mt-1.5 bg-slate-800 text-slate-200 text-xs p-2.5 rounded-lg border border-slate-700"
+                />
+              </div>
+              <div>
+                <label className="text-xs font-medium text-slate-300">Role Title</label>
+                <input
+                  type="text"
+                  value={newEmpRole}
+                  onChange={(e) => setNewEmpRole(e.target.value)}
+                  required
+                  className="w-full mt-1.5 bg-slate-800 text-slate-200 text-xs p-2.5 rounded-lg border border-slate-700"
+                />
+              </div>
+              <div>
+                <label className="text-xs font-medium text-slate-300">Department</label>
+                <input
+                  type="text"
+                  value={newEmpDept}
+                  onChange={(e) => setNewEmpDept(e.target.value)}
+                  className="w-full mt-1.5 bg-slate-800 text-slate-200 text-xs p-2.5 rounded-lg border border-slate-700"
+                />
+              </div>
+              <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setShowAddEmployeeModal(false)}
+                  className="px-4 py-2 text-xs text-slate-400 hover:text-white"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isCreatingEmployee}
+                  className="px-4 py-2 bg-teal-600 hover:bg-teal-500 text-white text-xs font-semibold rounded-lg disabled:opacity-50"
+                >
+                  {isCreatingEmployee ? 'Saving...' : 'Create Profile'}
                 </button>
               </div>
             </form>

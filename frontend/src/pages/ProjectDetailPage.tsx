@@ -82,7 +82,7 @@ export const ProjectDetailPage: React.FC = () => {
   const [taskDesc, setTaskDesc] = useState('');
   const [taskStatus, setTaskStatus] = useState<'pending' | 'in_progress' | 'completed' | 'blocked'>('pending');
   const [taskPriority, setTaskPriority] = useState<'critical' | 'high' | 'medium' | 'low'>('medium');
-  const [taskOwner, setTaskOwner] = useState('Rahul');
+  const [taskOwner, setTaskOwner] = useState('');
 
   useEffect(() => {
     if (projectId) {
@@ -863,7 +863,7 @@ export const ProjectDetailPage: React.FC = () => {
 
             <div className="flex items-center justify-center gap-4 text-[10px] text-slate-400 border-t border-slate-800 pt-2">
               <span className="flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-teal-500" /> Project Root</span>
-              <span className="flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-sky-500" /> Key Person (Rahul)</span>
+              <span className="flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-sky-500" /> Key Contributor</span>
               <span className="flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-indigo-500" /> Components</span>
               <span className="flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-rose-500" /> Risks / Blockers</span>
               <span className="flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-slate-500" /> Tasks</span>

@@ -132,7 +132,7 @@ def load_sample_dataset(db: Session, user: User) -> Project:
                     from app.services.sources.github_service import github_service
                     from app.services.employee_passport.passport_service import passport_service
                     mapping = {e.name: e.id for e in db.query(EmployeeProfile).filter(EmployeeProfile.project_id == existing_project.id).all()}
-                    github_service.sync_repository_to_db(existing_project.id, "continuum-campus", "smart-campus-core", db, mapping)
+                    github_service.sync_repository_to_db(existing_project.id, "continuum-campus", "smart-campus-core", db, mapping, allow_synthetic_demo=True)
                     passport_service.reconstruct_employee_knowledge(rahul.id, db)
             return existing_project
         # Project exists but needs employee roster and passport data seeded
@@ -289,7 +289,7 @@ def load_sample_dataset(db: Session, user: User) -> Project:
         "Alex Kumar": alex.id,
         "Maya Patel": maya.id
     }
-    github_service.sync_repository_to_db(demo_project.id, "continuum-campus", "smart-campus-core", db, emp_mapping)
+    github_service.sync_repository_to_db(demo_project.id, "continuum-campus", "smart-campus-core", db, emp_mapping, allow_synthetic_demo=True)
 
     # Reconstruct Rahul's complete Knowledge Passport (APIs, schemas, bugs, blockers, knowledge gaps, continuation actions)
     passport_service.reconstruct_employee_knowledge(rahul.id, db)

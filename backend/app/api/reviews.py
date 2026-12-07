@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 
 from app.database.session import get_db
 from app.core.dependencies import get_current_user, is_demo_account
-from app.models.all_models import HandoverReport, Project, User, UserRole
+from app.models.all_models import HandoverReport, Project, ProjectMembership, User, UserRole
 from app.schemas.all_schemas import HandoverResponse, ReviewResponse
 
 router = APIRouter(tags=["Review Centre"])
@@ -21,10 +21,20 @@ def list_review_center_reports(
             (Project.owner_id == current_user.id) | (Project.is_demo == True)
         ).order_by(HandoverReport.updated_at.desc()).all()
     else:
-        # Projects user owns or is manager of
-        reports = db.query(HandoverReport).join(Project).filter(
-            (Project.owner_id == current_user.id)
-        ).order_by(HandoverReport.updated_at.desc()).all()
+        member_project_ids = [
+            m.project_id
+            for m in db.query(ProjectMembership).filter(ProjectMembership.user_id == current_user.id).all()
+        ]
+        reports = (
+            db.query(HandoverReport)
+            .join(Project)
+            .filter(
+                (Project.owner_id == current_user.id)
+                | (Project.id.in_(member_project_ids))
+            )
+            .order_by(HandoverReport.updated_at.desc())
+            .all()
+        )
 
     pending = []
     approved = []

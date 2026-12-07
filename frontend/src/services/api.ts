@@ -203,10 +203,13 @@ export const employeeApi = {
 export const sourceApi = {
   listByProject: (projectId: number) =>
     api.get<SourceConnection[]>(`/sources/project/${projectId}`).then((res) => res.data),
-  connectGitHub: (projectId: number, data: { owner: string; repo: string; branch?: string; token?: string }) =>
+  connectGitHub: (
+    projectId: number,
+    data: { owner?: string; repo?: string; repo_url?: string; branch?: string; token?: string }
+  ) =>
     api.post<any>(`/sources/project/${projectId}/github/connect`, data).then((res) => res.data),
-  syncGitHub: (projectId: number) =>
-    api.post<any>(`/sources/project/${projectId}/github/sync`).then((res) => res.data),
+  syncGitHub: (projectId: number, data?: { branch?: string; token?: string }) =>
+    api.post<any>(`/sources/project/${projectId}/github/sync`, data || {}).then((res) => res.data),
 };
 
 export const conflictApi = {

@@ -1,276 +1,167 @@
-import re
 from typing import Dict, Any, List, Optional
 from sqlalchemy.orm import Session
 
 from app.models.all_models import (
-    EmployeeProfile, CommitRecord, PullRequestRecord,
-    APIEndpointRecord, DatabaseSchemaRecord, BugDebtItem,
-    BlockerItem, KnowledgeGapItem, ContinuationActionItem,
-    Task, Decision, DocumentChunk
+    APIEndpointRecord,
+    BugDebtItem,
+    CommitRecord,
+    ContinuationActionItem,
+    DatabaseSchemaRecord,
+    Decision,
+    EmployeeProfile,
+    Project,
+    PullRequestRecord,
+    Task,
 )
 from app.services.vector_store.chroma_service import vector_store
 
+
 class AskProjectAIService:
     """
-    Project-aware conversational RAG assistant that answers incoming developer
-    continuity and handover questions grounded in verified project artifacts,
-    commits, database schemas, and decisions.
+    Project-aware conversational RAG assistant that answers continuity and handover
+    questions grounded strictly in authorized project records, commits, pull requests,
+    schemas, and indexed document chunks.
     """
 
-    def answer_question(self, project_id: int, question: str, role_scope: str, employee_id: Optional[int], db: Session) -> Dict[str, Any]:
-        q_lower = question.lower()
+    def answer_question(
+        self,
+        project_id: int,
+        question: str,
+        role_scope: str,
+        employee_id: Optional[int],
+        db: Session,
+    ) -> Dict[str, Any]:
+        q_lower = (question or "").lower()
+        project = db.query(Project).filter(Project.id == project_id).first()
+        is_demo = bool(project and project.is_demo)
 
-        # Query relevant database records
-        departing_emp = None
+        target_emp = None
         if employee_id:
-            departing_emp = db.query(EmployeeProfile).filter(EmployeeProfile.id == employee_id).first()
-        if not departing_emp:
-            departing_emp = db.query(EmployeeProfile).filter(
-                EmployeeProfile.project_id == project_id,
-                EmployeeProfile.role_title.ilike("%backend%")
-            ).first()
+            target_emp = (
+                db.query(EmployeeProfile)
+                .filter(EmployeeProfile.id == employee_id, EmployeeProfile.project_id == project_id)
+                .first()
+            )
+        if not target_emp:
+            target_emp = (
+                db.query(EmployeeProfile)
+                .filter(EmployeeProfile.project_id == project_id)
+                .order_by(EmployeeProfile.id.asc())
+                .first()
+            )
 
         citations: List[Dict[str, Any]] = []
         missing_notice: Optional[str] = None
-        contradictions: Optional[str] = None
-        follow_ups: List[str] = []
+        follow_ups: List[str] = [
+            "What APIs or modules are documented in this project?",
+            "Which bugs or technical debt items need attention?",
+            "What tasks are on the continuation checklist?",
+        ]
 
-        # 1. QUESTION: What was previous developer working on?
-        if any(k in q_lower for k in ["working on", "work on", "previous developer", "rahul", "contributed"]):
-            emp_name = departing_emp.name if departing_emp else "Lead Backend Developer (Rahul Sharma)"
-            answer = (
-                f"{emp_name} was primarily responsible for core backend development, focusing on:\n\n"
-                "1. **Authentication & RBAC:** Implemented complete JWT token authentication, bcrypt password hashing, and role-based permissions (PR #42, Commit a1b2c3d4).\n"
-                "2. **Database Models & Migrations:** Created SQLAlchemy models for student profiles and departments, establishing Alembic schema migrations (Commit e5f6g7h8).\n"
-                "3. **Payment Gateway Integration (Blocked):** Drafted Stripe webhook verification in PR #51, but could not complete simulated transactions due to missing gateway sandbox credentials from the campus finance office.\n"
-                "4. **Bug Fixes:** Resolved timezone expiration discrepancy on JWT tokens (Commit n3o4p5q6)."
+        # 1. Contributor / Previous Developer Work Summary
+        if any(k in q_lower for k in ["working on", "work on", "previous developer", "contributed", "commits", "rahul"]):
+            if not target_emp:
+                return {
+                    "answer": (
+                        "No contributor or employee profiles have been imported for this project yet. "
+                        "Connect a repository in Project Sources or create an employee profile first."
+                    ),
+                    "confidence": "INSUFFICIENT_EVIDENCE",
+                    "citations": [],
+                    "missing_evidence_notice": "Zero EmployeeProfile records exist for this project.",
+                    "contradictions_noted": None,
+                    "recommended_follow_ups": follow_ups,
+                }
+
+            commits = (
+                db.query(CommitRecord)
+                .filter(CommitRecord.project_id == project_id, CommitRecord.employee_id == target_emp.id)
+                .order_by(CommitRecord.timestamp.desc())
+                .all()
             )
-            citations = [
-                {"source_type": "commit", "title": "Commit a1b2c3d4: feat(auth)", "reference": "backend/app/api/auth.py", "quote_snippet": "Implement JWT token verification and user login endpoint"},
-                {"source_type": "pull_request", "title": "PR #42: JWT Authentication", "reference": "feature/jwt-auth -> main", "quote_snippet": "Implements login, signup, JWT bearer token verification, and role guards."},
-                {"source_type": "document", "title": "project_overview.pdf", "reference": "Section 2: Implemented Modules", "quote_snippet": "Student & Staff Authentication Module: Fully completed using FastAPI JWT bearer tokens."}
+            prs = (
+                db.query(PullRequestRecord)
+                .filter(PullRequestRecord.project_id == project_id, PullRequestRecord.employee_id == target_emp.id)
+                .all()
+            )
+
+            if not commits and not prs and not is_demo:
+                return {
+                    "answer": (
+                        f"Contributor profile **{target_emp.name}** ({target_emp.role_title}) currently has "
+                        "0 synced commits and 0 pull requests recorded in this project."
+                    ),
+                    "confidence": "INSUFFICIENT_EVIDENCE",
+                    "citations": [],
+                    "missing_evidence_notice": f"No commits or PRs attributed to {target_emp.name}.",
+                    "contradictions_noted": None,
+                    "recommended_follow_ups": follow_ups,
+                }
+
+            recent_commits = commits[:5]
+            commit_lines = "\n".join(
+                f"- `{c.commit_hash[:8]}` ({c.timestamp or 'date n/a'}): {c.message.splitlines()[0][:140]}"
+                for c in recent_commits
+            )
+            pr_lines = "\n".join(
+                f"- **PR #{p.pr_number}**: {p.title} ({'Merged' if p.is_merged else 'Open'})"
+                for p in prs[:5]
+            )
+            answer_sections = [
+                f"**{target_emp.name}** ({target_emp.role_title}) — recorded repository activity: **{len(commits)} commits**, **{len(prs)} pull requests**."
             ]
-            follow_ups = [
-                "Which APIs are incomplete?",
-                "Which bugs remain unresolved?",
-                "What tasks should I complete first?"
-            ]
-            return {
-                "answer": answer,
-                "confidence": "HIGH",
-                "citations": citations,
-                "missing_evidence_notice": None,
-                "contradictions_noted": None,
-                "recommended_follow_ups": follow_ups
-            }
+            if target_emp.contribution_summary:
+                answer_sections.append(target_emp.contribution_summary)
+            if commit_lines:
+                answer_sections.append("### Recent Verified Commits\n" + commit_lines)
+            if pr_lines:
+                answer_sections.append("### Pull Requests\n" + pr_lines)
 
-        # 2. QUESTION: Incomplete APIs
-        elif any(k in q_lower for k in ["api", "incomplete api", "unfinished endpoint", "endpoints"]):
-            incomplete_apis = db.query(APIEndpointRecord).filter(
-                APIEndpointRecord.project_id == project_id,
-                APIEndpointRecord.implementation_status != "COMPLETED"
-            ).all()
-
-            if incomplete_apis:
-                api_bullets = "\n".join([
-                    f"• **`{a.method} {a.endpoint_path}`** ({a.implementation_status}) — {a.description} (Source: {a.source_reference})"
-                    for a in incomplete_apis
-                ])
-                answer = (
-                    "The following API endpoints are currently incomplete or require testing before release:\n\n"
-                    f"{api_bullets}\n\n"
-                    "**Critical Blocker:** The Payment Checkout and Webhook endpoints require merchant sandbox credentials from the Bursar's office before testing can proceed."
-                )
-                for a in incomplete_apis:
-                    citations.append({
-                        "source_type": "api",
-                        "title": f"API Endpoint: {a.method} {a.endpoint_path}",
-                        "reference": a.source_reference or "backend/app/api/payments.py",
-                        "quote_snippet": a.description
-                    })
-            else:
-                answer = "All documented APIs have been marked completed, though several endpoints lack automated unit test coverage."
-                missing_notice = "API specifications for password recovery have not yet been coded."
-
-            follow_ups = [
-                "Who can help me understand the payment module?",
-                "Which frontend modules depend on this endpoint?",
-                "Which files should I inspect before modifying authentication?"
-            ]
-            return {
-                "answer": answer,
-                "confidence": "HIGH",
-                "citations": citations,
-                "missing_evidence_notice": missing_notice,
-                "contradictions_noted": None,
-                "recommended_follow_ups": follow_ups
-            }
-
-        # 3. QUESTION: Unresolved Bugs / Failed Tests
-        elif any(k in q_lower for k in ["bug", "defect", "fail", "issue", "debt", "error"]):
-            bugs = db.query(BugDebtItem).filter(
-                BugDebtItem.project_id == project_id,
-                BugDebtItem.classification != "RESOLVED"
-            ).all()
-
-            if bugs:
-                bug_bullets = "\n".join([
-                    f"• **[{b.issue_code}] {b.title}** (`{b.classification}`, Severity: {b.severity.upper()})\n"
-                    f"  - *Location:* `{b.file_path or 'N/A'}` (Line {b.line_number or 'N/A'})\n"
-                    f"  - *Why Unresolved:* {b.why_unresolved}\n"
-                    f"  - *Recommended Next Action:* {b.recommended_next_action}"
-                    for b in bugs
-                ])
-                answer = (
-                    f"Identified {len(bugs)} active technical debt items and unresolved bugs:\n\n"
-                    f"{bug_bullets}"
-                )
-                for b in bugs:
-                    citations.append({
-                        "source_type": "bug",
-                        "title": f"{b.issue_code}: {b.title}",
-                        "reference": b.file_path or "backend",
-                        "quote_snippet": b.evidence_snippet
-                    })
-            else:
-                answer = "No unresolved bugs are currently recorded in the active sprint tracker."
-
-            follow_ups = [
-                "What was the last failed approach?",
-                "What tasks should I complete first?",
-                "What was the previous backend developer working on?"
-            ]
-            return {
-                "answer": answer,
-                "confidence": "HIGH",
-                "citations": citations,
-                "missing_evidence_notice": None,
-                "contradictions_noted": None,
-                "recommended_follow_ups": follow_ups
-            }
-
-        # 4. QUESTION: Why was JWT / architecture decision made?
-        elif any(k in q_lower for k in ["why", "decision", "jwt", "sqlite", "postgres", "reason"]):
-            decisions = db.query(Decision).filter(Decision.project_id == project_id).all()
-            answer_parts = []
-            for d in decisions:
-                answer_parts.append(
-                    f"• **{d.title}:** {d.description}\n"
-                    f"  - *Reasoning:* {d.reasoning or 'Decision identified, but original reasoning is not available in the connected sources.'}\n"
-                    f"  - *Source:* {d.source_reference or 'Meeting Retrospective'}"
-                )
+            for c in recent_commits[:3]:
                 citations.append({
-                    "source_type": "decision",
-                    "title": d.title,
-                    "reference": d.source_reference or "Retrospective Notes",
-                    "quote_snippet": d.reasoning
+                    "source_type": "CODE_COMMIT",
+                    "title": f"Commit {c.commit_hash[:8]}",
+                    "reference": c.source_url or c.branch or "git",
+                    "quote_snippet": c.message.splitlines()[0][:140],
+                })
+            for p in prs[:2]:
+                citations.append({
+                    "source_type": "PULL_REQUEST",
+                    "title": f"PR #{p.pr_number}: {p.title}",
+                    "reference": f"{p.source_branch} -> {p.target_branch}",
+                    "quote_snippet": (p.description or p.review_notes or p.title)[:140],
                 })
 
-            if not answer_parts:
-                answer = "Decision records show that JWT authentication was selected for stateless horizontal scaling, and SQLite was chosen for zero-dependency local development with SQLAlchemy 2.0 enabling PostgreSQL production parity."
-            else:
-                answer = "Recorded architectural decisions from authorized project sources:\n\n" + "\n\n".join(answer_parts)
-
-            follow_ups = [
-                "Which files should I inspect before modifying authentication?",
-                "What tasks should I complete first?"
-            ]
             return {
-                "answer": answer,
-                "confidence": "HIGH",
+                "answer": "\n\n".join(answer_sections),
+                "confidence": "HIGH" if citations else "MEDIUM",
                 "citations": citations,
                 "missing_evidence_notice": None,
                 "contradictions_noted": None,
-                "recommended_follow_ups": follow_ups
+                "recommended_follow_ups": follow_ups,
             }
 
-        # 5. QUESTION: Continuation Checklist / First Tasks
-        elif any(k in q_lower for k in ["first", "checklist", "start", "continuation", "day 1", "priority"]):
-            actions = db.query(ContinuationActionItem).filter(
-                ContinuationActionItem.project_id == project_id
-            ).all()
-
-            day1_acts = [a for a in actions if a.phase == "DAY_1"]
-            day23_acts = [a for a in actions if a.phase == "DAY_2_3"]
-            week1_acts = [a for a in actions if a.phase == "WEEK_1"]
-
-            answer = (
-                "Here is your recommended initial continuation checklist:\n\n"
-                "### Day 1: System Familiarization\n" +
-                ("\n".join([f"- [ ] **{a.title}:** {a.description}" for a in day1_acts]) if day1_acts else "- Review architecture overview and security middleware.") +
-                "\n\n### Day 2–3: Blocker Resolution\n" +
-                ("\n".join([f"- [ ] **{a.title}:** {a.description}" for a in day23_acts]) if day23_acts else "- Coordinate with Sarah on payment sandbox credentials.") +
-                "\n\n### Week 1: Feature Integration\n" +
-                ("\n".join([f"- [ ] **{a.title}:** {a.description}" for a in week1_acts]) if week1_acts else "- Complete webhook HMAC verification and write automated tests.")
-            )
-
-            citations = [
-                {"source_type": "task", "title": "Continuity Action Plan", "reference": "Continuity Blueprint", "quote_snippet": "Prioritized 30-60-90 day continuation steps"}
-            ]
-
-            follow_ups = [
-                "What was the previous backend developer working on?",
-                "Which APIs are incomplete?",
-                "Who can help me understand the payment module?"
-            ]
-            return {
-                "answer": answer,
-                "confidence": "HIGH",
-                "citations": citations,
-                "missing_evidence_notice": None,
-                "contradictions_noted": None,
-                "recommended_follow_ups": follow_ups
-            }
-
-        # 6. QUESTION: Who can help / Contacts
-        elif any(k in q_lower for k in ["who", "contact", "person", "team", "help"]):
-            employees = db.query(EmployeeProfile).filter(EmployeeProfile.project_id == project_id).all()
-            emp_lines = "\n".join([
-                f"• **{e.name}** ({e.role_title}, {e.department}) — Responsibilities: {', '.join(e.responsibilities) if isinstance(e.responsibilities, list) else 'General'}"
-                for e in employees
-            ])
-            answer = (
-                "Key project contacts who hold domain knowledge:\n\n"
-                f"{emp_lines}\n\n"
-                "**Recommendation:** For questions regarding payment gateway credentials or sprint priorities, contact **Sarah Chen (Product Manager)**. For core event bus architecture, contact **Alex Kumar (Core System Developer)**."
-            )
-            citations = [
-                {"source_type": "document", "title": "meeting_notes.txt", "reference": "Sprint Attendees", "quote_snippet": "Rahul (Lead Dev), Sarah (Product Manager), Alex (Frontend/Core Engineer)"}
-            ]
-            follow_ups = [
-                "What was the previous backend developer working on?",
-                "Which APIs are incomplete?"
-            ]
-            return {
-                "answer": answer,
-                "confidence": "HIGH",
-                "citations": citations,
-                "missing_evidence_notice": None,
-                "contradictions_noted": None,
-                "recommended_follow_ups": follow_ups
-            }
-
-        # 7. Semantic RAG fallback over document chunks
-        else:
-            chunks = vector_store.search(project_id=project_id, query=question, n_results=3)
-            if chunks:
-                combined_quotes = "\n\n".join([f"Quote from Document: \"{c['text']}\"" for c in chunks])
-                answer = (
-                    f"Based on authorized project documents:\n\n{chunks[0]['text'][:400]}...\n\n"
-                    "Every claim in this answer is directly grounded in project documentation."
+        # 2. APIs / Endpoints
+        elif any(k in q_lower for k in ["api", "endpoint", "route", "unfinished endpoint"]):
+            apis = db.query(APIEndpointRecord).filter(APIEndpointRecord.project_id == project_id).all()
+            if apis:
+                bullets = "\n".join(
+                    f"- **`{a.method} {a.endpoint_path}`** (`{a.implementation_status}`, module: `{a.backend_module}`) — {a.description or ''}"
+                    for a in apis[:15]
                 )
-                citations = [
-                    {"source_type": "document", "title": c["metadata"].get("filename", "Project Document"), "reference": f"Page {c['metadata'].get('page_number', 1)}", "quote_snippet": c["text"][:120]}
-                    for c in chunks
-                ]
-                confidence = "MEDIUM"
+                answer = f"Recorded {len(apis)} API endpoints in project sources:\n\n{bullets}"
+                for a in apis[:5]:
+                    citations.append({
+                        "source_type": "API_SPEC",
+                        "title": f"{a.method} {a.endpoint_path}",
+                        "reference": a.source_reference or a.backend_module,
+                        "quote_snippet": (a.description or a.endpoint_path)[:140],
+                    })
+                confidence = "HIGH"
             else:
-                answer = (
-                    "I could not find sufficient evidence in the authorized project sources to reliably answer this question. "
-                    "To prevent hallucination, Continuum AI only asserts facts with verified source citations."
-                )
+                answer = "No API endpoints have been extracted from connected repository files or documents for this project yet."
+                missing_notice = "Zero APIEndpointRecord rows found. Sync source code and run Reconstruct AI on a contributor."
                 confidence = "INSUFFICIENT_EVIDENCE"
-                missing_notice = "No matching document chunks or commits found for the specified query."
 
             return {
                 "answer": answer,
@@ -278,12 +169,197 @@ class AskProjectAIService:
                 "citations": citations,
                 "missing_evidence_notice": missing_notice,
                 "contradictions_noted": None,
-                "recommended_follow_ups": [
-                    "What was the previous backend developer working on?",
-                    "Which APIs are incomplete?",
-                    "What tasks should I complete first?"
-                ]
+                "recommended_follow_ups": follow_ups,
             }
 
-ask_ai_service = AskProjectAIService()
+        # 3. Unresolved Bugs / Technical Debt
+        elif any(k in q_lower for k in ["bug", "defect", "fail", "issue", "debt", "error"]):
+            bugs = (
+                db.query(BugDebtItem)
+                .filter(BugDebtItem.project_id == project_id, BugDebtItem.classification != "RESOLVED")
+                .all()
+            )
+            if bugs:
+                bug_bullets = "\n".join(
+                    f"- **[{b.issue_code}] {b.title}** (`{b.classification}`, Severity: {b.severity.upper()})\n"
+                    f"  - *Module / File:* `{b.file_path or b.affected_module}`\n"
+                    f"  - *Next Action:* {b.recommended_next_action or 'Inspect item details.'}"
+                    for b in bugs[:12]
+                )
+                answer = f"Identified {len(bugs)} bug and technical debt items from project records:\n\n{bug_bullets}"
+                for b in bugs[:5]:
+                    citations.append({
+                        "source_type": "CODE_COMMIT",
+                        "title": f"{b.issue_code}: {b.title}",
+                        "reference": b.file_path or b.affected_module,
+                        "quote_snippet": (b.evidence_snippet or b.description)[:140],
+                    })
+                confidence = "HIGH"
+            else:
+                answer = "No open bugs or technical debt items are currently recorded in this project."
+                missing_notice = "Zero active BugDebtItem entries found."
+                confidence = "MEDIUM"
 
+            return {
+                "answer": answer,
+                "confidence": confidence,
+                "citations": citations,
+                "missing_evidence_notice": missing_notice,
+                "contradictions_noted": None,
+                "recommended_follow_ups": follow_ups,
+            }
+
+        # 4. Architecture Decisions / Migrations
+        elif any(k in q_lower for k in ["why", "decision", "architecture", "migration", "schema", "database"]):
+            decisions = db.query(Decision).filter(Decision.project_id == project_id).all()
+            schemas = db.query(DatabaseSchemaRecord).filter(DatabaseSchemaRecord.project_id == project_id).all()
+            answer_parts: List[str] = []
+            for d in decisions[:10]:
+                answer_parts.append(
+                    f"- **{d.title}:** {d.description}\n"
+                    f"  - *Reasoning:* {d.reasoning or 'Decision recorded; original rationale unavailable in sources.'}\n"
+                    f"  - *Source:* {d.source_reference or 'Project sources'}"
+                )
+                citations.append({
+                    "source_type": "DOCUMENT",
+                    "title": d.title,
+                    "reference": d.source_reference or "Project Decisions",
+                    "quote_snippet": (d.reasoning or d.description)[:140],
+                })
+            for sc in schemas[:5]:
+                answer_parts.append(f"- **Schema `{sc.table_name}` ({sc.model_name}):** {sc.description or 'Table definition extracted'}")
+                citations.append({
+                    "source_type": "DATABASE_SCHEMA",
+                    "title": sc.model_name,
+                    "reference": sc.migration_script or sc.table_name,
+                    "quote_snippet": (sc.description or sc.table_name)[:140],
+                })
+
+            if answer_parts:
+                answer = "Recorded architectural decisions and schema findings from authorized project sources:\n\n" + "\n".join(answer_parts)
+                confidence = "HIGH"
+            else:
+                answer = (
+                    "No explicit architecture decisions or database schema migrations were found in the indexed sources for this project."
+                )
+                missing_notice = "Zero Decision or DatabaseSchemaRecord rows extracted for this project."
+                confidence = "INSUFFICIENT_EVIDENCE"
+
+            return {
+                "answer": answer,
+                "confidence": confidence,
+                "citations": citations,
+                "missing_evidence_notice": missing_notice,
+                "contradictions_noted": None,
+                "recommended_follow_ups": follow_ups,
+            }
+
+        # 5. Continuation Checklist / Tasks
+        elif any(k in q_lower for k in ["first", "checklist", "start", "continuation", "day 1", "priority", "task"]):
+            actions = db.query(ContinuationActionItem).filter(ContinuationActionItem.project_id == project_id).all()
+            tasks = db.query(Task).filter(Task.project_id == project_id).all()
+
+            if actions:
+                lines = "\n".join(f"- [{a.phase}] **{a.title}:** {a.description or ''}" for a in actions[:12])
+                answer = f"Recommended continuation actions grounded in project evidence:\n\n{lines}"
+                citations.append({
+                    "source_type": "DOCUMENT",
+                    "title": "Continuation Action Plan",
+                    "reference": "Employee Knowledge Passport",
+                    "quote_snippet": actions[0].evidence_snippet or actions[0].title,
+                })
+                confidence = "HIGH"
+            elif tasks:
+                lines = "\n".join(f"- ({t.status.upper()}) **{t.title}** — Owner: {t.owner}" for t in tasks[:12])
+                answer = f"Project tasks currently tracked:\n\n{lines}"
+                citations.append({
+                    "source_type": "DOCUMENT",
+                    "title": "Project Task Board",
+                    "reference": tasks[0].source_reference or "Tasks",
+                    "quote_snippet": tasks[0].title,
+                })
+                confidence = "MEDIUM"
+            else:
+                answer = "No continuation checklist actions or tasks have been generated yet. Run Reconstruct AI on a contributor passport first."
+                missing_notice = "Zero ContinuationActionItem or Task entries recorded."
+                confidence = "INSUFFICIENT_EVIDENCE"
+
+            return {
+                "answer": answer,
+                "confidence": confidence,
+                "citations": citations,
+                "missing_evidence_notice": missing_notice,
+                "contradictions_noted": None,
+                "recommended_follow_ups": follow_ups,
+            }
+
+        # 6. Contacts / Team Ownership
+        elif any(k in q_lower for k in ["who", "contact", "person", "team", "help", "contributor"]):
+            employees = db.query(EmployeeProfile).filter(EmployeeProfile.project_id == project_id).all()
+            if employees:
+                emp_lines = "\n".join(
+                    f"- **{e.name}** ({e.role_title}, {e.department}) — Areas: {', '.join(e.responsibilities) if isinstance(e.responsibilities, list) and e.responsibilities else 'General repository ownership'}"
+                    for e in employees
+                )
+                answer = f"Discovered contributors and project profiles holding domain context:\n\n{emp_lines}"
+                citations = [
+                    {
+                        "source_type": "DOCUMENT",
+                        "title": e.name,
+                        "reference": e.employee_id_code or f"Employee #{e.id}",
+                        "quote_snippet": (e.contribution_summary or e.role_title)[:140],
+                    }
+                    for e in employees[:4]
+                ]
+                confidence = "HIGH"
+            else:
+                answer = "No employee profiles or repository contributors are currently registered for this project."
+                missing_notice = "Zero EmployeeProfile records found."
+                confidence = "INSUFFICIENT_EVIDENCE"
+
+            return {
+                "answer": answer,
+                "confidence": confidence,
+                "citations": citations,
+                "missing_evidence_notice": missing_notice,
+                "contradictions_noted": None,
+                "recommended_follow_ups": follow_ups,
+            }
+
+        # 7. Semantic Vector RAG over project documents & indexed repository files
+        chunks = vector_store.search(project_id=project_id, query=question, n_results=3)
+        if chunks:
+            excerpts = "\n\n".join(
+                f"> **Source `{c['metadata'].get('filename', 'Document')}`:**\n> {c['text'][:350]}"
+                for c in chunks[:2]
+            )
+            answer = f"Based on indexed sources for **{project.name if project else 'this project'}**:\n\n{excerpts}"
+            citations = [
+                {
+                    "source_type": "DOCUMENT",
+                    "title": c["metadata"].get("filename", "Project Document"),
+                    "reference": f"Page {c['metadata'].get('page_number', 1)}",
+                    "quote_snippet": c["text"][:140],
+                }
+                for c in chunks
+            ]
+            confidence = "MEDIUM"
+        else:
+            answer = (
+                "No matching indexed repository files, commits, or documents were found to answer this question reliably. "
+                "To avoid hallucination, Continuum AI only reports claims backed by ingested project sources."
+            )
+            confidence = "INSUFFICIENT_EVIDENCE"
+            missing_notice = "No matching document chunks or repository evidence found."
+
+        return {
+            "answer": answer,
+            "confidence": confidence,
+            "citations": citations,
+            "missing_evidence_notice": missing_notice,
+            "contradictions_noted": None,
+            "recommended_follow_ups": follow_ups,
+        }
+
+
+ask_ai_service = AskProjectAIService()
