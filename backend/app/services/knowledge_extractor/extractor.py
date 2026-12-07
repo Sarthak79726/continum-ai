@@ -1,7 +1,7 @@
 from typing import Dict, Any, List
 from sqlalchemy.orm import Session
 from app.models.all_models import (
-    Project, Document, ExtractedKnowledge, Task, Decision, Risk, Dependency, AuditLog,
+    Project, Document, ConflictItem, Evidence, ExtractedKnowledge, Task, Decision, Risk, Dependency, AuditLog,
     VerificationStatus
 )
 from app.schemas.all_schemas import ProjectAnalysisPayload
@@ -50,13 +50,42 @@ class KnowledgeExtractor:
         if conflicts:
             for conf in conflicts:
                 validated_payload.unresolved_questions.append(conf)
+                q_title = conf.get("question", "Conflicting Task Status")[:255]
+                existing_conf = (
+                    self.db.query(ConflictItem)
+                    .filter(ConflictItem.project_id == self.project.id, ConflictItem.title == q_title)
+                    .first()
+                )
+                if not existing_conf:
+                    self.db.add(
+                        ConflictItem(
+                            project_id=self.project.id,
+                            title=q_title,
+                            statement_a=conf.get("details", "Conflicting status reported in primary source."),
+                            source_a=conf.get("source_document", "Project Sources"),
+                            statement_b="Alternate status reported across inspected project evidence.",
+                            source_b="Cross-Document Verifier",
+                            conflict_type="status_mismatch",
+                            resolution_status="open",
+                        )
+                    )
 
-        # 5. Clear old extracted records for this project to keep state clean & current
-        self.db.query(Task).filter(Task.project_id == self.project.id).delete()
-        self.db.query(Decision).filter(Decision.project_id == self.project.id).delete()
-        self.db.query(Risk).filter(Risk.project_id == self.project.id).delete()
-        self.db.query(Dependency).filter(Dependency.project_id == self.project.id).delete()
-        self.db.query(ExtractedKnowledge).filter(ExtractedKnowledge.project_id == self.project.id).delete()
+        # 5. Clear old extracted records safely (respecting FK constraints)
+        ev_ids = [
+            eid for (eid,) in self.db.query(Evidence.id).filter(Evidence.project_id == self.project.id).all()
+        ]
+        if ev_ids:
+            self.db.query(Task).filter(Task.project_id == self.project.id).update(
+                {"evidence_id": None}, synchronize_session=False
+            )
+            self.db.query(Evidence).filter(Evidence.project_id == self.project.id).update(
+                {"knowledge_id": None}, synchronize_session=False
+            )
+        self.db.query(Task).filter(Task.project_id == self.project.id).delete(synchronize_session=False)
+        self.db.query(Decision).filter(Decision.project_id == self.project.id).delete(synchronize_session=False)
+        self.db.query(Risk).filter(Risk.project_id == self.project.id).delete(synchronize_session=False)
+        self.db.query(Dependency).filter(Dependency.project_id == self.project.id).delete(synchronize_session=False)
+        self.db.query(ExtractedKnowledge).filter(ExtractedKnowledge.project_id == self.project.id).delete(synchronize_session=False)
         self.db.commit()
 
         # 6. Save ExtractedKnowledge records
@@ -214,5 +243,9 @@ class KnowledgeExtractor:
         self.db.add(audit)
         self.db.commit()
 
-        return validated_payload.model_dump()
+        out = validated_payload.model_dump()
+        out["analysis_mode"] = getattr(self.ai_engine, "analysis_mode", "deterministic_local")
+        out["provider_name"] = getattr(self.ai_engine, "provider_name", "deterministic_local")
+        out["fallback_reason"] = getattr(self.ai_engine, "fallback_reason", None)
+        return out
 

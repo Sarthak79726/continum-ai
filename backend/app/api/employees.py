@@ -9,13 +9,13 @@ logger = logging.getLogger("continuum.employees")
 from app.database.session import get_db
 from app.core.dependencies import get_current_user, check_project_access
 from app.models.all_models import (
-    User, UserRole, EmployeeProfile, EmployeeHandover, ContinuationActionItem,
-    HandoverLifecycleStatus
+    AuditLog, User, UserRole, Project, ProjectMembership, EmployeeProfile, EmployeeHandover,
+    ContinuationActionItem, HandoverLifecycleStatus
 )
 from app.schemas.all_schemas import (
     EmployeeProfileCreate, EmployeeProfileUpdate, EmployeeProfileResponse,
     EmployeePassportResponse, ContinuationActionItemResponse,
-    HandoverInitiateRequest, HandoverAcknowledgeRequest,
+    HandoverInitiateRequest, HandoverAcknowledgeRequest, HandoverTransitionRequest,
     EmployeeHandoverResponse, IncomingWorkspaceResponse,
 )
 from app.services.employee_passport.passport_service import passport_service
@@ -92,15 +92,96 @@ def complete_employee_handover(
         allowed_roles=[UserRole.ADMIN.value, UserRole.PROJECT_MANAGER.value],
     )
     try:
-        return passport_service.complete_handover(
+        res = passport_service.complete_handover(
             handover_id=handover_id,
             project_id=handover.project_id,
             comments=req.comments if req else None,
             db=db,
             actor_user=current_user,
         )
+        db.add(
+            AuditLog(
+                user_id=current_user.id,
+                project_id=handover.project_id,
+                action="HANDOVER_COMPLETED",
+                details=f"Handover #{handover_id} marked COMPLETED by {current_user.name}.",
+            )
+        )
+        db.commit()
+        return res
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+@router.post("/handovers/{handover_id}/transition", response_model=EmployeeHandoverResponse)
+def transition_employee_handover(
+    handover_id: int,
+    req: HandoverTransitionRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Manager/admin lifecycle transition (submit_review, approve, request_changes, reopen, cancel)."""
+    handover = db.query(EmployeeHandover).filter(EmployeeHandover.id == handover_id).first()
+    if not handover:
+        raise HTTPException(status_code=404, detail="Handover not found")
+
+    check_project_access(
+        handover.project_id,
+        current_user,
+        db,
+        allowed_roles=[UserRole.ADMIN.value, UserRole.PROJECT_MANAGER.value],
+    )
+    try:
+        res = passport_service.transition_handover(
+            handover_id=handover_id,
+            project_id=handover.project_id,
+            action=req.action,
+            comments=req.comments,
+            db=db,
+            actor_user=current_user,
+        )
+        db.add(
+            AuditLog(
+                user_id=current_user.id,
+                project_id=handover.project_id,
+                action="HANDOVER_TRANSITION",
+                details=f"Handover #{handover_id} transitioned via '{req.action}' by {current_user.name}.",
+            )
+        )
+        db.commit()
+        return res
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+def _validate_project_user_link(project: Project, user_id: Optional[int], db: Session) -> None:
+    if user_id is None:
+        return
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="Linked user account not found.")
+    if project.owner_id == user_id:
+        return
+    is_member = db.query(ProjectMembership).filter(
+        ProjectMembership.project_id == project.id,
+        ProjectMembership.user_id == user_id,
+    ).first()
+    if not is_member:
+        raise HTTPException(
+            status_code=400,
+            detail="Linked user must already be an owner or member of this project.",
+        )
+
+def _validate_project_successor(project_id: int, employee_id: Optional[int], successor_id: Optional[int], db: Session) -> Optional[str]:
+    if successor_id is None:
+        return None
+    if employee_id is not None and successor_id == employee_id:
+        raise HTTPException(status_code=400, detail="An employee cannot be assigned as their own successor.")
+    succ = db.query(EmployeeProfile).filter(
+        EmployeeProfile.id == successor_id,
+        EmployeeProfile.project_id == project_id,
+    ).first()
+    if not succ:
+        raise HTTPException(status_code=400, detail="Successor employee does not belong to this project.")
+    return succ.name
 
 @router.post("/project/{project_id}", response_model=EmployeeProfileResponse)
 def create_employee_profile(
@@ -109,14 +190,39 @@ def create_employee_profile(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    """Create a new employee profile under a project."""
-    check_project_access(
+    """Create a new employee profile under a project (supports zero-commit new joiners & optional work email linking)."""
+    project = check_project_access(
         project_id, current_user, db,
         allowed_roles=[UserRole.ADMIN.value, UserRole.PROJECT_MANAGER.value]
     )
+    resolved_user_id = emp_in.user_id
+    if resolved_user_id is None and emp_in.email:
+        email_clean = emp_in.email.strip().lower()
+        matched_user = db.query(User).filter(User.email == email_clean).first()
+        if matched_user:
+            resolved_user_id = matched_user.id
+            if project.owner_id != matched_user.id:
+                existing_m = db.query(ProjectMembership).filter(
+                    ProjectMembership.project_id == project.id,
+                    ProjectMembership.user_id == matched_user.id,
+                ).first()
+                if not existing_m:
+                    req_role = (emp_in.project_role or UserRole.INCOMING_MEMBER.value).strip().upper()
+                    if req_role not in (
+                        UserRole.PROJECT_MANAGER.value,
+                        UserRole.TEAM_MEMBER.value,
+                        UserRole.INCOMING_MEMBER.value,
+                    ):
+                        req_role = UserRole.INCOMING_MEMBER.value
+                    db.add(ProjectMembership(project_id=project.id, user_id=matched_user.id, role=req_role))
+                    db.flush()
+
+    _validate_project_user_link(project, resolved_user_id, db)
+    succ_name = _validate_project_successor(project_id, None, emp_in.assigned_successor_id, db)
+
     emp = EmployeeProfile(
         project_id=project_id,
-        user_id=emp_in.user_id,
+        user_id=resolved_user_id,
         name=emp_in.name,
         employee_id_code=emp_in.employee_id_code,
         role_title=emp_in.role_title,
@@ -124,12 +230,59 @@ def create_employee_profile(
         responsibilities=emp_in.responsibilities or [],
         date_joined=emp_in.date_joined,
         handover_status=emp_in.handover_status or HandoverLifecycleStatus.ACTIVE.value,
+        assigned_successor_id=emp_in.assigned_successor_id,
         contribution_summary=emp_in.contribution_summary
     )
     db.add(emp)
+    db.add(
+        AuditLog(
+            user_id=current_user.id,
+            project_id=project.id,
+            action="EMPLOYEE_PROFILE_CREATED",
+            details=f"Added employee profile '{emp.name}' ({emp.role_title}) to '{project.name}'.",
+        )
+    )
     db.commit()
     db.refresh(emp)
-    return EmployeeProfileResponse.model_validate(emp)
+    res = EmployeeProfileResponse.model_validate(emp)
+    res.successor_name = succ_name
+    return res
+
+@router.delete("/{employee_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_employee_profile(
+    employee_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Delete an employee profile cleanly while preserving project integrity."""
+    emp = db.query(EmployeeProfile).filter(EmployeeProfile.id == employee_id).first()
+    if not emp:
+        raise HTTPException(status_code=404, detail="Employee not found")
+    check_project_access(
+        emp.project_id,
+        current_user,
+        db,
+        allowed_roles=[UserRole.ADMIN.value, UserRole.PROJECT_MANAGER.value],
+    )
+    db.query(EmployeeProfile).filter(
+        EmployeeProfile.project_id == emp.project_id,
+        EmployeeProfile.assigned_successor_id == employee_id,
+    ).update({"assigned_successor_id": None})
+    db.query(EmployeeHandover).filter(
+        (EmployeeHandover.departing_employee_id == employee_id)
+        | (EmployeeHandover.successor_employee_id == employee_id)
+    ).delete(synchronize_session=False)
+    db.add(
+        AuditLog(
+            user_id=current_user.id,
+            project_id=emp.project_id,
+            action="EMPLOYEE_PROFILE_DELETED",
+            details=f"Removed employee profile '{emp.name}' (id={employee_id}).",
+        )
+    )
+    db.delete(emp)
+    db.commit()
+    return None
 
 @router.get("/{employee_id}", response_model=EmployeeProfileResponse)
 def get_employee_profile(
@@ -146,7 +299,10 @@ def get_employee_profile(
 
     succ_name = None
     if emp.assigned_successor_id:
-        succ = db.query(EmployeeProfile).filter(EmployeeProfile.id == emp.assigned_successor_id).first()
+        succ = db.query(EmployeeProfile).filter(
+            EmployeeProfile.id == emp.assigned_successor_id,
+            EmployeeProfile.project_id == emp.project_id,
+        ).first()
         if succ:
             succ_name = succ.name
     res = EmployeeProfileResponse.model_validate(emp)
@@ -165,17 +321,30 @@ def update_employee_profile(
     if not emp:
         raise HTTPException(status_code=404, detail="Employee not found")
 
-    check_project_access(
+    project = check_project_access(
         emp.project_id, current_user, db,
         allowed_roles=[UserRole.ADMIN.value, UserRole.PROJECT_MANAGER.value]
     )
 
-    for field, val in emp_update.model_dump(exclude_unset=True).items():
+    updates = emp_update.model_dump(exclude_unset=True)
+    if "user_id" in updates:
+        _validate_project_user_link(project, updates["user_id"], db)
+    if "assigned_successor_id" in updates:
+        _validate_project_successor(emp.project_id, emp.id, updates["assigned_successor_id"], db)
+
+    for field, val in updates.items():
         setattr(emp, field, val)
 
     db.commit()
     db.refresh(emp)
-    return EmployeeProfileResponse.model_validate(emp)
+    res = EmployeeProfileResponse.model_validate(emp)
+    if emp.assigned_successor_id:
+        succ = db.query(EmployeeProfile).filter(
+            EmployeeProfile.id == emp.assigned_successor_id,
+            EmployeeProfile.project_id == emp.project_id,
+        ).first()
+        res.successor_name = succ.name if succ else None
+    return res
 
 def _log_passport_validation_error(action: str, employee_id: int, ve: ValidationError) -> None:
     """Log safe Pydantic field paths and error types without exposing confidential payload values."""
@@ -302,6 +471,46 @@ def initiate_employee_handover(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
+@router.post("/handovers/{handover_id}/transition", response_model=EmployeeHandoverResponse)
+def transition_employee_handover(
+    handover_id: int,
+    req: HandoverTransitionRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Manager/admin lifecycle transition (submit_review, approve, request_changes, reopen, cancel)."""
+    handover = db.query(EmployeeHandover).filter(EmployeeHandover.id == handover_id).first()
+    if not handover:
+        raise HTTPException(status_code=404, detail="Handover not found")
+
+    check_project_access(
+        handover.project_id,
+        current_user,
+        db,
+        allowed_roles=[UserRole.ADMIN.value, UserRole.PROJECT_MANAGER.value],
+    )
+    try:
+        res = passport_service.transition_handover(
+            handover_id=handover_id,
+            project_id=handover.project_id,
+            action=req.action,
+            comments=req.comments,
+            db=db,
+            actor_user=current_user,
+        )
+        db.add(
+            AuditLog(
+                user_id=current_user.id,
+                project_id=handover.project_id,
+                action="HANDOVER_TRANSITION",
+                details=f"Handover #{handover_id} transitioned via '{req.action}' by {current_user.name}.",
+            )
+        )
+        db.commit()
+        return res
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
 @router.post("/{employee_id}/handover/acknowledge")
 def acknowledge_employee_handover(
     employee_id: int,
@@ -327,6 +536,46 @@ def acknowledge_employee_handover(
         return res
     except PermissionError as pe:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(pe))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+@router.post("/handovers/{handover_id}/transition", response_model=EmployeeHandoverResponse)
+def transition_employee_handover(
+    handover_id: int,
+    req: HandoverTransitionRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Manager/admin lifecycle transition (submit_review, approve, request_changes, reopen, cancel)."""
+    handover = db.query(EmployeeHandover).filter(EmployeeHandover.id == handover_id).first()
+    if not handover:
+        raise HTTPException(status_code=404, detail="Handover not found")
+
+    check_project_access(
+        handover.project_id,
+        current_user,
+        db,
+        allowed_roles=[UserRole.ADMIN.value, UserRole.PROJECT_MANAGER.value],
+    )
+    try:
+        res = passport_service.transition_handover(
+            handover_id=handover_id,
+            project_id=handover.project_id,
+            action=req.action,
+            comments=req.comments,
+            db=db,
+            actor_user=current_user,
+        )
+        db.add(
+            AuditLog(
+                user_id=current_user.id,
+                project_id=handover.project_id,
+                action="HANDOVER_TRANSITION",
+                details=f"Handover #{handover_id} transitioned via '{req.action}' by {current_user.name}.",
+            )
+        )
+        db.commit()
+        return res
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 

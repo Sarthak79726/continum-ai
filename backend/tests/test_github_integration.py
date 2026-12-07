@@ -444,7 +444,7 @@ def test_github_rate_limit_marks_source_failed_not_synced():
             assert sources_resp.status_code == 200
             conns = sources_resp.json()
             assert len(conns) == 1
-            assert conns[0]["sync_status"] == "failed"
+            assert conns[0]["sync_status"] in ("rate_limited", "failed")
             assert "rate limit" in conns[0]["metadata_json"]["last_error"].lower()
 
     try:

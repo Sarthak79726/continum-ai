@@ -166,154 +166,110 @@ def _slug_identifier(text: str) -> str:
 
 def _select_candidate_files_for_indexing(tree_blobs: List[Dict[str, Any]]) -> Tuple[List[str], List[str]]:
     """
-    Selects bounded lightweight documentation and source files from a repository git tree.
-    Skips binaries, checkpoints, huge datasets, and vendored folders for low-memory compatibility.
+    Selects bounded documentation, manifest, config, test, and source code files
+    from a repository git tree for AST intelligence and semantic indexing.
     """
     doc_paths: List[str] = []
-    code_paths: List[str] = []
+    priority_code_paths: List[str] = []
+    other_code_paths: List[str] = []
+
+    _PRIORITY_CODE_HINTS = ("api", "route", "router", "app", "main", "model", "schema", "service", "train", "nlp", "ml", "test")
 
     for entry in tree_blobs:
         if entry.get("type") != "blob":
             continue
         path = (entry.get("path") or "").strip()
         size = int(entry.get("size") or 0)
-        if not path or size <= 0 or size > 85_000:
-            continue
         parts = {seg.lower() for seg in path.replace("\\", "/").split("/")}
         if parts & _SKIP_DIR_PARTS:
             continue
         low = path.lower()
+        base = low.rsplit("/", 1)[-1]
         ext = f".{low.rsplit('.', 1)[-1]}" if "." in low else ""
-        if ext in _BINARY_OR_HEAVY_EXTS or low.endswith(".base64.txt"):
+        if ext in _BINARY_OR_HEAVY_EXTS or low.endswith((".base64.txt", ".min.js", ".min.css", ".bundle.js")):
             continue
-        if low.endswith(".md") or low in ("requirements.txt", "package.json", "pyproject.toml", "vercel.json", "dockerfile"):
+        is_code = ext in {".py", ".ts", ".tsx", ".js", ".jsx", ".sql"}
+        max_bytes = 350_000 if is_code else 85_000
+        if not path or size <= 0 or size > max_bytes:
+            continue
+        if (
+            low.endswith(".md")
+            or base in (
+                "requirements.txt", "package.json", "pyproject.toml",
+                "vercel.json", "dockerfile", "dockerfile.backend",
+                "render.yaml", "railway.json", ".env.example",
+            )
+            or ".github/workflows/" in low
+        ):
             if "readme" in low:
                 doc_paths.insert(0, path)
             else:
                 doc_paths.append(path)
         elif ext in {".py", ".ts", ".tsx", ".js", ".jsx", ".sql"}:
-            code_paths.append(path)
+            if any(h in low for h in _PRIORITY_CODE_HINTS):
+                priority_code_paths.append(path)
+            else:
+                other_code_paths.append(path)
 
-    return doc_paths[:6], code_paths[:10]
+    return doc_paths[:10], [*priority_code_paths, *other_code_paths][:25]
 
 
 def extract_static_code_signals(files_content: Dict[str, str], tree_paths: List[str]) -> Dict[str, Any]:
     """
-    Inspects lightweight fetched repository source files for explicit HTTP endpoints,
-    database schema models/migrations, dependencies, and documented architectural notes.
-    Only emits findings directly observed in fetched source text.
+    Hybrid Python AST, JS/TS static route/symbol, and SQL DDL repository analyzer.
+    Safely parses source code without executing any imported repository code.
     """
-    endpoints: List[Dict[str, Any]] = []
-    schemas: List[Dict[str, Any]] = []
+    from app.services.code_analysis.analyzer import analyze_repository_files
+
+    ast_result = analyze_repository_files(files_content, tree_paths)
+
+    endpoints = [
+        {
+            "method": str(ep.get("method", "GET"))[:10],
+            "endpoint_path": str(ep.get("path", "/"))[:255],
+            "backend_module": str(ep.get("file_path", "api"))[:100],
+            "handler": ep.get("handler", "handler"),
+            "line_number": ep.get("line_number"),
+            "request_params": ep.get("request_params") or {},
+            "request_body": ep.get("request_body") or {},
+            "response_structure": ep.get("response_structure") or {},
+            "auth_required": bool(ep.get("auth_required", False)),
+            "dependencies": ep.get("dependencies") or [],
+            "test_coverage_status": ep.get("test_coverage_status", "MISSING_TESTS"),
+            "implementation_status": ep.get("implementation_status", "COMPLETED"),
+            "source_reference": (
+                f"{ep.get('file_path')}:{ep.get('line_number')}"
+                if ep.get("line_number")
+                else ep.get("file_path", "")
+            )[:255],
+            "description": str(ep.get("description") or f"Route discovered in {ep.get('file_path', '')}")[:500],
+        }
+        for ep in ast_result.get("api_endpoints", [])
+    ]
+
+    schemas = [
+        {
+            "model_name": str(s.get("model_name", "Model"))[:100],
+            "table_name": str(s.get("table_name", "table"))[:100],
+            "description": str(s.get("description") or "")[:500],
+            "columns": s.get("columns") or [],
+            "foreign_keys": s.get("foreign_keys") or [],
+            "relationships": s.get("relationships") or [],
+            "indexes": s.get("indexes") or [],
+            "migration_script": s.get("migration_script"),
+            "is_pending": False,
+            "file_path": s.get("file_path"),
+            "line_number": s.get("line_number"),
+        }
+        for s in ast_result.get("schema_records", [])
+    ]
+
     decisions: List[Dict[str, Any]] = []
-    dependencies: List[str] = []
-
-    route_pattern = re.compile(
-        r"@(?:app|router|bp)\.(get|post|put|delete|patch|route)\(\s*[\"']([^\"']+)[\"']",
-        re.IGNORECASE,
-    )
-    js_route_pattern = re.compile(
-        r"(?:app|router)\.(get|post|put|delete|patch)\(\s*[\"']([^\"']+)[\"']",
-        re.IGNORECASE,
-    )
-    model_pattern = re.compile(
-        r"class\s+([A-Za-z_][A-Za-z0-9_]*)\([^)]*Base[^)]*\):\s*(?:\n|\r\n)+(?:\s+[^\n]*)*?\s+__tablename__\s*=\s*[\"']([^\"']+)[\"']",
-        re.MULTILINE,
-    )
-    sql_table_pattern = re.compile(
-        r"CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?\s+[`\"']?([A-Za-z_][A-Za-z0-9_]*)[`\"']?",
-        re.IGNORECASE,
-    )
-    fk_pattern = re.compile(r"ForeignKey\(\s*[\"']([^\"']+)[\"']\s*\)")
-
     for path, content in files_content.items():
-        low = path.lower()
-        if low.endswith(".py"):
-            for m in route_pattern.finditer(content):
-                method = m.group(1).upper()
-                if method == "ROUTE":
-                    method = "GET"
-                ep_path = m.group(2)
-                has_auth = bool(re.search(r"Depends\([^)]*(current_user|auth|token|verify)", content, re.I))
-                endpoints.append({
-                    "method": method[:10],
-                    "endpoint_path": ep_path[:255],
-                    "backend_module": path[:100],
-                    "auth_required": has_auth,
-                    "source_reference": path[:255],
-                    "description": f"Route handler discovered in {path}",
-                })
-
-            for m in model_pattern.finditer(content):
-                model_name, table_name = m.group(1), m.group(2)
-                block = content[m.start(): m.start() + 1800]
-                cols = []
-                for cm in re.finditer(r"^\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*Column\(([^\n]+)\)", block, re.MULTILINE):
-                    col_name = cm.group(1)
-                    col_args = cm.group(2)
-                    fk_match = fk_pattern.search(col_args)
-                    col_entry: Dict[str, Any] = {
-                        "name": col_name,
-                        "type": col_args.split(",")[0].strip()[:40],
-                    }
-                    if fk_match:
-                        col_entry["foreign_key"] = fk_match.group(1)
-                    cols.append(col_entry)
-
-                fks = []
-                for col in cols:
-                    fk_ref = col.get("foreign_key")
-                    if fk_ref:
-                        t_tbl, t_col = (fk_ref.split(".", 1) + [None])[:2] if "." in fk_ref else (None, None)
-                        fks.append({
-                            "column": col["name"],
-                            "target_table": t_tbl,
-                            "target_column": t_col,
-                            "references": fk_ref,
-                        })
-
-                schemas.append({
-                    "model_name": model_name[:100],
-                    "table_name": table_name[:100],
-                    "description": f"SQLAlchemy model parsed from {path}",
-                    "columns": cols,
-                    "foreign_keys": fks,
-                    "migration_script": None,
-                    "is_pending": False,
-                })
-
-        elif low.endswith((".ts", ".tsx", ".js", ".jsx")):
-            for m in js_route_pattern.finditer(content):
-                endpoints.append({
-                    "method": m.group(1).upper()[:10],
-                    "endpoint_path": m.group(2)[:255],
-                    "backend_module": path[:100],
-                    "auth_required": False,
-                    "source_reference": path[:255],
-                    "description": f"HTTP route discovered in {path}",
-                })
-
-        elif low.endswith(".sql"):
-            for m in sql_table_pattern.finditer(content):
-                schemas.append({
-                    "model_name": m.group(1).title()[:100],
-                    "table_name": m.group(1)[:100],
-                    "description": f"SQL table definition in {path}",
-                    "columns": [],
-                    "foreign_keys": [],
-                    "migration_script": path[:100],
-                    "is_pending": False,
-                })
-
-        if low.endswith("requirements.txt"):
-            for line in content.splitlines():
-                pkg = line.strip()
-                if pkg and not pkg.startswith("#"):
-                    dependencies.append(pkg[:80])
-        elif low.endswith("readme.md"):
+        if path.lower().endswith("readme.md"):
             lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
             for i, ln in enumerate(lines):
-                if re.match(r"^#{1,3}\s+(architecture|tech stack|features|models|overview)", ln, re.I):
+                if re.match(r"^#{1,3}\s+(architecture|tech stack|features|models|overview|setup|deployment)", ln, re.I):
                     snippet = " ".join(lines[i + 1: i + 4]).strip()
                     if snippet:
                         decisions.append({
@@ -322,19 +278,35 @@ def extract_static_code_signals(files_content: Dict[str, str], tree_paths: List[
                             "source_reference": path,
                         })
 
-    # Detect Alembic migrations in tree if present without code model duplication
-    migration_files = [p for p in tree_paths if "alembic/versions/" in p.replace("\\", "/") or "migrations/" in p.replace("\\", "/")]
-    if migration_files and schemas:
-        for s in schemas:
-            if not s.get("migration_script"):
-                s["migration_script"] = migration_files[-1][:100]
+    dependencies = [
+        f"{d['name']}{d['spec']}" if d.get("spec") else d["name"]
+        for d in ast_result.get("python_dependencies", [])
+    ] + [f"{k}:{v}" for k, v in ast_result.get("js_dependencies", {}).items()]
+
+    migration_files = [
+        p for p in tree_paths
+        if "alembic/versions/" in p.replace("\\", "/") or "/migrations/" in p.replace("\\", "/")
+    ]
 
     return {
         "endpoints": endpoints,
         "schemas": schemas,
-        "decisions": decisions[:8],
-        "dependencies": dependencies[:30],
+        "decisions": decisions[:10],
+        "dependencies": dependencies[:40],
         "migration_files": migration_files[:20],
+        "functions": ast_result.get("functions", []),
+        "classes": ast_result.get("classes", []),
+        "todos": ast_result.get("todos", []),
+        "bare_excepts": ast_result.get("bare_excepts", []),
+        "incomplete_stubs": ast_result.get("incomplete_stubs", []),
+        "env_vars": ast_result.get("env_vars", []),
+        "env_example_keys": ast_result.get("env_example_keys", []),
+        "file_test_coverage": ast_result.get("file_test_coverage", {}),
+        "total_test_definitions": ast_result.get("total_test_definitions", 0),
+        "analyzed_files_count": ast_result.get("analyzed_files_count", 0),
+        "analyzed_languages": ast_result.get("analyzed_languages", []),
+        "unsupported_files_count": ast_result.get("unsupported_files_count", 0),
+        "architecture_layers": ast_result.get("architecture_layers", []),
     }
 
 
@@ -432,11 +404,12 @@ class GitHubService:
         remaining_budget: Optional[int],
     ) -> Optional[str]:
         encoded_path = "/".join(quote(seg, safe="") for seg in path.split("/"))
+        max_fetch_bytes = 350_000 if path.lower().endswith((".py", ".ts", ".tsx", ".js", ".jsx", ".sql")) else 85_000
         if not is_private:
             raw_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{quote(branch, safe='')}/{encoded_path}"
             try:
                 res = client.get(raw_url, headers={"User-Agent": "Continuum-AI-Handover-Platform"})
-                if res.status_code == 200 and len(res.content) <= 85_000:
+                if res.status_code == 200 and len(res.content) <= max_fetch_bytes:
                     return res.text
             except httpx.RequestError:
                 pass
@@ -452,7 +425,7 @@ class GitHubService:
                 encoded = payload.get("content")
                 if encoded and payload.get("encoding") == "base64":
                     raw_bytes = base64.b64decode(encoded)
-                    if len(raw_bytes) <= 85_000:
+                    if len(raw_bytes) <= max_fetch_bytes:
                         return raw_bytes.decode("utf-8", errors="replace")
         except Exception:
             return None
@@ -674,7 +647,7 @@ class GitHubService:
                 db.add(doc)
                 db.flush()
 
-            pages = [{"page_number": 1, "text": text, "section_title": path}]
+            pages = [{"page_number": 1, "text": text[:45_000], "section_title": path}]
             chunks_raw = chunk_document_pages(pages, chunk_size=650, chunk_overlap=100)
             vector_payload: List[Dict[str, Any]] = []
             for idx, ch in enumerate(chunks_raw):
@@ -732,10 +705,22 @@ class GitHubService:
         if is_demo_repo_fallback:
             return self._sync_synthetic_demo(project_id, owner, repo, db, employee_mapping or {})
 
+        # Match existing SourceConnection for this specific owner/repo (enables multi-repo projects)
         conn = db.query(SourceConnection).filter(
             SourceConnection.project_id == project_id,
             SourceConnection.source_type == "github",
+            SourceConnection.connection_name == f"{owner}/{repo}",
         ).first()
+        if not conn:
+            # Backward compatibility: reuse empty/placeholder connection if none matches by name
+            existing_gh = db.query(SourceConnection).filter(
+                SourceConnection.project_id == project_id,
+                SourceConnection.source_type == "github",
+            ).all()
+            for cand in existing_gh:
+                if not cand.repository_url or cand.connection_name.lower() == f"{owner}/{repo}".lower():
+                    conn = cand
+                    break
 
         requested_branch = (branch or (conn.branch if conn else None) or "").strip() or None
         repo_url = f"https://github.com/{owner}/{repo}"
@@ -749,7 +734,7 @@ class GitHubService:
                 repository_url=repo_url,
                 branch=requested_branch or "main",
                 auth_token_preview=token_preview,
-                sync_status="syncing",
+                sync_status="fetching_metadata",
                 metadata_json={"owner": owner, "repo": repo},
             )
             db.add(conn)
@@ -758,12 +743,14 @@ class GitHubService:
             conn.connection_name = f"{owner}/{repo}"
             conn.repository_url = repo_url
             conn.auth_token_preview = token_preview
-            conn.sync_status = "syncing"
+            conn.sync_status = "fetching_metadata"
             db.flush()
 
         rate_remaining: Optional[int] = None
         rate_reset: Optional[str] = None
         sync_warnings: List[str] = []
+        tags_raw: List[Dict[str, Any]] = []
+        releases_raw: List[Dict[str, Any]] = []
 
         try:
             with httpx.Client(timeout=15.0, follow_redirects=False) as client:
@@ -789,6 +776,33 @@ class GitHubService:
                 rate_reset = rs1 or rate_reset
                 branch_names = [b.get("name") for b in branches_raw if b.get("name")]
 
+                if rate_remaining is None or rate_remaining > 8:
+                    try:
+                        tags_raw, rt, _ = self._get_paginated(
+                            client,
+                            f"https://api.github.com/repos/{owner}/{repo}/tags?per_page=100",
+                            "listing repository tags",
+                            max_pages=2,
+                        )
+                        rate_remaining = rt if rt is not None else rate_remaining
+                    except GitHubSyncError:
+                        tags_raw = []
+                if rate_remaining is None or rate_remaining > 8:
+                    try:
+                        releases_json, rrel = self._get_json(
+                            client,
+                            f"https://api.github.com/repos/{owner}/{repo}/releases?per_page=20",
+                            "listing repository releases",
+                        )
+                        if isinstance(releases_json, list):
+                            releases_raw = releases_json
+                        if rrel.headers.get("X-RateLimit-Remaining", "").isdigit():
+                            rate_remaining = int(rrel.headers["X-RateLimit-Remaining"])
+                    except GitHubSyncError:
+                        releases_raw = []
+
+                conn.sync_status = "importing_contributors"
+                db.flush()
                 contributors_raw, r2, rs2 = self._get_paginated(
                     client,
                     f"https://api.github.com/repos/{owner}/{repo}/contributors?per_page=100",
@@ -798,6 +812,8 @@ class GitHubService:
                 rate_remaining = r2 if r2 is not None else rate_remaining
                 rate_reset = rs2 or rate_reset
 
+                conn.sync_status = "importing_commits"
+                db.flush()
                 try:
                     commits_raw, r3, rs3 = self._get_paginated(
                         client,
@@ -819,6 +835,8 @@ class GitHubService:
                 rate_remaining = r3 if r3 is not None else rate_remaining
                 rate_reset = rs3 or rate_reset
 
+                conn.sync_status = "importing_pull_requests"
+                db.flush()
                 pulls_raw, r4, rs4 = self._get_paginated(
                     client,
                     f"https://api.github.com/repos/{owner}/{repo}/pulls?state=all&per_page=100",
@@ -828,6 +846,8 @@ class GitHubService:
                 rate_remaining = r4 if r4 is not None else rate_remaining
                 rate_reset = rs4 or rate_reset
 
+                conn.sync_status = "importing_issues"
+                db.flush()
                 issues_and_prs_raw, r5, rs5 = self._get_paginated(
                     client,
                     f"https://api.github.com/repos/{owner}/{repo}/issues?state=all&per_page=100",
@@ -839,6 +859,8 @@ class GitHubService:
                 issues_raw = [it for it in issues_and_prs_raw if "pull_request" not in it]
 
                 # Fetch repository tree in a single API call
+                conn.sync_status = "analyzing_source_files"
+                db.flush()
                 tree_blobs: List[Dict[str, Any]] = []
                 try:
                     tree_json, tree_res = self._get_json(
@@ -882,7 +904,7 @@ class GitHubService:
 
                         rev_data, rres = self._get_json(
                             client,
-                            f"https://api.github.com/repos/{owner}/{repo}/pulls/{pr_num}/reviews",
+                            f"https://api.github.com/repos/{owner}/{repo}/pulls/{pr_num}/reviews?per_page=100",
                             f"fetching reviews for PR #{pr_num}",
                         )
                         if rres.headers.get("X-RateLimit-Remaining", "").isdigit():
@@ -971,6 +993,8 @@ class GitHubService:
                             break
 
                 # Fetch lightweight documentation + source files for code intelligence & RAG
+                conn.sync_status = "indexing_evidence"
+                db.flush()
                 doc_paths, code_paths = _select_candidate_files_for_indexing(tree_blobs)
                 files_content: Dict[str, str] = {}
                 for path in [*doc_paths, *code_paths]:
@@ -979,7 +1003,12 @@ class GitHubService:
                         files_content[path] = text
 
         except GitHubSyncError as sync_err:
-            conn.sync_status = "failed"
+            if sync_err.is_rate_limit:
+                conn.sync_status = "rate_limited"
+            elif sync_err.status_code in (401, 403):
+                conn.sync_status = "auth_failed"
+            else:
+                conn.sync_status = "failed"
             conn.metadata_json = {
                 **(conn.metadata_json or {}),
                 "owner": owner,
@@ -991,6 +1020,19 @@ class GitHubService:
             }
             db.commit()
             raise
+        except Exception as exc:
+            conn.sync_status = "failed"
+            conn.metadata_json = {
+                **(conn.metadata_json or {}),
+                "owner": owner,
+                "repo": repo,
+                "branch": requested_branch or conn.branch,
+                "last_error": f"Unexpected sync error ({type(exc).__name__})",
+                "rate_limit_remaining": rate_remaining,
+                "rate_limit_reset": rate_reset,
+            }
+            db.commit()
+            raise GitHubSyncError(f"Repository sync failed safely ({type(exc).__name__}).", status_code=502)
 
         # Build canonical contributor map linking /contributors, commits, and PRs without duplication
         contributor_profiles: Dict[str, Dict[str, Any]] = {}
@@ -1176,8 +1218,6 @@ class GitHubService:
                 continue
             pr_login = ((pr.get("user") or {}).get("login") or "").strip()
             emp_id = resolved_mapping.get(f"gh:{pr_login.lower()}") or resolved_mapping.get(pr_login.lower())
-            if not emp_id and resolved_mapping:
-                emp_id = next(iter(resolved_mapping.values()))
             if not emp_id:
                 continue
 
@@ -1310,6 +1350,12 @@ class GitHubService:
                             is_recommendation=False,
                         )
                     )
+                else:
+                    existing_task.status = (
+                        "completed" if issue_state == "closed" else ("blocked" if is_blocker else "pending")
+                    )
+                    if issue_body:
+                        existing_task.description = issue_body[:2000]
                 if is_blocker and issue_state == "open":
                     existing_blk = db.query(BlockerItem).filter(
                         BlockerItem.project_id == project_id,
@@ -1339,6 +1385,9 @@ class GitHubService:
         total_contributors = db.query(EmployeeProfile).filter(EmployeeProfile.project_id == project_id).count()
 
         is_partial = bool(sync_warnings)
+        tag_names = [t.get("name") for t in tags_raw if t.get("name")]
+        release_tags = [r.get("tag_name") or r.get("name") for r in releases_raw if r.get("tag_name") or r.get("name")]
+
         conn.branch = target_branch[:100]
         conn.sync_status = "partial" if is_partial else "synced"
         conn.last_synced_at = datetime.now(timezone.utc)
@@ -1348,36 +1397,57 @@ class GitHubService:
             "branch": target_branch,
             "branches": branch_names[:50],
             "branch_count": len(branch_names),
+            "tags": tag_names[:30],
+            "tags_count": len(tag_names),
+            "releases": release_tags[:20],
+            "releases_count": len(release_tags),
             "mode": "github_authenticated" if self.token else "github_public",
+            "commits_discovered": len(commits_raw),
             "commits_synced": total_commits,
             "new_commits_added": new_commits,
+            "prs_discovered": len(pulls_raw),
             "prs_synced": total_prs,
             "new_prs_added": new_prs,
+            "issues_discovered": len(issues_raw),
             "issues_synced": issues_synced,
             "open_issues_count": int(repo_meta.get("open_issues_count") or 0),
             "contributors_discovered": total_contributors,
+            "files_discovered": len(tree_paths),
+            "files_indexed": len(files_content),
             "docs_indexed": docs_indexed,
+            "code_files_analyzed": code_inventory.get("analyzed_files_count", 0),
             "tree_file_count": len(tree_paths),
-            "tree_paths": tree_paths[:120],
+            "tree_paths": tree_paths[:200],
             "commit_diffs_fetched": diffs_fetched,
             "rate_limit_remaining": rate_remaining,
             "rate_limit_reset": rate_reset,
             "partial_sync": is_partial,
             "sync_warning": " ".join(sync_warnings) if sync_warnings else None,
+            "last_error": None,
             "code_inventory": code_inventory,
         }
         db.commit()
 
         return {
             "status": "partial" if is_partial else "success",
+            "source_id": conn.id,
             "repository": f"{owner}/{repo}",
             "branch": target_branch,
             "branches": branch_names[:50],
+            "tags_count": len(tag_names),
+            "releases_count": len(release_tags),
+            "commits_discovered": len(commits_raw),
             "synced_commits": total_commits,
             "new_commits_added": new_commits,
+            "prs_discovered": len(pulls_raw),
             "synced_pull_requests": total_prs,
             "new_prs_added": new_prs,
+            "issues_discovered": len(issues_raw),
             "issues_synced": issues_synced,
+            "files_discovered": len(tree_paths),
+            "files_analyzed": code_inventory.get("analyzed_files_count", 0),
+            "endpoints_discovered": len(code_inventory.get("endpoints", [])),
+            "schemas_discovered": len(code_inventory.get("schemas", [])),
             "contributors_discovered": total_contributors,
             "docs_indexed": docs_indexed,
             "commit_diffs_fetched": diffs_fetched,

@@ -15,14 +15,16 @@ import {
   Layers,
   Award
 } from 'lucide-react';
+import { Download, FileText } from 'lucide-react';
 import { useNavigate, Link } from 'react-router-dom';
-import { projectApi, employeeApi, askAiApi } from '../services/api';
+import { employeeApi, askAiApi, handoverApi } from '../services/api';
+import { useProject } from '../context/ProjectContext';
 import {
-  Project,
   EmployeeHandoverItem,
   EmployeePassportData,
   AskAIResponse,
-  HandoverReport
+  HandoverReport,
+  IncomingWorkspaceData
 } from '../types';
 import {
   isWorkspacePassportMatchingDeparting,
@@ -31,13 +33,13 @@ import {
 
 export const IncomingWorkspacePage: React.FC = () => {
   const navigate = useNavigate();
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [selectedProjectId, setSelectedProjectId] = useState<number | null>(null);
+  const { projects, selectedProjectId, setSelectedProjectId } = useProject();
   const [handovers, setHandovers] = useState<EmployeeHandoverItem[]>([]);
   const [selectedHandoverId, setSelectedHandoverId] = useState<number | null>(null);
   const [activeHandover, setActiveHandover] = useState<EmployeeHandoverItem | null>(null);
   const [passportData, setPassportData] = useState<EmployeePassportData | null>(null);
   const [approvedReports, setApprovedReports] = useState<HandoverReport[]>([]);
+  const [readiness, setReadiness] = useState<IncomingWorkspaceData['readiness'] | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
 
@@ -55,23 +57,6 @@ export const IncomingWorkspacePage: React.FC = () => {
   const projectReqRef = useRef(0);
   const workspaceReqRef = useRef(0);
   const workspaceAbortRef = useRef<AbortController | null>(null);
-
-  useEffect(() => {
-    let active = true;
-    projectApi.list().then((projs) => {
-      if (!active) return;
-      setProjects(projs);
-      if (projs.length > 0) setSelectedProjectId(projs[0].id);
-    }).catch((err) => {
-      if (active) {
-        console.error(err);
-        setWorkspaceError('Failed to load project list.');
-      }
-    });
-    return () => {
-      active = false;
-    };
-  }, []);
 
   // Load explicit directional handovers when project changes
   useEffect(() => {
@@ -126,6 +111,7 @@ export const IncomingWorkspacePage: React.FC = () => {
       setActiveHandover(ws.handover);
       setPassportData(ws.passport);
       setApprovedReports(ws.approved_reports || []);
+      setReadiness(ws.readiness || null);
     } catch (err: any) {
       if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') return;
       if (reqId !== workspaceReqRef.current) return;
@@ -214,7 +200,7 @@ export const IncomingWorkspacePage: React.FC = () => {
         project_id: selectedProjectId,
         question: quickQuestion,
         employee_id: activeHandover.departing_employee_id,
-        role_scope: 'BACKEND'
+        role_scope: 'ALL'
       });
       setAiAnswer(res);
     } catch (err: any) {
@@ -315,7 +301,7 @@ export const IncomingWorkspacePage: React.FC = () => {
             Open Employee Passports, select the departing contributor, designate a successor (even a newly joined team member with 0 commits), and click Initiate Handover.
           </p>
           <Link
-            to="/employee-passport"
+            to={`/employees?projectId=${selectedProjectId || ''}`}
             className="inline-block px-4 py-2 bg-teal-600 hover:bg-teal-500 text-white text-xs font-semibold rounded-lg"
           >
             Open Employee Passports
@@ -374,8 +360,50 @@ export const IncomingWorkspacePage: React.FC = () => {
                 )}
 
                 {approvedReports.length > 0 && (
-                  <div className="text-[11px] text-emerald-300 font-mono pt-1">
-                    Approved Handover Report: {approvedReports[0].title} (v{approvedReports[0].version})
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <span className="text-[11px] text-emerald-300 font-mono">
+                      Approved Dossier: {approvedReports[0].title} (v{approvedReports[0].version})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          const blob = await handoverApi.downloadPdf(approvedReports[0].id);
+                          const url = window.URL.createObjectURL(blob);
+                          const a = document.createElement('a');
+                          a.href = url;
+                          a.download = `Handover_v${approvedReports[0].version}.pdf`;
+                          document.body.appendChild(a);
+                          a.click();
+                          a.remove();
+                        } catch (e: any) {
+                          setWorkspaceError(e?.response?.data?.detail || 'Failed to download approved PDF.');
+                        }
+                      }}
+                      className="px-2 py-0.5 bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-200 rounded text-[10px] font-semibold inline-flex items-center gap-1"
+                    >
+                      <Download className="w-3 h-3" /> PDF
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          const blob = await handoverApi.downloadMarkdown(approvedReports[0].id);
+                          const url = window.URL.createObjectURL(blob);
+                          const a = document.createElement('a');
+                          a.href = url;
+                          a.download = `Handover_v${approvedReports[0].version}.md`;
+                          document.body.appendChild(a);
+                          a.click();
+                          a.remove();
+                        } catch (e: any) {
+                          setWorkspaceError(e?.response?.data?.detail || 'Failed to download approved Markdown.');
+                        }
+                      }}
+                      className="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 rounded text-[10px] font-semibold inline-flex items-center gap-1"
+                    >
+                      <FileText className="w-3 h-3" /> MD
+                    </button>
                   </div>
                 )}
               </div>
@@ -407,7 +435,7 @@ export const IncomingWorkspacePage: React.FC = () => {
                   </div>
                 )}
                 <button
-                  onClick={() => navigate('/ask-ai')}
+                  onClick={() => navigate(`/ask-ai?projectId=${selectedProjectId || ''}&employeeId=${activeHandover.departing_employee_id}`)}
                   className="w-full sm:w-auto px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-teal-300 text-xs font-semibold rounded-xl border border-slate-700 flex items-center justify-center gap-2 transition-all"
                 >
                   <MessageSquareText className="w-4 h-4 text-teal-400" />
@@ -448,17 +476,36 @@ export const IncomingWorkspacePage: React.FC = () => {
               </div>
             </div>
 
-            <div className="mt-4 pt-4 border-t border-slate-800/80">
-              <div className="flex items-center justify-between text-xs mb-2">
-                <span className="font-semibold text-slate-300">Takeover Readiness Progress</span>
-                <span className="font-mono text-teal-400 font-bold">{progressPercent}% ({completedActions}/{totalActions} tasks)</span>
+            <div className="mt-4 pt-4 border-t border-slate-800/80 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-slate-300">
+                  Explainable Takeover Readiness
+                </span>
+                <span className="font-mono text-teal-400 font-bold">
+                  {readiness ? `${readiness.overall_readiness_pct}% Overall` : `${progressPercent}% Checklist`} ({completedActions}/{totalActions} tasks)
+                </span>
               </div>
               <div className="w-full h-2 bg-slate-800 rounded-full overflow-hidden">
                 <div
                   className="h-full bg-linear-to-r from-teal-500 to-emerald-400 rounded-full transition-all duration-500"
-                  style={{ width: `${progressPercent}%` }}
+                  style={{ width: `${readiness ? readiness.overall_readiness_pct : progressPercent}%` }}
                 />
               </div>
+              {readiness && (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                  <span>
+                    Tasks: <strong className="text-slate-200">{readiness.task_completion_pct}%</strong> • Ack:{' '}
+                    <strong className={readiness.has_acknowledged ? 'text-emerald-300' : 'text-amber-300'}>
+                      {readiness.has_acknowledged ? 'Signed' : 'Pending'}
+                    </strong>{' '}
+                    • Formal Review:{' '}
+                    <strong className={readiness.has_approved_handover ? 'text-emerald-300' : 'text-amber-300'}>
+                      {readiness.has_approved_handover ? 'Approved' : 'Pending'}
+                    </strong>
+                  </span>
+                  <span className="font-mono text-[10px] text-slate-500">{readiness.calculation_formula}</span>
+                </div>
+              )}
             </div>
           </div>
 

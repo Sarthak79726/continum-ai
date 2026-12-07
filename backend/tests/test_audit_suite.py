@@ -268,8 +268,23 @@ def test_11_rbac_and_project_isolation(db_session: Session):
     assert exc.value.status_code == 403
 
 def test_12_settings_and_audit_logs(db_session: Session, admin_user: User):
+    from fastapi import HTTPException
     upd = SettingsUpdate(ai_provider="demo", ai_model="all-MiniLM-L6-v2")
-    res = update_system_settings(upd, current_user=admin_user)
+    # Shared demo admin account must not modify platform-wide AI keys/provider
+    with pytest.raises(HTTPException) as demo_exc:
+        update_system_settings(upd, db=db_session, current_user=admin_user)
+    assert demo_exc.value.status_code == 403
+
+    real_admin = User(
+        name="Real System Admin",
+        email=f"sysadmin_{uuid.uuid4().hex[:6]}@continuum.ai",
+        password_hash=get_password_hash("ValidAdmin2025!"),
+        role=UserRole.ADMIN.value,
+        is_active=True,
+    )
+    db_session.add(real_admin)
+    db_session.commit()
+    res = update_system_settings(upd, db=db_session, current_user=real_admin)
     assert res["status"] == "success"
 
     status_data = get_system_settings_status(current_user=admin_user)

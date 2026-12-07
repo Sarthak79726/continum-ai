@@ -7,7 +7,8 @@ from app.database.session import get_db
 from app.core.dependencies import get_current_user, check_project_access
 from app.models.all_models import (
     Project, Task, Decision, Risk, Dependency, Document, User, ExtractedKnowledge,
-    EmployeeProfile, APIEndpointRecord, BugDebtItem, CommitRecord
+    EmployeeProfile, EmployeeHandover, SourceConnection, APIEndpointRecord,
+    DatabaseSchemaRecord, BugDebtItem, KnowledgeGapItem, CommitRecord
 )
 from app.schemas.all_schemas import KnowledgeGraphResponse, GraphNode, GraphEdge, GraphNodeData
 
@@ -175,10 +176,10 @@ def get_project_knowledge_graph(
 
     # 5. API Endpoint Nodes (from APIEndpointRecord)
     db_apis = db.query(APIEndpointRecord).filter(APIEndpointRecord.project_id == project.id).all()
-    for i, api in enumerate(db_apis[:6]):
+    for i, api in enumerate(db_apis[:12]):
         api_id = f"api_{api.id}"
-        x = 350 + (i % 3) * 220
-        y = 650 + (i // 3) * 120
+        x = 320 + (i % 4) * 190
+        y = 640 + (i // 4) * 110
         nodes.append(GraphNode(
             id=api_id,
             type="component",
@@ -186,32 +187,109 @@ def get_project_knowledge_graph(
                 label=f"{api.method} {api.endpoint_path}",
                 type="component",
                 status=api.implementation_status,
-                details=f"Module: {api.backend_module} | Auth: {api.permissions_required}",
+                details=f"Module: {api.backend_module} | Auth: {api.permissions_required} | Coverage: {api.test_coverage_status}",
                 evidence=api.source_reference
             ),
             position={"x": x, "y": y}
         ))
         node_id_set.add(api_id)
-        if api.employee_id:
+        if api.employee_id and f"emp_{api.employee_id}" in node_id_set:
             edges.append(GraphEdge(
                 id=f"e_emp_{api.employee_id}_{api_id}",
                 source=f"emp_{api.employee_id}",
                 target=api_id,
-                label=f"Implemented ({api.implementation_status})",
+                label=f"Implements ({api.implementation_status})",
                 style={"stroke": "#10b981" if api.implementation_status == "COMPLETED" else "#f59e0b"}
             ))
+        else:
+            edges.append(GraphEdge(
+                id=f"e_{root_id}_{api_id}",
+                source=root_id,
+                target=api_id,
+                label="API Endpoint",
+            ))
 
-    # 6. Bug Debt Nodes (from BugDebtItem)
+    # 5B. Database Schema Nodes (only when real tables/models exist)
+    db_schemas = db.query(DatabaseSchemaRecord).filter(DatabaseSchemaRecord.project_id == project.id).all()
+    for i, sc in enumerate(db_schemas[:10]):
+        sc_id = f"schema_{sc.id}"
+        x = 120 + (i % 4) * 190
+        y = 820 + (i // 4) * 100
+        nodes.append(GraphNode(
+            id=sc_id,
+            type="component",
+            data=GraphNodeData(
+                label=f"Table: {sc.table_name}",
+                type="component",
+                status="PENDING_MIGRATION" if sc.is_pending else "ACTIVE",
+                details=f"Model {sc.model_name} ({len(sc.columns or [])} columns)",
+                evidence=sc.migration_script or sc.description,
+            ),
+            position={"x": x, "y": y},
+        ))
+        node_id_set.add(sc_id)
+        if sc.employee_id and f"emp_{sc.employee_id}" in node_id_set:
+            edges.append(GraphEdge(
+                id=f"e_emp_{sc.employee_id}_{sc_id}",
+                source=f"emp_{sc.employee_id}",
+                target=sc_id,
+                label="Maintains Schema",
+            ))
+        else:
+            edges.append(GraphEdge(
+                id=f"e_{root_id}_{sc_id}",
+                source=root_id,
+                target=sc_id,
+                label="Schema Model",
+            ))
+
+    # 5C. Source Repositories & Explicit Handover Direction Edges
+    for sc in db.query(SourceConnection).filter(SourceConnection.project_id == project.id).all()[:5]:
+        src_id = f"src_{sc.id}"
+        nodes.append(GraphNode(
+            id=src_id,
+            type="component",
+            data=GraphNodeData(
+                label=sc.connection_name,
+                type="component",
+                status=sc.sync_status,
+                details=f"{sc.source_type} ({sc.branch})",
+                evidence=sc.repository_url,
+            ),
+            position={"x": 500, "y": 170},
+        ))
+        node_id_set.add(src_id)
+        edges.append(GraphEdge(
+            id=f"e_{src_id}_{root_id}",
+            source=src_id,
+            target=root_id,
+            label="Ingests Into",
+        ))
+
+    for ho in db.query(EmployeeHandover).filter(EmployeeHandover.project_id == project.id).all():
+        dep_n = f"emp_{ho.departing_employee_id}"
+        suc_n = f"emp_{ho.successor_employee_id}" if ho.successor_employee_id else None
+        if dep_n in node_id_set and suc_n and suc_n in node_id_set:
+            edges.append(GraphEdge(
+                id=f"e_ho_{ho.id}",
+                source=dep_n,
+                target=suc_n,
+                label=f"Transfers To ({ho.status})",
+                animated=True,
+                style={"stroke": "#14b8a6", "strokeWidth": 2},
+            ))
+
+    # 6. Bug Debt & Knowledge Gap Nodes
     db_bugs = db.query(BugDebtItem).filter(BugDebtItem.project_id == project.id).all()
-    for i, b in enumerate(db_bugs[:4]):
+    for i, b in enumerate(db_bugs[:10]):
         b_id = f"bug_{b.id}"
-        x = 750 + (i % 2) * 200
-        y = 650 + (i // 2) * 120
+        x = 760 + (i % 2) * 200
+        y = 640 + (i // 2) * 110
         nodes.append(GraphNode(
             id=b_id,
             type="risk",
             data=GraphNodeData(
-                label=f"[{b.issue_code}] {b.title[:24]}...",
+                label=f"[{b.issue_code}] {b.title[:28]}",
                 type="risk",
                 severity=b.severity,
                 status=b.classification,
@@ -221,21 +299,29 @@ def get_project_knowledge_graph(
             position={"x": x, "y": y}
         ))
         node_id_set.add(b_id)
-        if b.employee_id:
+        if b.employee_id and f"emp_{b.employee_id}" in node_id_set:
             edges.append(GraphEdge(
                 id=f"e_emp_{b.employee_id}_{b_id}",
                 source=f"emp_{b.employee_id}",
                 target=b_id,
-                label=f"Debt: {b.classification}",
+                label=f"Debt ({b.confidence_level or 'OBS'})",
                 style={"stroke": "#ef4444", "strokeDasharray": "4 4"}
+            ))
+        else:
+            edges.append(GraphEdge(
+                id=f"e_{root_id}_{b_id}",
+                source=root_id,
+                target=b_id,
+                label=b.classification,
             ))
 
     # 7. Risk Nodes
     risks = db.query(Risk).filter(Risk.project_id == project.id).all()
-    for i, r in enumerate(risks[:3]):
+    for i, r in enumerate(risks[:6]):
         r_id = f"risk_{r.id}"
         x = 880
-        y = 120 + i * 150
+        y = 120 + i * 140
+        sev_label = (r.severity or "medium").upper()
         nodes.append(GraphNode(
             id=r_id,
             type="risk",
@@ -253,16 +339,16 @@ def get_project_knowledge_graph(
             id=f"e_{root_id}_{r_id}",
             source=root_id,
             target=r_id,
-            label=f"Risk ({r.severity.upper()})",
+            label=f"Risk ({sev_label})",
             style={"stroke": "#ef4444", "strokeDasharray": "5 5"}
         ))
 
-    # 8. Decision Nodes
+    # 8. Decision & Document Nodes
     decisions = db.query(Decision).filter(Decision.project_id == project.id).all()
-    for i, d in enumerate(decisions[:3]):
+    for i, d in enumerate(decisions[:8]):
         d_id = f"dec_{d.id}"
         x = 80
-        y = 280 + i * 150
+        y = 260 + i * 120
         nodes.append(GraphNode(
             id=d_id,
             type="decision",
@@ -279,19 +365,18 @@ def get_project_knowledge_graph(
             id=f"e_{d_id}_{root_id}",
             source=d_id,
             target=root_id,
-            label="Architecture Decision"
+            label="Documents / Decides"
         ))
 
-    # 7. Explicit Dependencies
+    # 9. Explicit Dependencies
     deps = db.query(Dependency).filter(Dependency.project_id == project.id).all()
     for i, dep in enumerate(deps):
-        # Find matching task or component nodes
         src_id = None
         tgt_id = None
         for n in nodes:
-            if dep.source_title.lower() in n.data.label.lower() or n.data.label.lower() in dep.source_title.lower():
+            if not src_id and (dep.source_title.lower() in n.data.label.lower() or n.data.label.lower() in dep.source_title.lower()):
                 src_id = n.id
-            if dep.target_title.lower() in n.data.label.lower() or n.data.label.lower() in dep.target_title.lower():
+            if not tgt_id and (dep.target_title.lower() in n.data.label.lower() or n.data.label.lower() in dep.target_title.lower()):
                 tgt_id = n.id
 
         if src_id and tgt_id and src_id != tgt_id:
@@ -304,5 +389,6 @@ def get_project_knowledge_graph(
                 style={"stroke": "#06b6d4", "strokeWidth": 2}
             ))
 
-    return KnowledgeGraphResponse(nodes=nodes, edges=edges)
+    valid_edges = [e for e in edges if e.source in node_id_set and e.target in node_id_set]
+    return KnowledgeGraphResponse(nodes=nodes, edges=valid_edges)
 

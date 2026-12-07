@@ -332,6 +332,25 @@ def delete_document(
         except Exception:
             pass
 
+    # Clean up dependent task evidence pointers & evidence rows before deleting document (PostgreSQL FK safe)
+    from app.models.all_models import Evidence, Task, AuditLog
+    ev_ids = [
+        ev_id for (ev_id,) in db.query(Evidence.id).filter(Evidence.document_id == doc.id).all()
+    ]
+    if ev_ids:
+        db.query(Task).filter(Task.evidence_id.in_(ev_ids)).update(
+            {"evidence_id": None}, synchronize_session=False
+        )
+        db.query(Evidence).filter(Evidence.id.in_(ev_ids)).delete(synchronize_session=False)
+
+    db.add(
+        AuditLog(
+            user_id=current_user.id,
+            project_id=doc.project_id,
+            action="DOCUMENT_DELETED",
+            details=f"Deleted document '{doc.filename}' (id={doc.id}).",
+        )
+    )
     db.delete(doc)
     db.commit()
     return None

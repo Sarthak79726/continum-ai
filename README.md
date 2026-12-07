@@ -71,85 +71,39 @@ Continuum AI models knowledge handover across five rigorous epistemic stages:
 | **Styling** | Tailwind CSS v4 | 4.3.5 | Modern high-performance styling engine, zero CSS bloat |
 | **Routing & Navigation** | React Router | 7.18 | Client routing with `React.lazy()` dynamic module loading |
 | **Visualizations** | Recharts | 3.10 | Telemetry donut charts and risk severity distribution charts |
-| **Backend API** | Python / FastAPI | 3.11+ / 0.110 | Asynchronous REST endpoints, dependency injection, auto OpenAPI docs |
-| **Relational Database** | SQLite + SQLAlchemy | 2.0.0 | Relational database with enforced `PRAGMA foreign_keys=ON` |
-| **Database Migrations** | Alembic | 1.13+ | Version-controlled schema migrations with PostgreSQL parity |
-| **Vector Database** | ChromaDB | 0.4.24 | Project-isolated persistent vector storage |
-| **Semantic Embeddings** | SentenceTransformers | 6.2.0 | HuggingFace `all-MiniLM-L6-v2` 384-dim dense semantic embeddings |
-| **Machine Learning Engine** | PyTorch (CPU/GPU) | 2.15.0 | Sub-second offline vector calculation without cloud dependencies |
-| **Document Processing** | PyMuPDF, python-docx, pandas | Latest | Multi-format text parsing with OCR extraction for scanned documents |
-| **Dossier Generation** | ReportLab | 4.1.0 | Server-side binary PDF generation with custom enterprise layouts |
-| **Authentication & RBAC** | PyJWT + Bcrypt | 2.8 / 4.1 | Role-based access control (`ADMIN`, `PM`, `MEMBER`, `INCOMING`) |
+| **Backend API** | Python / FastAPI | 3.11+ | Asynchronous REST endpoints, dependency injection, OpenAPI docs |
+| **Relational Database** | PostgreSQL (Neon) / SQLite + SQLAlchemy | 2.0+ | Relational persistence across 30 ORM models (`PRAGMA foreign_keys=ON` locally) |
+| **Database Migrations** | Alembic | 1.13+ | Additive version-controlled schema migrations (`alembic upgrade head`) |
+| **Vector Database** | Qdrant Cloud / ChromaDB | Cloud REST / Local | Project-isolated 384-dim dense vector storage |
+| **Semantic Embeddings** | SentenceTransformers / Low-Memory Hash | 384-dim | `all-MiniLM-L6-v2` locally, or deterministic hashing under `LOW_MEMORY_MODE=true` |
+| **AI Providers** | Gemini, OpenAI, Groq, Anthropic, Ollama, Deterministic Local | Multi | Structured extraction & synthesis with strict schema validation |
+| **Static Code Analysis** | Python `ast` + JS/TS/SQL Analyzers | Built-in | Safe static extraction of FastAPI/Flask/Express routes, ORM models, env keys, and test coverage |
+| **Document Processing** | PyMuPDF, python-docx, pandas | Latest | Parsing PDF, DOCX, CSV, TXT, and Markdown documents |
+| **Dossier Generation** | ReportLab & Markdown Export | 4.1.0+ | Server-side PDF and Markdown handover dossier generation |
+| **Authentication & RBAC** | PyJWT + Bcrypt | PyJWT / Bcrypt | Project-scoped RBAC (`ADMIN`, `PROJECT_MANAGER`, `TEAM_MEMBER`, `INCOMING_MEMBER`), revocable sessions |
 
 ---
 
 ## 4. System Architecture & Data Flow
 
-```
-                                      +------------------------------------+
-                                      |   Authorized Project Documents     |
-                                      |   (PDF, DOCX, CSV, TXT)            |
-                                      +-----------------+------------------+
-                                                        |
-                                                        v
-                                      +------------------------------------+
-                                      |   Document Processing Pipeline     |
-                                      |   - PyMuPDF / docx / pandas / txt  |
-                                      |   - Text Cleaning & Normalization  |
-                                      |   - Sliding Window Chunking        |
-                                      +-----------------+------------------+
-                                                        |
-                               +------------------------+-----------------------+
-                               |                                                |
-                               v                                                v
-              +--------------------------------+               +--------------------------------+
-              |     SQLite Database Tables     |               |    ChromaDB Persistent Store   |
-              |     - Document & Chunk Records |               |    - Project Collections       |
-              |     - User & Project Registry  |               |    - 384-dim Dense Embeddings  |
-              +--------------------------------+               +----------------+---------------+
-                               |                                                |
-                               +------------------------+-----------------------+
-                                                        |
-                                                        v
-                                      +------------------------------------+
-                                      |     Semantic Retrieval Engine      |
-                                      |     - Cosine Similarity Search     |
-                                      |     - Top-k Chunk Ranking          |
-                                      +-----------------+------------------+
-                                                        |
-                                                        v
-                                      +------------------------------------+
-                                      |    AI Knowledge Reconstruction     |
-                                      |    - Configurable Provider         |
-                                      |      (Gemini / OpenAI / Local NLP) |
-                                      |    - Strict Pydantic JSON Schema   |
-                                      |    - Zero-Hallucination Grounding  |
-                                      +-----------------+------------------+
-                                                        |
-                     +----------------------------------+----------------------------------+
-                     |                                  |                                  |
-                     v                                  v                                  v
-      +-----------------------------+    +-----------------------------+    +-----------------------------+
-      |      Evidence Passport      |    |   Interactive Knowledge     |    |    Continuity Blueprint     |
-      |   - Direct Quote Citations  |    |           Graph             |    |   - Next Action Steps       |
-      |   - Grounding Quality       |    |   - People, Components,     |    |   - Facts vs Recommendations|
-      |   - Conflict Detection      |    |     Tasks, Risks & Deps     |    |   - Status & Priorities     |
-      +-----------------------------+    +-----------------------------+    +-----------------------------+
-                                                        |
-                                                        v
-                                      +------------------------------------+
-                                      |     Governance Review Centre       |
-                                      |     - PM View & Incoming View      |
-                                      |     - Explicit Sign-off & Audit    |
-                                      |     - ReportLab PDF Generation     |
-                                      +------------------------------------+
+```mermaid
+flowchart TD
+    A["GitHub Repositories & Institutional Documents (PDF, DOCX, CSV, TXT, MD)"] --> B["Ingestion & Safe Static Code Analysis (GitHub API + Python AST / JS / SQL Parsers)"]
+    B --> C["Relational Database (Neon PostgreSQL / SQLite - 30 ORM Entities)"]
+    B --> D["Vector Store (Qdrant Cloud / ChromaDB - 384-dim Embeddings)"]
+    C --> E["Directional Reconstruct AI & Employee Knowledge Passport Engine"]
+    D --> E
+    E --> F["Evidence Passport, Conflicts Radar & Interactive Knowledge Graph"]
+    E --> G["Employee Handover Lifecycle (Departing -> Review/Approve -> Successor Acknowledge -> Complete)"]
+    G --> H["Incoming Workspace, Continuity Blueprint & Employee-Scoped Ask AI"]
+    F --> I["Handover Report Dossier (PDF / Markdown) & Review Centre"]
 ```
 
 ---
 
 ## 5. Complete Application Pages & Features
 
-Continuum AI includes 12 enterprise interfaces:
+Continuum AI includes 17 application pages (`/login`, `/`, `/projects`, `/projects/:id`, `/documents`, `/sources`, `/employees`, `/incoming-workspace`, `/ask-ai`, `/conflicts`, `/graph`, `/evidence`, `/tasks`, `/handovers`, `/reviews`, `/team`, `/settings`):
 
 1. **Authentication (`/login`)**:
    - Secure login and registration with bcrypt password hashing and JWT bearer tokens.
@@ -246,53 +200,48 @@ Optimized Rolldown Production Build:
 
 ## 8. Complete REST API Reference
 
-Continuum AI exposes 13 REST API routers with full OpenAPI documentation at `/docs`:
+Continuum AI exposes 18 REST API routers with full OpenAPI documentation at `/docs`:
 
 ### Authentication (`/api/auth`)
-- `POST /api/auth/register` — Create a new user account.
-- `POST /api/auth/login` — Authenticate and receive a JWT bearer token.
-- `GET /api/auth/me` — Retrieve current authenticated user profile.
-- `POST /api/auth/demo-login` — 1-click authentication using demo credentials.
+- `POST /api/auth/register` — Create a new user account (`TEAM_MEMBER` or `INCOMING_MEMBER`).
+- `POST /api/auth/login` — Authenticate and receive JWT access token + rotating refresh token.
+- `POST /api/auth/refresh`, `POST /api/auth/logout`, `POST /api/auth/logout-all`, `GET /api/auth/me` — Session rotation, revocation, and profile lookup.
 
 ### Projects (`/api/projects`)
-- `GET /api/projects` — List all accessible projects.
-- `POST /api/projects` — Create a new project.
-- `GET /api/projects/{id}` — Retrieve project details, members, and metrics.
-- `PUT /api/projects/{id}` — Update project metadata and status.
-- `DELETE /api/projects/{id}` — Delete project and cascade all child records.
-- `GET /api/projects/{id}/audit-logs` — Retrieve chronological audit trail.
+- `GET|POST /api/projects`, `GET|PUT|DELETE /api/projects/{id}`, `GET /api/projects/{id}/audit-logs`.
 
-### Documents (`/api/documents`)
-- `POST /api/documents/upload` — Multipart upload for PDF, DOCX, CSV, TXT.
-- `GET /api/documents/{id}` — Retrieve document metadata and status.
-- `GET /api/documents/{id}/chunks` — Retrieve extracted document chunks.
-- `GET /api/documents/{id}/download` — Stream and download original document file.
-- `DELETE /api/documents/{id}` — Delete document and prune vector store chunks.
+### Source Integrations & Webhooks (`/api/sources`)
+- `GET /api/sources/project/{id}` — List project source connections.
+- `POST /api/sources/project/{id}/github/connect` — Connect public or token-authenticated GitHub repo.
+- `POST /api/sources/project/{id}/github/sync` & `POST /api/sources/{source_id}/sync` — Trigger synchronization.
+- `PUT /api/sources/{source_id}/branch`, `GET /api/sources/{source_id}/status`, `DELETE /api/sources/{source_id}`.
+- `GET /api/sources/project/{id}/inventory` — Inspect AST-discovered APIs, schemas, env keys, and architecture layers.
+- `POST /api/sources/webhooks/github` — HMAC-SHA256 verified webhook endpoint (`GITHUB_WEBHOOK_SECRET`).
 
-### AI Knowledge Reconstruction (`/api/ai`)
-- `POST /api/ai/projects/{id}/analyze` — Trigger end-to-end RAG analysis and knowledge reconstruction.
-- `GET /api/ai/status` — Inspect current AI provider status and model configuration.
+### Employees & Directional Handover Lifecycle (`/api/employees`)
+- `GET|POST /api/employees/project/{id}`, `GET|PUT|DELETE /api/employees/{employee_id}`.
+- `GET /api/employees/{employee_id}/passport` & `POST /api/employees/{employee_id}/reconstruct`.
+- `POST /api/employees/{employee_id}/handover/initiate`, `POST /api/employees/{employee_id}/handover/acknowledge`.
+- `GET /api/employees/project/{id}/handovers`, `GET /api/employees/project/{id}/incoming-workspace`.
+- `POST /api/employees/handovers/{handover_id}/transition`, `POST /api/employees/handovers/{handover_id}/complete`.
+- `PUT /api/employees/actions/{action_id}/toggle`.
 
-### Knowledge Graph (`/api/graph`)
-- `GET /api/graph/projects/{id}` — Retrieve live synthesized nodes and directional edges.
+### Documents, Analysis, Evidence, Conflicts, Graph & Ask AI
+- `GET|POST /api/projects/{id}/documents`, `GET|DELETE /api/documents/{id}`, `GET /api/documents/{id}/download`, `/chunks`.
+- `POST /api/projects/{id}/analyse` — Trigger project AI reconstruction & conflict capture.
+- `GET /api/projects/{id}/knowledge`, `GET /api/projects/{id}/graph`, `GET /api/analytics`.
+- `GET /api/projects/{id}/evidence`, `POST /api/projects/{id}/evidence/verify`, `PUT /api/evidence/{id}`.
+- `GET /api/conflicts/project/{id}`, `POST /api/conflicts/project/{id}/scan`, `POST /api/conflicts/{id}/resolve`, `POST /api/conflicts/{id}/reopen`.
+- `GET|POST|PUT|DELETE /api/projects/{id}/tasks` / `/api/tasks/{id}`, `POST /api/ai/ask`.
 
-### Tasks, Decisions, Risks, Dependencies
-- `GET|POST|PUT|DELETE /api/tasks` — Manage project task items.
-- `GET|POST|PUT|DELETE /api/decisions` — Manage architectural decision records.
-- `GET|POST|PUT|DELETE /api/risks` — Manage technical risk assessments.
-- `GET|POST|PUT|DELETE /api/dependencies` — Manage system prerequisites and blockers.
+### Handover Reports & Reviews (`/api/projects/{id}/handovers`, `/api/handovers/{id}`, `/api/reviews`)
+- `POST /api/projects/{id}/handovers`, `GET /api/projects/{id}/handovers`, `GET|PUT /api/handovers/{id}`.
+- `POST /api/handovers/{id}/approve`, `/reject`, `/reopen`.
+- `GET /api/handovers/{id}/pdf`, `GET /api/handovers/{id}/markdown`, `GET /api/reviews`.
 
-### Handover Dossiers & Reviews (`/api/handovers` & `/api/reviews`)
-- `POST /api/handovers/projects/{id}/generate` — Synthesize 14-section handover dossier.
-- `GET /api/handovers/{id}` — Retrieve structured handover report.
-- `GET /api/handovers/{id}/export-pdf` — Download binary ReportLab PDF dossier.
-- `POST /api/handovers/{id}/review` — Record governance sign-off or rejection.
-
-### System Settings & Demo (`/api/settings` & `/api/demo`)
-- `GET /api/settings` — Query active AI provider, model, and storage telemetry.
-- `PUT /api/settings` — Dynamically update AI provider (`demo`, `gemini`, `openai`) and API keys.
-- `POST /api/demo/seed` — Seed synthetic *Smart Campus Management System* demo data.
-- `DELETE /api/demo/purge` — Cleanly purge synthetic demonstration data.
+### System Settings & Demo Sandbox (`/api/settings` & `/api/demo`)
+- `GET /api/settings/status`, `PUT /api/settings` (non-demo `ADMIN` only).
+- `POST /api/demo/load`, `DELETE /api/demo/purge` (isolated synthetic Smart Campus dataset).
 
 ---
 
@@ -456,49 +405,40 @@ continuum-ai/
 │   │   │   ├── embeddings/         # HuggingFace all-MiniLM-L6-v2 dense semantic vectors
 │   │   │   ├── vector_store/       # ChromaDB persistent collection manager
 │   │   │   ├── retrieval/          # ProjectRetriever ranking and context formatting
-│   │   │   ├── ai_engine/          # Gemini, OpenAI, and Local NLP providers
-│   │   │   ├── knowledge_extractor/# End-to-end 8-category knowledge reconstruction
-│   │   │   ├── evidence_verifier/  # Strict evidence grounding & conflict detection
-│   │   │   ├── handover_generator/ # 14-section builder & ReportLab PDF exporter
-│   │   │   └── sample_data/        # Synthetic Smart Campus demo generator
-│   │   └── api/                    # 13 REST API route modules
-│   └── tests/
-│       └── test_audit_suite.py     # 12-test automated audit verification suite
+│   │   │   ├── code_analysis/      # Python AST, JS/TS & SQL static intelligence analyzer
+│   │   │   ├── ai_engine/          # Gemini, OpenAI, Groq, Anthropic, Ollama & Local NLP
+│   │   │   ├── knowledge_extractor/# Project & employee-scoped reconstruction + conflict capture
+│   │   │   ├── evidence_verifier/  # Strict evidence grounding & staleness verification
+│   │   │   ├── handover_generator/ # Directional handover builder & ReportLab PDF exporter
+│   │   │   └── sample_data/        # Isolated synthetic Smart Campus demo generator
+│   │   └── api/                    # 18 REST API route modules
+│   └── tests/                      # 8 backend test suites (security, AST, handover direction, deploy, APIs)
 │
 └── frontend/
     ├── index.html                  # HTML entrypoint with preloaded assets
-    ├── vite.config.ts              # Vite 8 + Rolldown manualChunks configuration
+    ├── vite.config.ts              # Vite + Rolldown manualChunks configuration
     ├── tsconfig.json               # TypeScript configuration
     └── src/
         ├── App.tsx                 # Route-level code splitting with React.lazy & Suspense
         ├── index.css               # Tailwind CSS v4 styling rules
         ├── types/                  # TypeScript interfaces
         ├── services/api.ts         # Axios client and typed API functions
-        ├── context/AuthContext.tsx # React Authentication context
+        ├── context/                # AuthContext & ProjectContext (persisted active project)
         ├── components/
         │   ├── common/             # Badge, Modal, EmptyState
-        │   └── layout/             # Navbar, Sidebar, Shell Layout with Suspense fallback
-        └── pages/                  # 12 Lazy-loaded Pages (Login, Dashboard, Projects, etc.)
+        │   └── layout/             # Navbar, responsive mobile Sidebar, Shell Layout
+        └── pages/                  # 17 Lazy-loaded Pages (Passports, Incoming Workspace, Conflicts, etc.)
 ```
 
 ---
 
-## 13. Technical Debt & Enterprise Scalability Roadmap
+## 13. Known Limitations & Scalability Roadmap
 
-For engineering teams planning multi-tenant enterprise deployment:
-
-1. **Relational Database (PostgreSQL Migration):**
-   - SQLite handles read-heavy local loads efficiently with `PRAGMA foreign_keys=ON`.
-   - For high concurrent write volumes, change `DATABASE_URL` to PostgreSQL and run `alembic upgrade head`. Zero model code changes are required.
-2. **Vector Infrastructure (Qdrant / pgvector):**
-   - Current persistent ChromaDB runs locally on the host filesystem.
-   - For horizontally-scaled Kubernetes deployments, migrate to managed Qdrant or PostgreSQL `pgvector` with HNSW indexing.
-3. **Asynchronous Background Processing (Celery / Redis):**
-   - Currently, document chunking and vector calculation run asynchronously in the FastAPI threadpool.
-   - For processing 500+ page technical dossiers, transition ingestion tasks to Celery workers with progress updates via Server-Sent Events (SSE).
-4. **Machine Learning Model Quantization:**
-   - The in-process PyTorch `all-MiniLM-L6-v2` model consumes ~400MB RAM.
-   - In containerized edge environments, convert the model to 8-bit quantized ONNX Runtime (`int8`) to reduce RAM footprint to ~90MB.
+- **Language Parser Scope**: Safe AST/static parsing deeply covers Python (`ast`), JavaScript/TypeScript routes/exports, and SQL DDL; other languages (Go, Java, Rust, C++) are indexed as text chunks rather than deep AST graphs.
+- **Unauthenticated GitHub Quotas**: Public GitHub sync without a token is subject to GitHub's 60 req/hr quota; diff & source-file depth gracefully truncates into `partial` sync state unless a GitHub PAT is supplied.
+- **Scanned PDF OCR**: `tesseract-ocr` system binaries are not bundled in the default Render Docker image; text-based PDFs parse via PyMuPDF directly while scanned image-only PDFs require OCR system packages if enabled.
+- **Connector Scope**: Jira, Linear, GitLab, Slack, Teams, Confluence, and Notion appear honestly as `Not Connected` extensible cards until configured with organization OAuth tokens.
+- **Async Job Queue**: Heavy multi-repository syncs currently run within bounded request timeouts with persistent `SourceConnection` status tracking; transitioning large enterprise monorepos to Redis/Celery workers is the recommended next scale step.
 
 ---
 

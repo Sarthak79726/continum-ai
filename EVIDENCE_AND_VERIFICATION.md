@@ -1,5 +1,5 @@
 # CONTINUUM AI — EVIDENCE GROUNDING & VERIFICATION ENGINE
-**Standard:** ISO/IEC 27001 Evidence Integrity & Zero Hallucination Guarantee  
+**Design Goal:** Evidence Integrity & Zero-Hallucination Claim Traceability  
 **Module:** `app.services.evidence_verifier.verifier`  
 **Version:** 2.0  
 

@@ -189,7 +189,7 @@ export const ProjectsPage: React.FC = () => {
                   </h3>
                   <div className="flex items-center gap-1.5 shrink-0">
                     {p.is_demo && <Badge variant="needs_review">DEMO DATA</Badge>}
-                    <Badge variant={p.status === 'active' ? 'completed' : 'default'}>
+                    <Badge variant={p.status === 'active' ? 'active' : p.status === 'completed' ? 'completed' : 'default'}>
                       {p.status}
                     </Badge>
                   </div>

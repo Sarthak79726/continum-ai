@@ -1,4 +1,5 @@
 import io
+from html import escape as _xml_escape
 from typing import Dict, Any
 from reportlab.lib.pagesizes import letter
 from reportlab.lib import colors
@@ -83,10 +84,10 @@ def generate_handover_pdf(report_data: Dict[str, Any]) -> io.BytesIO:
     story = []
 
     meta = report_data.get("metadata", {})
-    proj_name = meta.get("project_name", "Continuum Project")
-    report_title = meta.get("report_title", f"Knowledge Handover — {proj_name}")
-    created_at = meta.get("generated_at", "Date not specified")
-    view_mode = meta.get("view_mode", "Incoming Member View").replace("_", " ").title()
+    proj_name = _xml_escape(str(meta.get("project_name", "Continuum Project")))
+    report_title = _xml_escape(str(meta.get("report_title", f"Knowledge Handover — {proj_name}")))
+    created_at = _xml_escape(str(meta.get("generated_at", "Date not specified")))
+    view_mode = _xml_escape(str(meta.get("view_mode", "Incoming Member View")).replace("_", " ").title())
 
     # --- HEADER ---
     story.append(Paragraph("CONTINUUM AI", subtitle_style))
@@ -99,17 +100,17 @@ def generate_handover_pdf(report_data: Dict[str, Any]) -> io.BytesIO:
 
     # --- 1. OVERVIEW & OBJECTIVES ---
     overview = report_data.get("1_project_overview", {})
-    story.append(Paragraph(overview.get("title", "1. Project Overview"), h1_style))
-    story.append(Paragraph(f"<b>Core Purpose:</b> {overview.get('purpose', 'N/A')}", body_style))
+    story.append(Paragraph(_xml_escape(str(overview.get("title", "1. Project Overview"))), h1_style))
+    story.append(Paragraph(f"<b>Core Purpose:</b> {_xml_escape(str(overview.get('purpose', 'N/A')))}", body_style))
     story.append(Spacer(1, 4))
-    story.append(Paragraph(f"<b>Current Stage:</b> {overview.get('stage', 'N/A')}", body_style))
+    story.append(Paragraph(f"<b>Current Stage:</b> {_xml_escape(str(overview.get('stage', 'N/A')))}", body_style))
     story.append(Spacer(1, 8))
 
     objectives = report_data.get("2_project_objectives", {}).get("objectives", [])
     if objectives:
         story.append(Paragraph("<b>Primary Objectives:</b>", body_style))
         for obj in objectives:
-            story.append(Paragraph(f"• {obj}", body_style))
+            story.append(Paragraph(f"• {_xml_escape(str(obj))}", body_style))
         story.append(Spacer(1, 8))
 
     # --- 2. RECOMMENDED NEXT ACTIONS (BLUEPRINT) ---

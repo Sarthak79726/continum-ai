@@ -10,17 +10,17 @@ import {
   ExternalLink,
   Edit2
 } from 'lucide-react';
-import { projectApi, evidenceApi } from '../services/api';
-import { Project, EvidenceItem } from '../types';
+import { evidenceApi } from '../services/api';
+import { useProject } from '../context/ProjectContext';
+import { EvidenceItem } from '../types';
 import { Badge } from '../components/common/Badge';
 import { Modal } from '../components/common/Modal';
 import { EmptyState } from '../components/common/EmptyState';
 
 export const EvidencePassportPage: React.FC = () => {
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [selectedProjectId, setSelectedProjectId] = useState<number | null>(null);
+  const { projects, selectedProjectId, setSelectedProjectId, loadingProjects } = useProject();
   const [evidenceList, setEvidenceList] = useState<EvidenceItem[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
 
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
@@ -30,31 +30,16 @@ export const EvidencePassportPage: React.FC = () => {
   const [editStatus, setEditStatus] = useState<string>('VERIFIED');
   const [editQuality, setEditQuality] = useState<string>('Direct Citation');
   const [saving, setSaving] = useState(false);
+  const [verifyingStale, setVerifyingStale] = useState(false);
+  const [verifyNotice, setVerifyNotice] = useState<string | null>(null);
 
   useEffect(() => {
-    fetchProjects();
-  }, []);
-
-  useEffect(() => {
+    setEvidenceList([]);
+    setSelectedItem(null);
     if (selectedProjectId) {
       loadEvidence(selectedProjectId);
     }
   }, [selectedProjectId]);
-
-  const fetchProjects = async () => {
-    try {
-      setLoading(true);
-      const projs = await projectApi.list();
-      setProjects(projs);
-      if (projs.length > 0) {
-        setSelectedProjectId(projs[0].id);
-      }
-    } catch (err) {
-      console.error(err);
-    } finally {
-      setLoading(false);
-    }
-  };
 
   const loadEvidence = async (projId: number) => {
     try {
@@ -112,7 +97,7 @@ export const EvidencePassportPage: React.FC = () => {
         </div>
 
         {projects.length > 0 && (
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="text-xs font-medium text-slate-600">Active Project:</span>
             <select
               value={selectedProjectId || ''}
@@ -125,9 +110,36 @@ export const EvidencePassportPage: React.FC = () => {
                 </option>
               ))}
             </select>
+            <button
+              type="button"
+              onClick={async () => {
+                if (!selectedProjectId) return;
+                try {
+                  setVerifyingStale(true);
+                  setVerifyNotice(null);
+                  const r = await evidenceApi.verifyProject(selectedProjectId);
+                  setVerifyNotice(`Checked ${r.total_checked} claim(s): ${r.verified} verified, ${r.stale_or_needs_review} stale or needing review.`);
+                  await loadEvidence(selectedProjectId);
+                } catch (e: any) {
+                  setVerifyNotice(e?.response?.data?.detail || 'Evidence staleness check failed.');
+                } finally {
+                  setVerifyingStale(false);
+                }
+              }}
+              disabled={!selectedProjectId || verifyingStale}
+              className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg disabled:opacity-50"
+            >
+              {verifyingStale ? 'Checking...' : 'Check Staleness'}
+            </button>
           </div>
         )}
       </div>
+
+      {verifyNotice && (
+        <div className="p-3 bg-teal-50 border border-teal-200 text-teal-800 rounded-xl text-xs">
+          {verifyNotice}
+        </div>
+      )}
 
       {/* Search & Filter Bar */}
       <div className="flex flex-col sm:flex-row gap-3">
@@ -161,17 +173,24 @@ export const EvidencePassportPage: React.FC = () => {
       <div className="bg-white rounded-xl border border-slate-200 overflow-hidden shadow-xs">
         <div className="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between">
           <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
-            Verified Claim Dossier ({filteredItems.length})
+            Claim Traceability Ledger ({filteredItems.length})
           </h3>
-          <span className="text-[11px] text-teal-600 font-medium">Epistemically Audited</span>
+          <span className="text-[11px] text-slate-600 font-medium">
+            {evidenceList.filter((i) => i.verification_status === 'VERIFIED').length} Verified / {evidenceList.length} Total
+          </span>
         </div>
 
-        {filteredItems.length === 0 ? (
-          <div className="text-center py-12 text-xs text-slate-400">
-            No claims match your filter. Re-run analysis or adjust search term.
+        {loading || loadingProjects ? (
+          <div className="text-center py-12 text-xs text-slate-500 font-mono">
+            Loading evidence claims...
+          </div>
+        ) : filteredItems.length === 0 ? (
+          <div className="text-center py-12 text-xs text-slate-500">
+            No claims match your filter. Run AI analysis or adjust search term.
           </div>
         ) : (
-          <table className="w-full text-left text-xs">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs min-w-[720px]">
             <thead className="bg-slate-50 text-slate-600 font-medium border-b border-slate-100">
               <tr>
                 <th className="px-5 py-3">Extracted Claim Description</th>
@@ -224,6 +243,7 @@ export const EvidencePassportPage: React.FC = () => {
               ))}
             </tbody>
           </table>
+          </div>
         )}
       </div>
 

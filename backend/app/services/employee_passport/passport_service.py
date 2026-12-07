@@ -204,20 +204,23 @@ class EmployeePassportService:
                     verification_status=VerificationStatus.VERIFIED.value if t.source_reference else VerificationStatus.NEEDS_REVIEW.value,
                 ))
 
-        # 2. Traceable API endpoints observed in fetched repository source files
+        # 2. Traceable API endpoints observed in fetched repository AST analysis
         repo_endpoints = code_inventory.get("endpoints") or []
         if repo_endpoints and db.query(APIEndpointRecord).filter(
             APIEndpointRecord.project_id == project_id,
             APIEndpointRecord.employee_id == employee.id,
         ).count() == 0:
-            test_files_in_tree = [p for p in tree_paths if "test" in p.lower()]
-            for ep in repo_endpoints[:20]:
+            for ep in repo_endpoints[:25]:
                 mod_path = ep.get("backend_module") or ""
-                verified_owner = mod_path in seen_files
+                handler_name = (ep.get("handler") or "").lower()
+                verified_owner = (
+                    mod_path in seen_files
+                    or (handler_name and any(handler_name in (c.message or "").lower() for c in emp_commits))
+                )
                 single_or_top_owner = len(all_employees) <= 2 and len(emp_commits) > 0
                 if not verified_owner and not single_or_top_owner:
                     continue
-                attribution_note = "[VERIFIED file edit match]" if verified_owner else "[AI-INFERRED repository attribution]"
+                attribution_note = "[VERIFIED AST + commit attribution]" if verified_owner else "[AI-INFERRED repository attribution]"
                 db.add(APIEndpointRecord(
                     project_id=project_id,
                     employee_id=employee.id,
@@ -225,10 +228,13 @@ class EmployeePassportService:
                     endpoint_path=(ep.get("endpoint_path") or "/")[:255],
                     description=f"{attribution_note} {ep.get('description') or ''}".strip(),
                     backend_module=mod_path[:100] or "repository",
+                    request_params=ep.get("request_params") or {},
+                    request_body=ep.get("request_body") or {},
+                    response_structure=ep.get("response_structure") or {},
                     auth_required=bool(ep.get("auth_required", False)),
-                    permissions_required="Authenticated" if ep.get("auth_required") else "Public / Unspecified",
-                    test_coverage_status="PARTIALLY_TESTED" if test_files_in_tree else "MISSING_TESTS",
-                    implementation_status="COMPLETED",
+                    permissions_required="Authenticated (Depends)" if ep.get("auth_required") else "Public / Unspecified",
+                    test_coverage_status=(ep.get("test_coverage_status") or "MISSING_TESTS")[:50],
+                    implementation_status=(ep.get("implementation_status") or "COMPLETED")[:50],
                     source_reference=(ep.get("source_reference") or mod_path)[:255],
                 ))
 
@@ -285,19 +291,72 @@ class EmployeePassportService:
                         source_reference=f"Commit {c.commit_hash[:12]}",
                     ))
 
-        # 5. Technical debt / needs-investigation findings grounded in repo code & tests (never fabricated)
+        # 5. Technical debt / needs-investigation findings grounded in AST analysis, commits & tests
         existing_bugs = db.query(BugDebtItem).filter(
             BugDebtItem.project_id == project_id,
             BugDebtItem.employee_id == employee.id,
         ).count()
         if existing_bugs == 0:
             code_idx = 0
-            # Flag commits with fix/hotfix/workaround messages that lack test files
+            file_cov_map: Dict[str, str] = code_inventory.get("file_test_coverage") or {}
+
+            # 5A. Incomplete stubs (NotImplementedError / empty pass) in contributor-owned or small-team files
+            for stub in (code_inventory.get("incomplete_stubs") or [])[:2]:
+                spath = stub.get("file_path") or ""
+                if (spath in seen_files or (len(all_employees) <= 2 and len(emp_commits) > 0)) and code_idx < 4:
+                    code_idx += 1
+                    db.add(BugDebtItem(
+                        project_id=project_id,
+                        employee_id=employee.id,
+                        issue_code=f"DEBT-{employee.id}-{code_idx}",
+                        title=f"Incomplete stub in {stub.get('symbol', 'function')} ({spath}:{stub.get('line_number', '?')})",
+                        description=f"[VERIFIED AST scan] `{stub.get('symbol')}` is an unimplemented stub (`pass` / `NotImplementedError`).",
+                        classification=BugClassification.TECH_DEBT.value,
+                        severity=PriorityLevel.HIGH.value,
+                        priority="high",
+                        affected_module=(_infer_modules_from_files([spath]) or ["Codebase"])[0],
+                        file_path=spath[:255],
+                        line_number=stub.get("line_number"),
+                        evidence_snippet=f"AST detected empty/stub implementation at {spath}:{stub.get('line_number')}.",
+                        why_unresolved="Function body contains only pass or NotImplementedError.",
+                        recommended_next_action=f"Implement or deprecate `{stub.get('symbol')}` in {spath}.",
+                        confidence_level="HIGH",
+                    ))
+
+            # 5B. Explicit TODO / FIXME / HACK comments in contributor's files
+            for td in (code_inventory.get("todos") or [])[:4]:
+                tpath = td.get("file_path") or ""
+                if (tpath in seen_files or (len(all_employees) <= 2 and len(emp_commits) > 0)) and code_idx < 4:
+                    code_idx += 1
+                    db.add(BugDebtItem(
+                        project_id=project_id,
+                        employee_id=employee.id,
+                        issue_code=f"DEBT-{employee.id}-{code_idx}",
+                        title=f"{td.get('tag', 'TODO')} in {tpath}: {(td.get('text') or '')[:120]}",
+                        description=f"[VERIFIED AST/comment scan] Source code marker found at `{tpath}:{td.get('line_number')}`.",
+                        classification=BugClassification.TECH_DEBT.value,
+                        severity=PriorityLevel.MEDIUM.value if td.get("tag") != "FIXME" else PriorityLevel.HIGH.value,
+                        priority="medium",
+                        affected_module=(_infer_modules_from_files([tpath]) or ["Codebase"])[0],
+                        file_path=tpath[:255],
+                        line_number=td.get("line_number"),
+                        evidence_snippet=f"{td.get('tag')}: {(td.get('text') or '')[:200]}",
+                        why_unresolved="Inline TODO/FIXME comment remains unresolved in source code.",
+                        recommended_next_action=f"Review line {td.get('line_number')} in {tpath} and resolve or ticket it.",
+                        confidence_level="HIGH",
+                    ))
+
+            # 5C. Fix/hotfix commits lacking automated test changes (excluding pure docs from blame)
             for c in emp_commits:
                 msg_line = (c.message or "").splitlines()[0]
-                if re.search(r"\b(fix|bug|workaround|hack|todo|hotfix)\b", msg_line, re.I) and not c.has_tests and code_idx < 3:
+                if re.search(r"\b(fix|bug|workaround|hack|todo|hotfix)\b", msg_line, re.I) and not c.has_tests and code_idx < 4:
                     code_idx += 1
-                    first_file = (c.changed_files[0] if c.changed_files else None)
+                    code_changed = [
+                        f for f in (c.changed_files or [])
+                        if not f.lower().endswith((".md", ".txt", ".rst"))
+                    ]
+                    first_file = (code_changed[0] if code_changed else (c.changed_files[0] if c.changed_files else None))
+                    affected_mods = _infer_modules_from_files(code_changed, msg_line) if code_changed else (c.affected_modules or ["Repository"])
                     db.add(BugDebtItem(
                         project_id=project_id,
                         employee_id=employee.id,
@@ -309,18 +368,22 @@ class EmployeePassportService:
                         classification=BugClassification.NEEDS_INVESTIGATION.value,
                         severity=PriorityLevel.MEDIUM.value,
                         priority="medium",
-                        affected_module=(c.affected_modules[0] if c.affected_modules else "Repository"),
+                        affected_module=affected_mods[0] if affected_mods else "Repository",
                         file_path=first_file[:255] if first_file else None,
                         evidence_snippet=f"Commit {c.commit_hash[:12]}: {msg_line}",
                         why_unresolved="No automated test update recorded in commit diff.",
-                        recommended_next_action="Verify existing test assertions cover this change path.",
+                        recommended_next_action="Verify existing test suite assertions cover this change path.",
                         confidence_level="MEDIUM",
                     ))
-            # Flag untested core Python/TypeScript source files edited by contributor
+
+            # 5D. Untested code files verified via AST test-suite inspection (avoids false positives on tested suites)
             has_any_test_in_repo = any("test" in p.lower() for p in tree_paths)
-            for fpath in touched_files[:4]:
+            for fpath in touched_files[:6]:
                 low_f = fpath.lower()
                 if low_f.endswith((".py", ".ts", ".tsx", ".js")) and "test" not in low_f and code_idx < 4:
+                    ast_cov = file_cov_map.get(fpath)
+                    if ast_cov in ("COVERED", "PARTIALLY_TESTED"):
+                        continue
                     matching_test = any(
                         "test" in tp.lower() and fpath.rsplit("/", 1)[-1].split(".")[0].lower() in tp.lower()
                         for tp in tree_paths
@@ -331,9 +394,9 @@ class EmployeePassportService:
                             project_id=project_id,
                             employee_id=employee.id,
                             issue_code=f"DEBT-{employee.id}-{code_idx}",
-                            title=f"Missing dedicated unit tests for {fpath}",
+                            title=f"Verify automated test coverage for {fpath}",
                             description=(
-                                f"[VERIFIED repo tree scan] Contributor modified `{fpath}`, and no module-specific test file matching its name was found"
+                                f"[VERIFIED repo/AST scan] Contributor modified `{fpath}`, and no direct module test import or matching test file was detected"
                                 + (" (general test suite exists in repo)." if has_any_test_in_repo else ".")
                             ),
                             classification=BugClassification.POTENTIAL_BUG.value,
@@ -341,9 +404,9 @@ class EmployeePassportService:
                             priority="medium",
                             affected_module=(_infer_modules_from_files([fpath]) or ["Codebase"])[0],
                             file_path=fpath[:255],
-                            evidence_snippet=f"Touched in contributor commits; absent from repo test tree ({len(tree_paths)} files scanned).",
-                            why_unresolved="Module-level test coverage could not be verified automatically.",
-                            recommended_next_action=f"Add or verify automated tests covering {fpath}.",
+                            evidence_snippet=f"Touched in contributor commits; coverage status: {ast_cov or 'UNVERIFIED'} ({len(tree_paths)} files scanned).",
+                            why_unresolved="Direct automated test coverage for this file could not be confirmed statically.",
+                            recommended_next_action=f"Verify or add automated tests covering functions/routes in {fpath}.",
                             confidence_level="MEDIUM",
                         ))
 
@@ -405,6 +468,50 @@ class EmployeePassportService:
                     affected_component=focus_area[:100],
                     severity="medium" if len(emp_commits) >= 10 else "low",
                 ))
+                # Domain-specific tacit ML/NLP artifact retraining gap
+                ml_signals = [
+                    p for p in [*touched_files, *tree_paths]
+                    if p.lower().endswith((".pkl", ".joblib", ".pt", ".pth", ".h5", ".onnx"))
+                    or any(k in p.lower() for k in ("ml_trainer", "model", "nlp", "vectorizer"))
+                ]
+                has_ml_docs = any(
+                    any(k in p.lower() for k in ("train", "retrain", "dataset", "ml.md"))
+                    for p in tree_paths
+                )
+                if ml_signals and not has_ml_docs and (
+                    any(any(k in m.lower() for k in ("ml", "nlp", "model", "train")) for m in touched_modules)
+                    or any(any(k in f.lower() for k in ("ml", "nlp", "model", "train")) for f in touched_files)
+                ):
+                    db.add(KnowledgeGapItem(
+                        project_id=project_id,
+                        employee_id=employee.id,
+                        title="ML/NLP model artifacts & retraining procedure not separately documented",
+                        category="missing_documentation",
+                        description=(
+                            f"[VERIFIED repo evidence] ML/NLP files or artifacts ({', '.join(ml_signals[:4])}) are maintained by {employee.name}, "
+                            "but exact dataset versions, preprocessing steps, acceptance metrics, and model regeneration checks are not documented. "
+                            "Ask: (1) Which dataset version & preprocessing pipeline generated the artifacts? (2) What evaluation threshold is required before deployment?"
+                        ),
+                        affected_component="ML / NLP Pipeline",
+                        severity="high",
+                    ))
+                # Missing .env.example documentation for code env vars
+                code_env_vars = code_inventory.get("env_vars") or []
+                env_example_keys = set(code_inventory.get("env_example_keys") or [])
+                undoc_env_vars = [k for k in code_env_vars if k not in env_example_keys]
+                if undoc_env_vars and len(all_employees) <= 2:
+                    db.add(KnowledgeGapItem(
+                        project_id=project_id,
+                        employee_id=employee.id,
+                        title=f"Undocumented environment variable names ({len(undoc_env_vars)} detected)",
+                        category="missing_documentation",
+                        description=(
+                            f"[VERIFIED AST scan] Code references environment keys ({', '.join(undoc_env_vars[:6])}) that were not found in .env.example. "
+                            "Confirm required values and provisioning sources with the departing contributor."
+                        ),
+                        affected_component="Configuration & Deployment",
+                        severity="medium",
+                    ))
                 if conn_meta.get("partial_sync") and conn_meta.get("sync_warning"):
                     db.add(KnowledgeGapItem(
                         project_id=project_id,
@@ -604,7 +711,10 @@ class EmployeePassportService:
 
         successor = None
         if employee.assigned_successor_id:
-            successor = db.query(EmployeeProfile).filter(EmployeeProfile.id == employee.assigned_successor_id).first()
+            successor = db.query(EmployeeProfile).filter(
+                EmployeeProfile.id == employee.assigned_successor_id,
+                EmployeeProfile.project_id == employee.project_id,
+            ).first()
 
         employee_resp = EmployeeProfileResponse.model_validate(employee)
         employee_resp.successor_name = successor.name if successor else None
@@ -876,10 +986,33 @@ class EmployeePassportService:
             for r in reports
         ]
 
+        tasks_total = len(passport.get("continuation_plan") or [])
+        tasks_completed = len([a for a in (passport.get("continuation_plan") or []) if getattr(a, "is_completed", False)])
+        task_pct = round((tasks_completed / tasks_total) * 100) if tasks_total > 0 else 0
+        has_ack = bool(handover.acknowledged_at)
+        has_approved = len(approved_reports) > 0 or handover.status in (
+            HandoverLifecycleStatus.APPROVED.value,
+            HandoverLifecycleStatus.COMPLETED.value,
+        )
+        ack_pts = 25 if has_ack else 0
+        app_pts = 25 if has_approved else 0
+        overall_pct = min(100, round(task_pct * 0.5) + ack_pts + app_pts)
+
         return {
             "handover": self._serialize_handover(handover, db),
             "passport": passport,
             "approved_reports": approved_reports,
+            "readiness": {
+                "tasks_completed": tasks_completed,
+                "tasks_total": tasks_total,
+                "task_completion_pct": task_pct,
+                "has_acknowledged": has_ack,
+                "has_approved_handover": has_approved,
+                "bugs_count": len(passport.get("bugs_and_debt") or []),
+                "knowledge_gaps_count": len(passport.get("knowledge_gaps") or []),
+                "overall_readiness_pct": overall_pct,
+                "calculation_formula": "50% continuation checklist completion + 25% explicit successor acknowledgment + 25% manager approval/approved report",
+            },
         }
 
     def initiate_handover(
@@ -1025,11 +1158,22 @@ class EmployeePassportService:
                 ).first()
                 eff_role = (membership.role if membership else actor_user.role)
                 succ_id = handover.successor_employee_id if handover else emp.assigned_successor_id
-                succ = db.query(EmployeeProfile).filter(EmployeeProfile.id == succ_id).first() if succ_id else None
+                succ = (
+                    db.query(EmployeeProfile).filter(
+                        EmployeeProfile.id == succ_id,
+                        EmployeeProfile.project_id == emp.project_id,
+                    ).first()
+                    if succ_id
+                    else None
+                )
                 is_designated_successor = bool(succ and succ.user_id == actor_user.id)
-                is_authorized_incoming = eff_role in (UserRole.PROJECT_MANAGER.value, UserRole.INCOMING_MEMBER.value)
-                if not is_designated_successor and not is_authorized_incoming:
-                    raise PermissionError("Only the designated successor or project manager can acknowledge this handover.")
+                if succ and succ.user_id:
+                    if not is_designated_successor:
+                        raise PermissionError("Only the designated successor or project manager can acknowledge this handover.")
+                else:
+                    is_authorized_incoming = eff_role in (UserRole.PROJECT_MANAGER.value, UserRole.INCOMING_MEMBER.value)
+                    if not is_authorized_incoming:
+                        raise PermissionError("Only the designated successor or project manager can acknowledge this handover.")
 
         now_dt = datetime.now(timezone.utc)
         ack_name = actor_user.name if actor_user else "Authorized Successor"
@@ -1104,6 +1248,62 @@ class EmployeePassportService:
                 event_type="handover_completed",
                 title="Handover Formally Completed",
                 description=comments or "Onboarding sign-off and knowledge transition completed.",
+                source_reference=f"Handover #{handover.id}",
+                verification_status=VerificationStatus.VERIFIED.value,
+            )
+        )
+        db.commit()
+        db.refresh(handover)
+        return self._serialize_handover(handover, db)
+
+    def transition_handover(
+        self,
+        handover_id: int,
+        project_id: int,
+        action: str,
+        comments: Optional[str],
+        db: Session,
+        actor_user: Optional[User] = None,
+    ) -> Dict[str, Any]:
+        """Validated lifecycle state machine transition for an explicit EmployeeHandover."""
+        handover = (
+            db.query(EmployeeHandover)
+            .filter(EmployeeHandover.id == handover_id, EmployeeHandover.project_id == project_id)
+            .first()
+        )
+        if not handover:
+            raise ValueError("Handover not found in this project")
+
+        act_norm = (action or "").strip().lower()
+        target_map = {
+            "submit_review": HandoverLifecycleStatus.PENDING_APPROVAL.value,
+            "approve": HandoverLifecycleStatus.APPROVED.value,
+            "request_changes": HandoverLifecycleStatus.EVIDENCE_REVIEW.value,
+            "reopen": HandoverLifecycleStatus.HANDOVER_INITIATED.value,
+            "cancel": "CANCELLED",
+        }
+        if act_norm not in target_map:
+            raise ValueError(f"Unsupported transition action '{action}'. Allowed: {sorted(target_map.keys())}")
+
+        new_status = target_map[act_norm]
+        now_dt = datetime.now(timezone.utc)
+        handover.status = new_status
+        if new_status == HandoverLifecycleStatus.EVIDENCE_REVIEW.value:
+            handover.evidence_reviewed_at = now_dt
+
+        emp = db.query(EmployeeProfile).filter(EmployeeProfile.id == handover.departing_employee_id).first()
+        if emp and emp.handover_status != HandoverLifecycleStatus.COMPLETED.value:
+            emp.handover_status = new_status
+
+        actor_name = actor_user.name if actor_user else "Project Manager"
+        db.add(
+            WorkTimelineEvent(
+                project_id=project_id,
+                employee_id=handover.departing_employee_id,
+                timestamp=now_dt.isoformat(),
+                event_type=f"handover_{act_norm}",
+                title=f"Handover status -> {new_status}",
+                description=comments or f"{actor_name} executed lifecycle transition '{act_norm}'.",
                 source_reference=f"Handover #{handover.id}",
                 verification_status=VerificationStatus.VERIFIED.value,
             )

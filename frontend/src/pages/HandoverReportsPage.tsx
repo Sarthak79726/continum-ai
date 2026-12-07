@@ -14,45 +14,31 @@ import {
   Eye,
   Check
 } from 'lucide-react';
-import { projectApi, handoverApi } from '../services/api';
-import { Project, HandoverReport } from '../types';
+import { handoverApi } from '../services/api';
+import { useProject } from '../context/ProjectContext';
+import { HandoverReport } from '../types';
 import { Badge } from '../components/common/Badge';
 import { EmptyState } from '../components/common/EmptyState';
 
 export const HandoverReportsPage: React.FC = () => {
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [selectedProjectId, setSelectedProjectId] = useState<number | null>(null);
+  const { projects, selectedProjectId, setSelectedProjectId } = useProject();
   const [reports, setReports] = useState<HandoverReport[]>([]);
   const [activeReport, setActiveReport] = useState<HandoverReport | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
 
-  // View mode toggle for active report
+  // View mode toggle for active report + Markdown export + Reopen
   const [viewMode, setViewMode] = useState<'incoming_member_view' | 'pm_view'>('incoming_member_view');
+  const [reportError, setReportError] = useState<string | null>(null);
+  const [showRejectModal, setShowRejectModal] = useState(false);
+  const [rejectReason, setRejectReason] = useState('');
 
   useEffect(() => {
-    fetchProjects();
-  }, []);
-
-  useEffect(() => {
+    setReports([]);
+    setActiveReport(null);
     if (selectedProjectId) {
       loadReports(selectedProjectId);
     }
   }, [selectedProjectId]);
-
-  const fetchProjects = async () => {
-    try {
-      setLoading(true);
-      const projs = await projectApi.list();
-      setProjects(projs);
-      if (projs.length > 0) {
-        setSelectedProjectId(projs[0].id);
-      }
-    } catch (err) {
-      console.error(err);
-    } finally {
-      setLoading(false);
-    }
-  };
 
   const loadReports = async (projId: number) => {
     try {
@@ -108,24 +94,55 @@ export const HandoverReportsPage: React.FC = () => {
   const handleApprove = async () => {
     if (!activeReport) return;
     try {
+      setReportError(null);
       const updated = await handoverApi.approve(activeReport.id, 'Inspected and approved by reviewer.');
       setActiveReport(updated);
       setReports(reports.map((r) => (r.id === updated.id ? updated : r)));
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setReportError(err?.response?.data?.detail || 'Failed to approve report.');
     }
   };
 
-  const handleReject = async () => {
-    if (!activeReport) return;
-    const reason = window.prompt('Enter reason for revision request / rejection:');
-    if (!reason) return;
+  const handleRejectSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeReport || !rejectReason.trim()) return;
     try {
-      const updated = await handoverApi.reject(activeReport.id, reason);
+      setReportError(null);
+      const updated = await handoverApi.reject(activeReport.id, rejectReason.trim());
       setActiveReport(updated);
       setReports(reports.map((r) => (r.id === updated.id ? updated : r)));
-    } catch (err) {
-      console.error(err);
+      setShowRejectModal(false);
+      setRejectReason('');
+    } catch (err: any) {
+      setReportError(err?.response?.data?.detail || 'Failed to return report for revisions.');
+    }
+  };
+
+  const handleReopenReport = async () => {
+    if (!activeReport) return;
+    try {
+      setReportError(null);
+      const updated = await handoverApi.reopen(activeReport.id, 'Reopened for updated verification.');
+      setActiveReport(updated);
+      setReports(reports.map((r) => (r.id === updated.id ? updated : r)));
+    } catch (err: any) {
+      setReportError(err?.response?.data?.detail || 'Failed to reopen report.');
+    }
+  };
+
+  const handleDownloadMarkdown = async (reportId: number) => {
+    try {
+      setReportError(null);
+      const blob = await handoverApi.downloadMarkdown(reportId);
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `Continuum_Handover_${selectedProjectId}_${reportId}.md`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } catch (err: any) {
+      setReportError(err?.response?.data?.detail || 'Markdown export failed.');
     }
   };
 
@@ -268,26 +285,82 @@ export const HandoverReportsPage: React.FC = () => {
                       PDF
                     </button>
 
-                    {activeReport.status !== 'approved' && (
-                      <button
-                        onClick={handleApprove}
-                        className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-semibold flex items-center gap-1 transition-colors shadow-xs"
-                      >
-                        <Check className="w-3.5 h-3.5" />
-                        Approve
-                      </button>
+                    <button
+                      onClick={() => handleDownloadMarkdown(activeReport.id)}
+                      className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      Markdown
+                    </button>
+
+                    {activeReport.status === 'pending_review' && (
+                      <>
+                        <button
+                          onClick={handleApprove}
+                          className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-semibold flex items-center gap-1 transition-colors shadow-xs"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          Approve
+                        </button>
+                        <button
+                          onClick={() => setShowRejectModal(true)}
+                          className="px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg text-xs font-semibold flex items-center gap-1 transition-colors"
+                        >
+                          <XCircle className="w-3.5 h-3.5" />
+                          Reject
+                        </button>
+                      </>
                     )}
 
-                    {activeReport.status !== 'rejected' && (
+                    {(activeReport.status === 'approved' || activeReport.status === 'rejected') && (
                       <button
-                        onClick={handleReject}
-                        className="px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg text-xs font-semibold flex items-center gap-1 transition-colors"
+                        onClick={handleReopenReport}
+                        className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-lg text-xs font-semibold transition-colors"
                       >
-                        <XCircle className="w-3.5 h-3.5" />
-                        Reject
+                        Reopen Review
                       </button>
                     )}
                   </div>
+                </div>
+
+                {reportError && (
+                  <div className="mb-4 p-2.5 bg-rose-50 border border-rose-200 text-rose-700 rounded-lg text-xs">
+                    {reportError}
+                  </div>
+                )}
+
+                {showRejectModal && (
+                  <form onSubmit={handleRejectSubmit} className="mb-4 p-3 bg-rose-50 border border-rose-200 rounded-lg space-y-2">
+                    <label className="block text-xs font-semibold text-rose-800">Revision / Rejection Reason</label>
+                    <input
+                      type="text"
+                      required
+                      value={rejectReason}
+                      onChange={(e) => setRejectReason(e.target.value)}
+                      placeholder="Specify missing evidence or corrections needed..."
+                      className="w-full px-3 py-1.5 text-xs bg-white border border-rose-300 rounded"
+                    />
+                    <div className="flex justify-end gap-2">
+                      <button type="button" onClick={() => setShowRejectModal(false)} className="px-2.5 py-1 text-xs text-slate-600">Cancel</button>
+                      <button type="submit" className="px-3 py-1 bg-rose-600 text-white text-xs font-semibold rounded">Confirm Reject</button>
+                    </div>
+                  </form>
+                )}
+
+                <div className="mb-4 px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 text-[11px] text-slate-600 flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    Presentation lens:{' '}
+                    <strong className="text-slate-900">
+                      {viewMode === 'incoming_member_view'
+                        ? 'Incoming Developer Focus (Architecture, Onboarding Steps & Open Risks)'
+                        : 'PM Governance Audit Lens (Deliverables, Ownership & Sign-off Trail)'}
+                    </strong>
+                  </span>
+                  {content.metadata?.departing_employee_name && (
+                    <span className="font-mono text-teal-700">
+                      {content.metadata.departing_employee_name} → {content.metadata.successor_employee_name || 'Successor'}
+                    </span>
+                  )}
                 </div>
 
                 {/* 14 Sections Render */}

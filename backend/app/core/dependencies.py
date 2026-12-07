@@ -1,11 +1,12 @@
 from typing import List, Optional
+from datetime import datetime, timezone
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 
 from app.database.session import get_db
 from app.core.security import decode_access_token
-from app.models.all_models import User, Project, ProjectMembership, UserRole, AuditLog
+from app.models.all_models import User, UserSession, Project, ProjectMembership, UserRole, AuditLog
 
 DEMO_ACCOUNT_EMAILS = {"demo@continuum.ai"}
 
@@ -66,16 +67,52 @@ def get_current_user(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Account is deactivated. Please contact your system administrator.",
         )
-        
+
+    session_id = payload.get("sid")
+    if session_id is not None:
+        try:
+            sid_int = int(session_id)
+        except (TypeError, ValueError):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid session identifier.",
+            )
+        session = db.query(UserSession).filter(
+            UserSession.id == sid_int,
+            UserSession.user_id == user.id,
+        ).first()
+        exp_dt = session.expires_at if session else None
+        if exp_dt is not None and exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+        if not session or session.is_revoked or (exp_dt is not None and exp_dt < datetime.now(timezone.utc)):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Session has expired or been revoked. Please log in again.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
     return user
 
 def require_role(allowed_roles: List[str]):
     """
     Dependency checking global user roles (e.g. ADMIN).
+    Shared demo accounts are never permitted on administrative system endpoints.
     """
     def role_checker(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> User:
-        if current_user.role == UserRole.ADMIN.value:
+        if current_user.role == UserRole.ADMIN.value and not is_demo_account(current_user):
             return current_user
+        if is_demo_account(current_user):
+            audit = AuditLog(
+                user_id=current_user.id,
+                action="ACCESS_DENIED_DEMO_ROLE",
+                details=f"Shared demo account blocked from privileged endpoint requiring {allowed_roles}.",
+            )
+            db.add(audit)
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied: Shared demo account cannot perform privileged system actions.",
+            )
         if current_user.role not in allowed_roles:
             audit = AuditLog(
                 user_id=current_user.id,
@@ -181,3 +218,19 @@ def check_project_access(
         )
 
     return project
+
+
+def get_effective_project_role(project_id: int, user: User, db: Session) -> str:
+    """Returns the user's effective role within a specific project."""
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if user.role == UserRole.ADMIN.value and not is_demo_account(user):
+        return UserRole.ADMIN.value
+    if project and project.owner_id == user.id:
+        return UserRole.PROJECT_MANAGER.value
+    membership = db.query(ProjectMembership).filter(
+        ProjectMembership.project_id == project_id,
+        ProjectMembership.user_id == user.id,
+    ).first()
+    if membership and membership.role:
+        return membership.role
+    return user.role

@@ -22,17 +22,16 @@ import {
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import {
-  projectApi,
   employeeApi,
   handoverApi
 } from '../services/api';
+import { useProject } from '../context/ProjectContext';
 import {
   formatForeignKeyReference,
   getActiveEmployeeFromPassport,
   shouldApplyPassportResponse,
 } from '../utils/passportHelpers';
 import {
-  Project,
   EmployeeProfile,
   EmployeePassportData,
   ContinuationActionItem,
@@ -42,8 +41,7 @@ import {
 } from '../types';
 
 export const EmployeePassportPage: React.FC = () => {
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [selectedProjectId, setSelectedProjectId] = useState<number | null>(null);
+  const { projects, selectedProjectId, setSelectedProjectId } = useProject();
   const [employees, setEmployees] = useState<EmployeeProfile[]>([]);
   const [selectedEmployeeId, setSelectedEmployeeId] = useState<number | null>(null);
   const [passportData, setPassportData] = useState<EmployeePassportData | null>(null);
@@ -63,9 +61,15 @@ export const EmployeePassportPage: React.FC = () => {
   // Modal for Adding/Inviting Contributor or Incoming Employee Profile
   const [showAddEmployeeModal, setShowAddEmployeeModal] = useState(false);
   const [newEmpName, setNewEmpName] = useState('');
+  const [newEmpEmail, setNewEmpEmail] = useState('');
   const [newEmpRole, setNewEmpRole] = useState('Incoming Software Engineer');
   const [newEmpDept, setNewEmpDept] = useState('Engineering');
+  const [newEmpProjectRole, setNewEmpProjectRole] = useState<'INCOMING_MEMBER' | 'TEAM_MEMBER'>('INCOMING_MEMBER');
   const [isCreatingEmployee, setIsCreatingEmployee] = useState(false);
+  const [showInlineNewSuccessor, setShowInlineNewSuccessor] = useState(false);
+  const [inlineSuccName, setInlineSuccName] = useState('');
+  const [inlineSuccRole, setInlineSuccRole] = useState('Incoming Developer');
+  const [inlineSuccEmail, setInlineSuccEmail] = useState('');
 
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -78,26 +82,6 @@ export const EmployeePassportPage: React.FC = () => {
   const projectReqIdRef = useRef(0);
   const passportReqIdRef = useRef(0);
   const passportAbortRef = useRef<AbortController | null>(null);
-
-  // Load Projects on Mount
-  useEffect(() => {
-    let active = true;
-    projectApi.list().then((projs) => {
-      if (!active) return;
-      setProjects(projs);
-      if (projs.length > 0) {
-        setSelectedProjectId(projs[0].id);
-      }
-    }).catch((err) => {
-      if (active) {
-        console.error('Failed to load projects:', err);
-        setErrorMessage('Failed to load projects.');
-      }
-    });
-    return () => {
-      active = false;
-    };
-  }, []);
 
   // Load Employees when Project changes
   useEffect(() => {
@@ -134,8 +118,12 @@ export const EmployeePassportPage: React.FC = () => {
     });
   }, [selectedProjectId]);
 
-  // Load Full Passport when Employee changes
+  // Load Full Passport and reset handover draft inputs when Employee changes
   useEffect(() => {
+    setShowInitiateModal(false);
+    setSuccessorId('');
+    setHandoverNotes('');
+    setGenerateFormalReport(true);
     if (!selectedEmployeeId) {
       passportAbortRef.current?.abort();
       setPassportData(null);
@@ -303,13 +291,16 @@ export const EmployeePassportPage: React.FC = () => {
       setErrorMessage(null);
       const created = await employeeApi.create(selectedProjectId, {
         name: newEmpName.trim(),
+        email: newEmpEmail.trim() || undefined,
         role_title: newEmpRole.trim() || 'Incoming Software Engineer',
         department: newEmpDept.trim() || 'Engineering',
+        project_role: newEmpProjectRole,
         handover_status: 'ACTIVE',
-      });
+      } as any);
       setEmployees((prev) => [...prev, created]);
       setShowAddEmployeeModal(false);
       setNewEmpName('');
+      setNewEmpEmail('');
       if (!selectedEmployeeId) {
         setSelectedEmployeeId(created.id);
       }
@@ -351,7 +342,7 @@ export const EmployeePassportPage: React.FC = () => {
             <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-teal-500/10 text-teal-700 border border-teal-500/30">
               Continuity Intelligence
             </span>
-            <span className="text-xs text-slate-600 font-mono">ISO/IEC 27001 Evidence Grounded</span>
+            <span className="text-xs text-slate-600 font-mono">Evidence-Grounded Verification</span>
           </div>
           <h1 className="text-2xl font-bold text-slate-900 tracking-tight mt-1 flex items-center gap-2">
             <UserCheck className="w-7 h-7 text-teal-600" />
@@ -388,16 +379,16 @@ export const EmployeePassportPage: React.FC = () => {
       </div>
 
       {errorMessage && (
-        <div className="p-3 bg-rose-500/10 border border-rose-500/40 rounded-xl text-rose-300 text-xs flex items-center justify-between animate-fadeIn">
+        <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-rose-800 text-xs flex items-center justify-between animate-fadeIn">
           <span>{errorMessage}</span>
-          <button onClick={() => setErrorMessage(null)} className="text-rose-400 hover:text-white">✕</button>
+          <button onClick={() => setErrorMessage(null)} className="text-rose-600 hover:text-rose-900 font-bold">✕</button>
         </div>
       )}
 
       {statusMessage && (
-        <div className="p-3 bg-teal-500/10 border border-teal-500/40 rounded-xl text-teal-300 text-xs flex items-center justify-between animate-fadeIn">
+        <div className="p-3 bg-teal-50 border border-teal-200 rounded-xl text-teal-800 text-xs flex items-center justify-between animate-fadeIn">
           <span>{statusMessage}</span>
-          <button onClick={() => setStatusMessage(null)} className="text-teal-400 hover:text-white">✕</button>
+          <button onClick={() => setStatusMessage(null)} className="text-teal-700 hover:text-teal-950 font-bold">✕</button>
         </div>
       )}
 
@@ -405,7 +396,14 @@ export const EmployeePassportPage: React.FC = () => {
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         {employees.map((emp) => {
           const isSelected = emp.id === selectedEmployeeId;
-          const isDeparting = emp.handover_status.includes('IN_PROGRESS') || emp.handover_status.includes('INITIATED');
+          const isDeparting = [
+            'HANDOVER_INITIATED',
+            'EVIDENCE_REVIEW',
+            'PENDING_APPROVAL',
+            'APPROVED',
+            'SHARED',
+            'IN_PROGRESS',
+          ].includes(emp.handover_status);
           return (
             <button
               key={emp.id}
@@ -545,7 +543,7 @@ export const EmployeePassportPage: React.FC = () => {
           </div>
 
           {/* Navigation Tabs */}
-          <div className="flex items-center gap-1 overflow-x-auto border-b border-slate-800 pb-px text-xs font-medium">
+          <div className="flex items-center gap-1 overflow-x-auto bg-slate-900 rounded-xl p-1 border border-slate-800 text-xs font-medium">
             {[
               { id: 'overview', label: 'Overview', icon: FileText },
               { id: 'timeline', label: `Timeline (${passportData.timeline.length})`, icon: Clock },
@@ -562,10 +560,10 @@ export const EmployeePassportPage: React.FC = () => {
                 <button
                   key={tab.id}
                   onClick={() => setActiveTab(tab.id as any)}
-                  className={`flex items-center gap-2 px-3.5 py-2.5 rounded-t-lg transition-colors whitespace-nowrap ${
+                  className={`flex items-center gap-2 px-3.5 py-2 rounded-lg transition-colors whitespace-nowrap ${
                     isActive
-                      ? 'bg-slate-800 text-teal-300 border-b-2 border-teal-500 font-semibold'
-                      : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
+                      ? 'bg-slate-800 text-teal-300 border border-teal-500/40 font-semibold'
+                      : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
                   }`}
                 >
                   <Icon className="w-3.5 h-3.5" />
@@ -924,11 +922,11 @@ export const EmployeePassportPage: React.FC = () => {
                       </div>
                       <div className="p-2.5 bg-slate-950/60 rounded-lg border border-slate-800">
                         <div className="text-[10px] font-semibold text-slate-400 uppercase">Why Unresolved</div>
-                        <p className="text-xs text-amber-300 mt-1">{bug.why_unresolved || 'Time constraints'}</p>
+                        <p className="text-xs text-amber-300 mt-1">{bug.why_unresolved || 'Pending investigation'}</p>
                       </div>
                       <div className="p-2.5 bg-slate-950/60 rounded-lg border border-slate-800">
                         <div className="text-[10px] font-semibold text-teal-400 uppercase">Recommended Next Action</div>
-                        <p className="text-xs text-teal-200 mt-1">{bug.recommended_next_action || 'Review test cases'}</p>
+                        <p className="text-xs text-teal-200 mt-1">{bug.recommended_next_action || 'Inspect linked commits and source files'}</p>
                       </div>
                     </div>
                   </div>
@@ -1085,12 +1083,12 @@ export const EmployeePassportPage: React.FC = () => {
           )}
         </div>
       ) : selectedEmployeeId && passportError ? (
-        <div className="p-10 text-center bg-rose-950/20 border border-rose-500/40 rounded-2xl space-y-3">
-          <p className="text-sm font-semibold text-rose-300">Failed to load Employee Knowledge Passport</p>
-          <p className="text-xs text-rose-200/80 max-w-md mx-auto">{passportError}</p>
+        <div className="p-10 text-center bg-rose-50 border border-rose-200 rounded-2xl space-y-3">
+          <p className="text-sm font-semibold text-rose-800">Failed to load Employee Knowledge Passport</p>
+          <p className="text-xs text-rose-700 max-w-md mx-auto">{passportError}</p>
           <button
             onClick={() => loadPassport(selectedEmployeeId)}
-            className="px-4 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-200 text-xs font-medium transition-colors"
+            className="px-4 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-medium transition-colors"
           >
             Retry Loading Passport
           </button>
@@ -1133,21 +1131,88 @@ export const EmployeePassportPage: React.FC = () => {
 
             <form onSubmit={handleInitiateHandover} className="mt-4 space-y-4">
               <div>
-                <label className="text-xs font-medium text-slate-300">Designated Successor</label>
-                <select
-                  value={successorId}
-                  onChange={(e) => setSuccessorId(e.target.value ? Number(e.target.value) : '')}
-                  className="w-full mt-1.5 bg-slate-800 text-slate-200 text-xs px-3 py-2.5 rounded-lg border border-slate-700 focus:outline-hidden focus:border-teal-500"
-                >
-                  <option value="">Select successor...</option>
-                  {employees
-                    .filter((e) => e.id !== selectedEmployeeId)
-                    .map((e) => (
-                      <option key={e.id} value={e.id}>
-                        {e.name} — {e.role_title}
-                      </option>
-                    ))}
-                </select>
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-medium text-slate-300">Designated Successor</label>
+                  <button
+                    type="button"
+                    onClick={() => setShowInlineNewSuccessor((prev) => !prev)}
+                    className="text-[11px] font-semibold text-teal-400 hover:text-teal-300"
+                  >
+                    {showInlineNewSuccessor ? 'Select Existing' : '+ Add New Successor (0-commit)'}
+                  </button>
+                </div>
+                {!showInlineNewSuccessor ? (
+                  <select
+                    value={successorId}
+                    onChange={(e) => setSuccessorId(e.target.value ? Number(e.target.value) : '')}
+                    className="w-full mt-1.5 bg-slate-800 text-slate-200 text-xs px-3 py-2.5 rounded-lg border border-slate-700 focus:outline-hidden focus:border-teal-500"
+                  >
+                    <option value="">Select successor...</option>
+                    {employees
+                      .filter((e) => e.id !== selectedEmployeeId)
+                      .map((e) => (
+                        <option key={e.id} value={e.id}>
+                          {e.name} — {e.role_title}
+                        </option>
+                      ))}
+                  </select>
+                ) : (
+                  <div className="mt-1.5 p-3 bg-slate-950/70 border border-slate-800 rounded-lg space-y-2">
+                    <input
+                      type="text"
+                      value={inlineSuccName}
+                      onChange={(e) => setInlineSuccName(e.target.value)}
+                      placeholder="New successor full name (e.g. Developer C)"
+                      className="w-full bg-slate-800 text-slate-200 text-xs px-2.5 py-2 rounded border border-slate-700"
+                    />
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        type="text"
+                        value={inlineSuccRole}
+                        onChange={(e) => setInlineSuccRole(e.target.value)}
+                        placeholder="Role title"
+                        className="bg-slate-800 text-slate-200 text-xs px-2.5 py-1.5 rounded border border-slate-700"
+                      />
+                      <input
+                        type="email"
+                        value={inlineSuccEmail}
+                        onChange={(e) => setInlineSuccEmail(e.target.value)}
+                        placeholder="Work email (optional)"
+                        className="bg-slate-800 text-slate-200 text-xs px-2.5 py-1.5 rounded border border-slate-700"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!inlineSuccName.trim() || isCreatingEmployee}
+                      onClick={async () => {
+                        if (!selectedProjectId || !inlineSuccName.trim()) return;
+                        try {
+                          setIsCreatingEmployee(true);
+                          const created = await employeeApi.create(selectedProjectId, {
+                            name: inlineSuccName.trim(),
+                            email: inlineSuccEmail.trim() || undefined,
+                            role_title: inlineSuccRole.trim() || 'Incoming Engineer',
+                            department: 'Engineering',
+                            project_role: 'INCOMING_MEMBER',
+                            handover_status: 'ACTIVE',
+                          } as any);
+                          setEmployees((prev) => [...prev, created]);
+                          setSuccessorId(created.id);
+                          setShowInlineNewSuccessor(false);
+                          setInlineSuccName('');
+                          setInlineSuccEmail('');
+                        } catch (err: any) {
+                          setErrorMessage(err?.response?.data?.detail || 'Failed to add successor.');
+                        } finally {
+                          setIsCreatingEmployee(false);
+                        }
+                      }}
+                      className="px-3 py-1 bg-teal-600 hover:bg-teal-500 text-white text-[11px] font-semibold rounded disabled:opacity-50"
+                    >
+                      Save & Select New Successor
+                    </button>
+                  </div>
+                )}
               </div>
 
               <div>
@@ -1227,13 +1292,36 @@ export const EmployeePassportPage: React.FC = () => {
                 />
               </div>
               <div>
-                <label className="text-xs font-medium text-slate-300">Department</label>
+                <label className="text-xs font-medium text-slate-300">Work Email (Optional — links workspace access)</label>
                 <input
-                  type="text"
-                  value={newEmpDept}
-                  onChange={(e) => setNewEmpDept(e.target.value)}
+                  type="email"
+                  value={newEmpEmail}
+                  onChange={(e) => setNewEmpEmail(e.target.value)}
+                  placeholder="developer.c@company.com"
                   className="w-full mt-1.5 bg-slate-800 text-slate-200 text-xs p-2.5 rounded-lg border border-slate-700"
                 />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="text-xs font-medium text-slate-300">Department</label>
+                  <input
+                    type="text"
+                    value={newEmpDept}
+                    onChange={(e) => setNewEmpDept(e.target.value)}
+                    className="w-full mt-1.5 bg-slate-800 text-slate-200 text-xs p-2.5 rounded-lg border border-slate-700"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs font-medium text-slate-300">Project Access Role</label>
+                  <select
+                    value={newEmpProjectRole}
+                    onChange={(e) => setNewEmpProjectRole(e.target.value as any)}
+                    className="w-full mt-1.5 bg-slate-800 text-slate-200 text-xs p-2.5 rounded-lg border border-slate-700"
+                  >
+                    <option value="INCOMING_MEMBER">Incoming Member (Successor)</option>
+                    <option value="TEAM_MEMBER">Team Member</option>
+                  </select>
+                </div>
               </div>
               <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-800">
                 <button

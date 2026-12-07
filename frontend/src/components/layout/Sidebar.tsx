@@ -17,14 +17,26 @@ import {
   UserCheck,
   Compass,
   GitBranch,
-  ShieldAlert
+  ShieldAlert,
+  X,
 } from 'lucide-react';
 import { demoApi } from '../../services/api';
+import { useAuth } from '../../context/AuthContext';
+import { useProject } from '../../context/ProjectContext';
 
-export const Sidebar: React.FC = () => {
+interface SidebarProps {
+  mobileOpen: boolean;
+  onClose: () => void;
+}
+
+export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onClose }) => {
   const navigate = useNavigate();
+  const { user } = useAuth();
+  const { refreshProjects, setSelectedProjectId } = useProject();
   const [loadingDemo, setLoadingDemo] = useState(false);
-  const [demoNotice, setDemoNotice] = useState<string | null>(null);
+  const [demoNotice, setDemoNotice] = useState<{ text: string; isError?: boolean } | null>(null);
+
+  const isIncoming = user?.role === 'INCOMING_MEMBER';
 
   const primaryNavItems = [
     { label: 'Dashboard', path: '/', icon: LayoutDashboard },
@@ -53,13 +65,19 @@ export const Sidebar: React.FC = () => {
   const handleLoadDemo = async () => {
     try {
       setLoadingDemo(true);
+      setDemoNotice(null);
       const res = await demoApi.loadDemo();
-      setDemoNotice('Demo loaded!');
-      setTimeout(() => setDemoNotice(null), 3000);
+      await refreshProjects();
+      setSelectedProjectId(res.project_id);
+      setDemoNotice({ text: 'Demo loaded' });
+      setTimeout(() => setDemoNotice(null), 3500);
       navigate(`/projects/${res.project_id}`);
-      window.location.reload();
-    } catch (err) {
-      console.error(err);
+      onClose();
+    } catch (err: any) {
+      setDemoNotice({
+        text: err?.response?.data?.detail || 'Load failed',
+        isError: true,
+      });
     } finally {
       setLoadingDemo(false);
     }
@@ -68,152 +86,192 @@ export const Sidebar: React.FC = () => {
   const handlePurgeDemo = async () => {
     if (!window.confirm('Remove synthetic demonstration project from your workspace?')) return;
     try {
+      setDemoNotice(null);
       await demoApi.purgeDemo();
-      setDemoNotice('Demo removed');
-      setTimeout(() => setDemoNotice(null), 3000);
+      await refreshProjects();
+      setDemoNotice({ text: 'Demo removed' });
+      setTimeout(() => setDemoNotice(null), 3500);
       navigate('/projects');
-      window.location.reload();
-    } catch (err) {
-      console.error(err);
+      onClose();
+    } catch (err: any) {
+      setDemoNotice({
+        text: err?.response?.data?.detail || 'Remove failed',
+        isError: true,
+      });
     }
   };
 
   return (
-    <aside className="w-64 bg-slate-900 text-slate-300 flex flex-col shrink-0 h-screen sticky top-0 border-r border-slate-800 z-40">
-      {/* Brand Header */}
-      <div className="h-14 px-6 flex items-center gap-3 border-b border-slate-800">
-        <div className="w-8 h-8 rounded-lg bg-teal-500 text-slate-950 flex items-center justify-center font-black text-sm shadow-sm shadow-teal-500/20">
-          C
-        </div>
-        <div className="flex flex-col">
-          <span className="font-bold text-white text-sm tracking-tight leading-none">Continuum AI</span>
-          <span className="text-[10px] text-teal-400 font-medium tracking-wider uppercase mt-1">Knowledge Continuity</span>
-        </div>
-      </div>
-
-      {/* Navigation Links */}
-      <nav className="flex-1 px-3 py-4 space-y-4 overflow-y-auto">
-        {/* Section 1: Core Workspace */}
-        <div className="space-y-1">
-          <div className="px-3 pb-1.5 text-[10px] font-semibold text-slate-500 uppercase tracking-wider">
-            Workspace & Sources
+    <>
+      {mobileOpen && (
+        <div
+          className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs z-40 md:hidden"
+          onClick={onClose}
+          aria-hidden="true"
+        />
+      )}
+      <aside
+        className={`fixed inset-y-0 left-0 z-50 w-64 bg-slate-900 text-slate-300 flex flex-col shrink-0 h-screen border-r border-slate-800 transform transition-transform duration-200 md:static md:translate-x-0 ${
+          mobileOpen ? 'translate-x-0' : '-translate-x-full'
+        }`}
+      >
+        {/* Brand Header */}
+        <div className="h-14 px-5 flex items-center justify-between border-b border-slate-800">
+          <div className="flex items-center gap-3">
+            <div className="w-8 h-8 rounded-lg bg-teal-500 text-slate-950 flex items-center justify-center font-black text-sm shadow-sm shadow-teal-500/20">
+              C
+            </div>
+            <div className="flex flex-col">
+              <span className="font-bold text-white text-sm tracking-tight leading-none">Continuum AI</span>
+              <span className="text-[10px] text-teal-400 font-medium tracking-wider uppercase mt-1">Knowledge Continuity</span>
+            </div>
           </div>
-          {primaryNavItems.map((item) => {
-            const Icon = item.icon;
-            return (
-              <NavLink
-                key={item.path}
-                to={item.path}
-                end={item.path === '/'}
-                className={({ isActive }) =>
-                  `flex items-center gap-3 px-3 py-2 rounded-lg text-xs font-medium transition-all ${
-                    isActive
-                      ? 'bg-teal-500/10 text-teal-300 border border-teal-500/30'
-                      : 'text-slate-400 hover:text-white hover:bg-slate-800/60'
-                  }`
-                }
-              >
-                <Icon className="w-4 h-4" />
-                <span>{item.label}</span>
-              </NavLink>
-            );
-          })}
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close navigation menu"
+            className="md:hidden p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800"
+          >
+            <X className="w-4 h-4" />
+          </button>
         </div>
 
-        {/* Section 2: Knowledge Continuity & Handover */}
-        <div className="space-y-1">
-          <div className="px-3 pb-1.5 text-[10px] font-semibold text-teal-400 uppercase tracking-wider flex items-center justify-between">
-            <span>Handover Intelligence</span>
-            <span className="text-[9px] bg-teal-500/20 text-teal-300 px-1.5 py-0.2 rounded font-mono">2.0</span>
-          </div>
-          {handoverNavItems.map((item) => {
-            const Icon = item.icon;
-            return (
-              <NavLink
-                key={item.path}
-                to={item.path}
-                className={({ isActive }) =>
-                  `flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition-all ${
-                    isActive
-                      ? 'bg-teal-500/10 text-teal-300 border border-teal-500/30'
-                      : 'text-slate-400 hover:text-white hover:bg-slate-800/60'
-                  }`
-                }
-              >
-                <div className="flex items-center gap-3">
-                  <Icon className="w-4 h-4" />
+        {/* Navigation Links */}
+        <nav className="flex-1 px-3 py-4 space-y-4 overflow-y-auto">
+          <div className="space-y-1">
+            <div className="px-3 pb-1.5 text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
+              Workspace & Sources
+            </div>
+            {primaryNavItems.map((item) => {
+              const Icon = item.icon;
+              return (
+                <NavLink
+                  key={item.path}
+                  to={item.path}
+                  end={item.path === '/'}
+                  onClick={onClose}
+                  className={({ isActive }) =>
+                    `flex items-center gap-3 px-3 py-2 rounded-lg text-xs font-medium transition-all ${
+                      isActive
+                        ? 'bg-teal-500/15 text-teal-300 border border-teal-500/30'
+                        : 'text-slate-300 hover:text-white hover:bg-slate-800/70'
+                    }`
+                  }
+                >
+                  <Icon className="w-4 h-4 shrink-0" />
                   <span>{item.label}</span>
-                </div>
-                {item.badge && (
-                  <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-slate-800 text-teal-300 font-mono">
-                    {item.badge}
+                </NavLink>
+              );
+            })}
+          </div>
+
+          <div className="space-y-1">
+            <div className="px-3 pb-1.5 text-[10px] font-semibold text-teal-400 uppercase tracking-wider flex items-center justify-between">
+              <span>Handover Intelligence</span>
+              <span className="text-[9px] bg-teal-500/20 text-teal-300 px-1.5 py-0.5 rounded font-mono">2.0</span>
+            </div>
+            {handoverNavItems.map((item) => {
+              const Icon = item.icon;
+              return (
+                <NavLink
+                  key={item.path}
+                  to={item.path}
+                  onClick={onClose}
+                  className={({ isActive }) =>
+                    `flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition-all ${
+                      isActive
+                        ? 'bg-teal-500/15 text-teal-300 border border-teal-500/30'
+                        : 'text-slate-300 hover:text-white hover:bg-slate-800/70'
+                    }`
+                  }
+                >
+                  <div className="flex items-center gap-3">
+                    <Icon className="w-4 h-4 shrink-0" />
+                    <span>{item.label}</span>
+                  </div>
+                  {item.badge && (
+                    <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-slate-800 text-teal-300 font-mono">
+                      {item.badge}
+                    </span>
+                  )}
+                </NavLink>
+              );
+            })}
+          </div>
+
+          <div className="space-y-1">
+            <div className="px-3 pb-1.5 text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
+              Reports & Access
+            </div>
+            {reportNavItems.map((item) => {
+              const Icon = item.icon;
+              return (
+                <NavLink
+                  key={item.path}
+                  to={item.path}
+                  onClick={onClose}
+                  className={({ isActive }) =>
+                    `flex items-center gap-3 px-3 py-2 rounded-lg text-xs font-medium transition-all ${
+                      isActive
+                        ? 'bg-teal-500/15 text-teal-300 border border-teal-500/30'
+                        : 'text-slate-300 hover:text-white hover:bg-slate-800/70'
+                    }`
+                  }
+                >
+                  <Icon className="w-4 h-4 shrink-0" />
+                  <span>{item.label}</span>
+                </NavLink>
+              );
+            })}
+          </div>
+        </nav>
+
+        {/* Demo Sandbox Controls (hidden for Incoming Members) */}
+        {!isIncoming && (
+          <div className="p-3 border-t border-slate-800 bg-slate-950/40">
+            <div className="p-2.5 rounded-lg bg-slate-800/80 border border-slate-700/60 text-xs">
+              <div className="flex items-center justify-between mb-1.5 gap-2">
+                <span className="text-[11px] font-semibold text-slate-200 flex items-center gap-1.5">
+                  <Layers className="w-3.5 h-3.5 text-teal-400" />
+                  Sample Sandbox
+                </span>
+                {demoNotice && (
+                  <span
+                    className={`text-[10px] font-mono ${
+                      demoNotice.isError ? 'text-rose-400' : 'text-teal-400'
+                    }`}
+                  >
+                    {demoNotice.text}
                   </span>
                 )}
-              </NavLink>
-            );
-          })}
-        </div>
-
-        {/* Section 3: Architecture & Reports */}
-        <div className="space-y-1">
-          <div className="px-3 pb-1.5 text-[10px] font-semibold text-slate-500 uppercase tracking-wider">
-            Reports & Access
+              </div>
+              <p className="text-[10px] text-slate-400 leading-tight mb-2.5">
+                Isolated synthetic Smart Campus demo project for evaluation without touching real repos.
+              </p>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleLoadDemo}
+                  disabled={loadingDemo}
+                  className="flex-1 py-1 px-2 bg-teal-600 hover:bg-teal-500 text-white rounded text-[11px] font-medium transition-colors flex items-center justify-center gap-1 shadow-xs disabled:opacity-50"
+                >
+                  <Sparkles className="w-3 h-3" />
+                  {loadingDemo ? 'Loading...' : 'Load Demo'}
+                </button>
+                <button
+                  type="button"
+                  onClick={handlePurgeDemo}
+                  title="Purge Demo Data"
+                  aria-label="Purge Demo Data"
+                  className="p-1 text-slate-400 hover:text-rose-400 rounded hover:bg-slate-700/50 transition-colors"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
           </div>
-          {reportNavItems.map((item) => {
-            const Icon = item.icon;
-            return (
-              <NavLink
-                key={item.path}
-                to={item.path}
-                className={({ isActive }) =>
-                  `flex items-center gap-3 px-3 py-2 rounded-lg text-xs font-medium transition-all ${
-                    isActive
-                      ? 'bg-teal-500/10 text-teal-300 border border-teal-500/30'
-                      : 'text-slate-400 hover:text-white hover:bg-slate-800/60'
-                  }`
-                }
-              >
-                <Icon className="w-4 h-4" />
-                <span>{item.label}</span>
-              </NavLink>
-            );
-          })}
-        </div>
-      </nav>
-
-      {/* Demo Dataset Controls */}
-      <div className="p-3 border-t border-slate-800 bg-slate-950/40">
-        <div className="p-2.5 rounded-lg bg-slate-800/80 border border-slate-700/60 text-xs">
-          <div className="flex items-center justify-between mb-1.5">
-            <span className="text-[11px] font-semibold text-slate-200 flex items-center gap-1.5">
-              <Layers className="w-3.5 h-3.5 text-teal-400" />
-              Demo Dataset
-            </span>
-            {demoNotice && <span className="text-[10px] text-teal-400 font-mono">{demoNotice}</span>}
-          </div>
-          <p className="text-[10px] text-slate-400 leading-tight mb-2.5">
-            Smart Campus System with departing developer Rahul & 4 verified documents.
-          </p>
-          <div className="flex items-center gap-1.5">
-            <button
-              onClick={handleLoadDemo}
-              disabled={loadingDemo}
-              className="flex-1 py-1 px-2 bg-teal-600 hover:bg-teal-500 text-white rounded text-[11px] font-medium transition-colors flex items-center justify-center gap-1 shadow-xs disabled:opacity-50"
-            >
-              <Sparkles className="w-3 h-3" />
-              {loadingDemo ? 'Loading...' : 'Load Demo'}
-            </button>
-            <button
-              onClick={handlePurgeDemo}
-              title="Purge Demo Data"
-              className="p-1 text-slate-400 hover:text-rose-400 rounded hover:bg-slate-700/50 transition-colors"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        </div>
-      </div>
-    </aside>
+        )}
+      </aside>
+    </>
   );
 };
-

@@ -87,20 +87,21 @@ def get_dashboard_analytics(
         "name": p.name,
         "status": p.status,
         "is_demo": p.is_demo,
-        "created_at": p.created_at.strftime("%Y-%m-%d"),
-        "doc_count": len(p.documents),
-        "task_count": len(p.tasks)
-    } for p in sorted(projects, key=lambda x: x.created_at, reverse=True)[:5]]
+        "created_at": p.created_at.strftime("%Y-%m-%d") if p.created_at else "",
+        "doc_count": db.query(Document).filter(Document.project_id == p.id).count(),
+        "task_count": db.query(Task).filter(Task.project_id == p.id).count(),
+    } for p in sorted(projects, key=lambda x: x.created_at or 0, reverse=True)[:5]]
 
     # Recent documents
+    proj_name_map = {p.id: p.name for p in projects}
     docs = db.query(Document).filter(Document.project_id.in_(proj_ids)).order_by(Document.created_at.desc()).limit(5).all()
     recent_docs_data = [{
         "id": d.id,
         "filename": d.filename,
-        "file_type": d.file_type.upper(),
+        "file_type": (d.file_type or "").upper(),
         "status": d.processing_status,
-        "project_name": d.project.name if d.project else "Project",
-        "created_at": d.created_at.strftime("%Y-%m-%d %H:%M")
+        "project_name": proj_name_map.get(d.project_id, "Project"),
+        "created_at": d.created_at.strftime("%Y-%m-%d %H:%M") if d.created_at else ""
     } for d in docs]
 
     # Pending reviews
@@ -108,28 +109,28 @@ def get_dashboard_analytics(
     pending_revs_data = [{
         "id": r.id,
         "title": r.title,
-        "project_name": r.project.name if r.project else "Project",
+        "project_name": proj_name_map.get(r.project_id, "Project"),
         "created_by": r.creator.name if r.creator else "Unknown",
-        "created_at": r.created_at.strftime("%Y-%m-%d")
+        "created_at": r.created_at.strftime("%Y-%m-%d") if r.created_at else ""
     } for r in pending_reports]
 
-    # Activity Timeline from AuditLogs
+    # Activity Timeline scoped strictly to user's authorized projects
     audits = db.query(AuditLog).filter(
-        (AuditLog.project_id.in_(proj_ids)) | (AuditLog.user_id == current_user.id)
+        AuditLog.project_id.in_(proj_ids)
     ).order_by(AuditLog.created_at.desc()).limit(8).all()
 
     timeline_data = [{
         "id": a.id,
-        "action": a.action.replace("_", " ").title(),
+        "action": (a.action or "").replace("_", " ").title(),
         "details": a.details,
-        "created_at": a.created_at.strftime("%b %d, %H:%M")
+        "created_at": a.created_at.strftime("%b %d, %H:%M") if a.created_at else ""
     } for a in audits]
 
     # Risk Distribution
-    crit_count = len([r for r in risks if r.severity.lower() == "critical"])
-    high_count = len([r for r in risks if r.severity.lower() == "high"])
-    med_count = len([r for r in risks if r.severity.lower() == "medium"])
-    low_count = len([r for r in risks if r.severity.lower() == "low"])
+    crit_count = len([r for r in risks if (r.severity or "").lower() == "critical"])
+    high_count = len([r for r in risks if (r.severity or "").lower() == "high"])
+    med_count = len([r for r in risks if (r.severity or "").lower() == "medium"])
+    low_count = len([r for r in risks if (r.severity or "").lower() == "low"])
 
     return DashboardStats(
         total_projects=len(projects),

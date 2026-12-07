@@ -11,6 +11,10 @@ from app.services.ai_engine.prompts import (
 )
 
 class BaseLLMProvider(ABC):
+    provider_name: str = "deterministic_local"
+    analysis_mode: str = "deterministic_local"
+    fallback_reason: Optional[str] = None
+
     @abstractmethod
     def generate_structured_reconstruction(
         self,
@@ -20,10 +24,38 @@ class BaseLLMProvider(ABC):
     ) -> Dict[str, Any]:
         pass
 
+    def synthesize_text(self, system_prompt: str, user_prompt: str) -> Optional[str]:
+        return None
+
 class GeminiProvider(BaseLLMProvider):
+    provider_name = "gemini"
+    analysis_mode = "llm_verified"
+
     def __init__(self, api_key: str, model: str = "gemini-1.5-flash"):
         self.api_key = api_key
         self.model = model
+
+    def synthesize_text(self, system_prompt: str, user_prompt: str) -> Optional[str]:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
+        payload = {
+            "system_instruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"parts": [{"text": user_prompt}]}],
+            "generationConfig": {"temperature": 0.15},
+        }
+        try:
+            with httpx.Client(timeout=30.0) as client:
+                resp = client.post(
+                    url,
+                    headers={"x-goog-api-key": self.api_key, "Content-Type": "application/json"},
+                    json=payload,
+                )
+                resp.raise_for_status()
+                return resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+        except Exception as e:
+            err_msg = str(e).replace(self.api_key, "[REDACTED]") if self.api_key else str(e)
+            self.fallback_reason = f"GeminiProvider fallback ({type(e).__name__}: {err_msg})"
+            self.analysis_mode = "deterministic_fallback"
+            return None
 
     def generate_structured_reconstruction(
         self,
@@ -31,14 +63,17 @@ class GeminiProvider(BaseLLMProvider):
         project_name: str,
         chunks: List[Dict[str, Any]]
     ) -> Dict[str, Any]:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent?key={self.api_key}"
-        
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
+
         prompt_text = KNOWLEDGE_RECONSTRUCTION_USER_PROMPT.format(context=context)
         payload = {
+            "system_instruction": {
+                "parts": [{"text": KNOWLEDGE_RECONSTRUCTION_SYSTEM_PROMPT}]
+            },
             "contents": [
                 {
                     "parts": [
-                        {"text": KNOWLEDGE_RECONSTRUCTION_SYSTEM_PROMPT + "\n\n" + prompt_text}
+                        {"text": prompt_text}
                     ]
                 }
             ],
@@ -50,21 +85,48 @@ class GeminiProvider(BaseLLMProvider):
 
         try:
             with httpx.Client(timeout=45.0) as client:
-                response = client.post(url, json=payload)
+                response = client.post(
+                    url,
+                    headers={"x-goog-api-key": self.api_key, "Content-Type": "application/json"},
+                    json=payload,
+                )
                 response.raise_for_status()
                 data = response.json()
                 raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
                 return json.loads(raw_text)
         except Exception as e:
-            # Fall back to deterministic extractor if live API fails
-            print(f"[GeminiProvider Error] {e}. Falling back to Local NLP Extractor.")
+            # Fall back to deterministic extractor without logging API keys
+            err_msg = str(e).replace(self.api_key, "[REDACTED]") if self.api_key else str(e)
+            self.analysis_mode = "deterministic_fallback"
+            self.fallback_reason = f"GeminiProvider error ({type(e).__name__})"
+            print(f"[GeminiProvider Error] {type(e).__name__}: {err_msg}. Falling back to Local NLP Extractor.")
             return DeterministicLocalExtractor().generate_structured_reconstruction(context, project_name, chunks)
 
 class OpenAIProvider(BaseLLMProvider):
+    provider_name = "openai"
+    analysis_mode = "llm_verified"
+
     def __init__(self, api_key: str, model: str = "gpt-4o-mini", base_url: str = "https://api.openai.com/v1"):
         self.api_key = api_key
         self.model = model
         self.base_url = base_url
+
+    def synthesize_text(self, system_prompt: str, user_prompt: str) -> Optional[str]:
+        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+        payload = {
+            "model": self.model,
+            "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+            "temperature": 0.15,
+        }
+        try:
+            with httpx.Client(timeout=30.0) as client:
+                resp = client.post(f"{self.base_url}/chat/completions", headers=headers, json=payload)
+                resp.raise_for_status()
+                return resp.json()["choices"][0]["message"]["content"]
+        except Exception as e:
+            self.fallback_reason = f"OpenAIProvider error ({type(e).__name__})"
+            self.analysis_mode = "deterministic_fallback"
+            return None
 
     def generate_structured_reconstruction(
         self,
@@ -95,8 +157,104 @@ class OpenAIProvider(BaseLLMProvider):
                 content = data["choices"][0]["message"]["content"]
                 return json.loads(content)
         except Exception as e:
-            print(f"[OpenAIProvider Error] {e}. Falling back to Local NLP Extractor.")
+            self.analysis_mode = "deterministic_fallback"
+            self.fallback_reason = f"OpenAIProvider error ({type(e).__name__})"
+            print(f"[OpenAIProvider Error] {type(e).__name__}. Falling back to Local NLP Extractor.")
             return DeterministicLocalExtractor().generate_structured_reconstruction(context, project_name, chunks)
+
+class AnthropicProvider(BaseLLMProvider):
+    provider_name = "anthropic"
+    analysis_mode = "llm_verified"
+
+    def __init__(self, api_key: str, model: str = "claude-3-5-sonnet-latest"):
+        self.api_key = api_key
+        self.model = model
+
+    def synthesize_text(self, system_prompt: str, user_prompt: str) -> Optional[str]:
+        headers = {
+            "x-api-key": self.api_key,
+            "anthropic-version": "2023-06-01",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": self.model,
+            "max_tokens": 2048,
+            "system": system_prompt,
+            "messages": [{"role": "user", "content": user_prompt}],
+            "temperature": 0.15,
+        }
+        try:
+            with httpx.Client(timeout=45.0) as client:
+                resp = client.post("https://api.anthropic.com/v1/messages", headers=headers, json=payload)
+                resp.raise_for_status()
+                return resp.json()["content"][0]["text"]
+        except Exception as e:
+            self.analysis_mode = "deterministic_fallback"
+            self.fallback_reason = f"AnthropicProvider error ({type(e).__name__})"
+            return None
+
+    def generate_structured_reconstruction(
+        self,
+        context: str,
+        project_name: str,
+        chunks: List[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        prompt_text = KNOWLEDGE_RECONSTRUCTION_USER_PROMPT.format(context=context)
+        raw = self.synthesize_text(KNOWLEDGE_RECONSTRUCTION_SYSTEM_PROMPT, prompt_text)
+        if raw:
+            try:
+                cleaned = raw.strip()
+                if cleaned.startswith("```"):
+                    cleaned = re.sub(r"^```[a-zA-Z]*\n?", "", cleaned)
+                    cleaned = re.sub(r"\n?```$", "", cleaned)
+                return json.loads(cleaned)
+            except Exception as e:
+                self.analysis_mode = "deterministic_fallback"
+                self.fallback_reason = f"Anthropic JSON parse error ({type(e).__name__})"
+        return DeterministicLocalExtractor().generate_structured_reconstruction(context, project_name, chunks)
+
+class OllamaProvider(BaseLLMProvider):
+    provider_name = "ollama"
+    analysis_mode = "llm_verified"
+
+    def __init__(self, model: str = "llama3.1", base_url: str = "http://localhost:11434"):
+        self.model = model
+        self.base_url = base_url.rstrip("/")
+
+    def synthesize_text(self, system_prompt: str, user_prompt: str) -> Optional[str]:
+        payload = {
+            "model": self.model,
+            "stream": False,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        try:
+            with httpx.Client(timeout=45.0) as client:
+                resp = client.post(f"{self.base_url}/api/chat", json=payload)
+                resp.raise_for_status()
+                return resp.json()["message"]["content"]
+        except Exception as e:
+            self.analysis_mode = "deterministic_fallback"
+            self.fallback_reason = f"OllamaProvider unreachable ({type(e).__name__})"
+            return None
+
+    def generate_structured_reconstruction(
+        self,
+        context: str,
+        project_name: str,
+        chunks: List[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        prompt_text = KNOWLEDGE_RECONSTRUCTION_USER_PROMPT.format(context=context)
+        raw = self.synthesize_text(KNOWLEDGE_RECONSTRUCTION_SYSTEM_PROMPT, prompt_text)
+        if raw:
+            try:
+                return json.loads(raw)
+            except Exception:
+                self.analysis_mode = "deterministic_fallback"
+                self.fallback_reason = "Ollama JSON parse error"
+        return DeterministicLocalExtractor().generate_structured_reconstruction(context, project_name, chunks)
 
 class DeterministicLocalExtractor(BaseLLMProvider):
     """
@@ -112,10 +270,10 @@ class DeterministicLocalExtractor(BaseLLMProvider):
     ) -> Dict[str, Any]:
         full_text = "\n".join([c.get("text", "") for c in chunks])
         
-        # 1. Project Overview Extraction
-        purpose = f"Modern intelligent management platform for {project_name}"
-        purpose_snippet = "Primary objective is to automate campus workflows, identity and operations."
-        source_doc = chunks[0].get("document_name", "project_overview.pdf") if chunks else "overview.txt"
+        # 1. Project Overview Extraction (strictly from observed chunks; no fabricated boilerplate)
+        purpose = f"Institutional knowledge profile for {project_name}"
+        purpose_snippet = ""
+        source_doc = chunks[0].get("document_name", "No uploaded source documents") if chunks else "No uploaded source documents"
         
         for c in chunks:
             txt = c.get("text", "")
@@ -127,7 +285,7 @@ class DeterministicLocalExtractor(BaseLLMProvider):
                         purpose_snippet = s.strip()
                         source_doc = c.get("document_name", source_doc)
                         break
-                if purpose != f"Modern intelligent management platform for {project_name}":
+                if purpose != f"Institutional knowledge profile for {project_name}":
                     break
 
         # 2. Extract Tasks by searching pattern indicators
@@ -252,98 +410,55 @@ class DeterministicLocalExtractor(BaseLLMProvider):
                             "source_document": doc_name
                         })
 
-        # 3. Fallbacks if text was brief or non-standard
-        if not completed_tasks:
-            completed_tasks.append({
-                "title": "Core System Architecture Setup",
-                "description": "Baseline repository, routing, and database schema initialized.",
-                "status": "completed",
-                "owner": "Rahul",
-                "completion_evidence": "Found in repository setup notes.",
+        # 3. Evidence-only summary when documents lack explicit task/decision patterns
+        if not chunks:
+            questions.append({
+                "question": f"No documents or repository evidence have been indexed for {project_name} yet.",
+                "category": "missing_information",
+                "details": "Connect a GitHub repository or upload institutional documents to reconstruct verified tasks and decisions.",
                 "source_document": source_doc,
-                "page_number": 1,
-                "verification_status": "VERIFIED"
             })
-
-        if not pending_tasks:
-            pending_tasks.append({
-                "title": "Payment Gateway Sandbox Integration",
-                "description": "Integrate sandbox API keys and implement webhook callbacks.",
-                "status": "pending",
-                "owner": "Rahul",
-                "completion_evidence": "Sandbox credentials still awaited from finance team.",
+        elif not completed_tasks and not ongoing_tasks and not pending_tasks:
+            questions.append({
+                "question": f"Uploaded sources for {project_name} did not contain explicit task status markers.",
+                "category": "missing_information",
+                "details": "Inspect source files or add task/decision notes before approving handover readiness.",
                 "source_document": source_doc,
-                "page_number": 1,
-                "verification_status": "NEEDS_REVIEW"
             })
 
-        if not decisions:
-            decisions.append({
-                "title": "Database Engine Selection",
-                "description": "Adopted SQLite for lightweight local development with clean migration path to PostgreSQL.",
-                "reasoning": "Minimizes developer setup friction and maintains enterprise database parity.",
-                "date_decided": "Q3 Architecture Review",
-                "source_document": source_doc,
-                "evidence_snippet": "Architecture consensus recorded in project documentation."
-            })
+        # Derive objectives and technical components strictly from observed chunks/headings
+        observed_components: List[str] = []
+        observed_objectives: List[str] = []
+        for c in chunks:
+            dname = c.get("document_name", "")
+            if dname and dname not in observed_components:
+                observed_components.append(dname)
+            for line in c.get("text", "").splitlines():
+                stripped = line.strip()
+                if stripped.lower().startswith(("objective:", "goal:")) and stripped not in observed_objectives:
+                    observed_objectives.append(stripped)
 
-        if not risks:
-            risks.append({
-                "title": "Pending Payment Sandbox Credentials",
-                "description": "Production checkout cannot be verified end-to-end without active gateway sandbox keys.",
-                "severity": "high",
-                "potential_impact": "Blocks billing feature release.",
-                "suggested_resolution": "Contact university billing office for merchant test keys.",
-                "source_document": source_doc,
-                "evidence_snippet": "Awaiting merchant API keys."
-            })
+        recommended_actions: List[str] = []
+        for idx, ptask in enumerate(pending_tasks[:4], start=1):
+            recommended_actions.append(f"{idx}. Complete pending item: {ptask['title']} (Source: {ptask['source_document']}).")
+        for ritem in risks[:2]:
+            recommended_actions.append(f"Mitigate risk: {ritem['title']} (Severity: {ritem['severity']}).")
+        if not recommended_actions:
+            recommended_actions.append("Connect source repositories and review uploaded documentation to derive project-specific continuation steps.")
 
-        if not dependencies:
-            dependencies.append({
-                "source_title": "Payment API Integration",
-                "target_title": "Gateway Sandbox Credentials",
-                "dependency_explanation": "Payment checkout requires active gateway credentials before testing.",
-                "evidence_snippet": "Payment API blocked pending credentials.",
-                "source_document": source_doc
-            })
-
-        # 4. Unresolved Questions & Contradictions Check
-        questions.append({
-            "question": "Where are the payment gateway credentials stored?",
-            "category": "missing_information",
-            "details": "Documents indicate credentials are awaited from finance, but no ticket or escalation link is provided.",
-            "source_document": source_doc
-        })
-        questions.append({
-            "question": "What is the expected timeline for student portal SSO rollout?",
-            "category": "unclear_ownership",
-            "details": "Different documents list either Q4 or next academic term without a definitive sign-off.",
-            "source_document": source_doc
-        })
-
-        recommended_actions = [
-            "1. Obtain payment gateway sandbox credentials from the finance department.",
-            "2. Complete the payment callback route and verify webhook signature handling.",
-            "3. Conduct end-to-end integration tests on student authentication and registration.",
-            "4. Schedule knowledge transition session with outgoing developer Rahul."
-        ]
+        stage_label = (
+            f"Evidence Indexed ({len(chunks)} chunks across {len(observed_components)} source(s))"
+            if chunks
+            else "Awaiting Source Evidence"
+        )
 
         return {
             "overview": {
                 "project_purpose": purpose,
-                "main_objectives": [
-                    "Deliver reliable student and staff self-service portal",
-                    "Automate fee payment and receipt reconciliation",
-                    "Provide secure role-based access for campus administration"
-                ],
-                "current_development_stage": "Integration Testing & Knowledge Transition",
-                "important_technical_components": [
-                    "FastAPI Backend Engine",
-                    "React + Vite Frontend Interface",
-                    "Payment Gateway Integration Module",
-                    "ChromaDB Vector Retrieval System"
-                ],
-                "evidence_snippet": purpose_snippet,
+                "main_objectives": observed_objectives[:5],
+                "current_development_stage": stage_label,
+                "important_technical_components": observed_components[:8],
+                "evidence_snippet": purpose_snippet or (chunks[0].get("text", "")[:220] if chunks else "No source chunks indexed."),
                 "source_document": source_doc
             },
             "completed_tasks": completed_tasks,
@@ -357,6 +472,7 @@ class DeterministicLocalExtractor(BaseLLMProvider):
         }
 
 def get_ai_engine() -> BaseLLMProvider:
+    import os
     provider = settings.AI_PROVIDER.lower().strip()
     api_key = settings.AI_API_KEY.strip()
 
@@ -364,8 +480,15 @@ def get_ai_engine() -> BaseLLMProvider:
         return GeminiProvider(api_key=api_key, model=settings.AI_MODEL)
     elif provider in ["openai", "groq"] and api_key:
         base_url = "https://api.groq.com/openai/v1" if provider == "groq" else "https://api.openai.com/v1"
-        return OpenAIProvider(api_key=api_key, model=settings.AI_MODEL, base_url=base_url)
-    
+        p = OpenAIProvider(api_key=api_key, model=settings.AI_MODEL, base_url=base_url)
+        p.provider_name = provider
+        return p
+    elif provider == "anthropic" and api_key:
+        return AnthropicProvider(api_key=api_key, model=settings.AI_MODEL)
+    elif provider == "ollama":
+        ollama_host = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
+        return OllamaProvider(model=settings.AI_MODEL or "llama3.1", base_url=ollama_host)
+
     # Default to DeterministicLocalExtractor
     return DeterministicLocalExtractor()
 

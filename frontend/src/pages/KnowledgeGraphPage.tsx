@@ -13,19 +13,20 @@ import {
   X,
   Layers
 } from 'lucide-react';
-import { projectApi, graphApi } from '../services/api';
-import { Project, KnowledgeGraphData, GraphNode } from '../types';
+import { graphApi } from '../services/api';
+import { useProject } from '../context/ProjectContext';
+import { KnowledgeGraphData, GraphNode } from '../types';
 import { Badge } from '../components/common/Badge';
 import { EmptyState } from '../components/common/EmptyState';
 
 export const KnowledgeGraphPage: React.FC = () => {
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [selectedProjectId, setSelectedProjectId] = useState<number | null>(null);
+  const { projects, selectedProjectId, setSelectedProjectId } = useProject();
   const [graphData, setGraphData] = useState<KnowledgeGraphData | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
 
   // Filters & Interactivity
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
+  const [nodeSearch, setNodeSearch] = useState<string>('');
   const [selectedNode, setSelectedNode] = useState<GraphNode | null>(null);
   const [zoom, setZoom] = useState<number>(1);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -33,32 +34,16 @@ export const KnowledgeGraphPage: React.FC = () => {
   const [dragStart, setDragStart] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
 
   useEffect(() => {
-    fetchProjects();
-  }, []);
-
-  useEffect(() => {
+    setGraphData(null);
+    setSelectedNode(null);
     if (selectedProjectId) {
       loadGraph(selectedProjectId);
     }
   }, [selectedProjectId]);
 
-  const fetchProjects = async () => {
-    try {
-      setLoading(true);
-      const projs = await projectApi.list();
-      setProjects(projs);
-      if (projs.length > 0) {
-        setSelectedProjectId(projs[0].id);
-      }
-    } catch (err) {
-      console.error(err);
-    } finally {
-      setLoading(false);
-    }
-  };
-
   const loadGraph = async (projId: number) => {
     try {
+      setLoading(true);
       const data = await graphApi.getGraph(projId);
       setGraphData(data);
       setSelectedNode(null);
@@ -87,16 +72,29 @@ export const KnowledgeGraphPage: React.FC = () => {
   };
 
   // Filter nodes based on category filter
-  const visibleNodes = (graphData?.nodes || []).filter((n) => {
-    if (categoryFilter === 'all') return true;
-    return n.type === categoryFilter;
-  });
-
-  const visibleNodeIds = new Set(visibleNodes.map((n) => n.id));
-
-  const visibleEdges = (graphData?.edges || []).filter(
-    (e) => visibleNodeIds.has(e.source) && visibleNodeIds.has(e.target)
+  const matchedNodeIds = new Set(
+    (graphData?.nodes || [])
+      .filter((n) => {
+        const catOk = categoryFilter === 'all' || n.type === categoryFilter;
+        const q = nodeSearch.trim().toLowerCase();
+        const qOk = !q || n.data.label.toLowerCase().includes(q) || (n.data.details || '').toLowerCase().includes(q);
+        return catOk && qOk;
+      })
+      .map((n) => n.id)
   );
+
+  // Include edges touching any matching node AND bring their neighbor nodes into view so filtering doesn't sever relationships
+  const visibleEdges = (graphData?.edges || []).filter((e) =>
+    categoryFilter === 'all' && !nodeSearch.trim()
+      ? matchedNodeIds.has(e.source) && matchedNodeIds.has(e.target)
+      : matchedNodeIds.has(e.source) || matchedNodeIds.has(e.target)
+  );
+  const expandedVisibleIds = new Set(matchedNodeIds);
+  visibleEdges.forEach((e) => {
+    expandedVisibleIds.add(e.source);
+    expandedVisibleIds.add(e.target);
+  });
+  const visibleNodes = (graphData?.nodes || []).filter((n) => expandedVisibleIds.has(n.id));
 
   return (
     <div className="space-y-4">
@@ -129,7 +127,7 @@ export const KnowledgeGraphPage: React.FC = () => {
       {/* Main Canvas Area */}
       <div className="relative bg-slate-950 rounded-2xl border border-slate-800 h-[640px] overflow-hidden shadow-xl select-none">
         {/* Top Control Bar */}
-        <div className="absolute top-4 left-4 z-20 flex items-center gap-2">
+        <div className="absolute top-4 left-4 z-20 flex flex-wrap items-center gap-2">
           {/* Category Filter Pill Group */}
           <div className="flex items-center gap-1 bg-slate-900/90 backdrop-blur-md p-1 rounded-lg border border-slate-800 text-[11px]">
             {['all', 'project', 'person', 'component', 'task', 'decision', 'risk'].map((cat) => (
@@ -139,13 +137,20 @@ export const KnowledgeGraphPage: React.FC = () => {
                 className={`px-2.5 py-1 rounded-md capitalize font-medium transition-colors ${
                   categoryFilter === cat
                     ? 'bg-teal-500 text-slate-950'
-                    : 'text-slate-400 hover:text-white'
+                    : 'text-slate-300 hover:text-white'
                 }`}
               >
                 {cat}
               </button>
             ))}
           </div>
+          <input
+            type="text"
+            value={nodeSearch}
+            onChange={(e) => setNodeSearch(e.target.value)}
+            placeholder="Filter nodes..."
+            className="bg-slate-900/90 text-slate-200 placeholder:text-slate-500 text-[11px] px-2.5 py-1.5 rounded-lg border border-slate-800 focus:outline-hidden focus:border-teal-500 w-36"
+          />
         </div>
 
         {/* Zoom & Pan Controls */}

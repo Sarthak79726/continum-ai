@@ -1,7 +1,6 @@
-# CONTINUUM AI — SECURITY, PERMISSIONS & COMPLIANCE ARCHITECTURE
-**Security Standard:** ISO/IEC 27001 Information Security Management  
+# CONTINUUM AI — SECURITY, PERMISSIONS & ACCESS ARCHITECTURE
 **Version:** 2.0  
-**Target:** Multi-Tenant Role Isolation & Cryptographic Audit Trails  
+**Target:** Multi-Tenant Role Isolation & Auditable Governance Trails  
 
 ---
 

@@ -4,7 +4,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.database.session import get_db
-from app.core.dependencies import get_current_user, check_project_access
+from app.core.dependencies import get_current_user, check_project_access, get_effective_project_role
 from app.models.all_models import (
     HandoverReport, Review, Project, User, UserRole, ReportStatus, AuditLog,
     EmployeeProfile, EmployeeHandover,
@@ -24,11 +24,19 @@ def generate_handover_report(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    project = check_project_access(project_id, current_user, db)
+    project = check_project_access(
+        project_id, current_user, db,
+        allowed_roles=[UserRole.ADMIN.value, UserRole.PROJECT_MANAGER.value, UserRole.TEAM_MEMBER.value]
+    )
 
-    # Count prior reports to increment version
-    prior_count = db.query(HandoverReport).filter(HandoverReport.project_id == project.id).count()
-    version = prior_count + 1
+    # Compute monotonically increasing version number safe against prior deletions
+    last_report = (
+        db.query(HandoverReport)
+        .filter(HandoverReport.project_id == project.id)
+        .order_by(HandoverReport.version.desc())
+        .first()
+    )
+    version = (last_report.version if last_report else 0) + 1
 
     departing_id = req.departing_employee_id
     successor_id = req.successor_employee_id
@@ -133,8 +141,9 @@ def list_project_handovers(
     current_user: User = Depends(get_current_user)
 ):
     project = check_project_access(project_id, current_user, db)
+    eff_role = get_effective_project_role(project.id, current_user, db)
     query = db.query(HandoverReport).filter(HandoverReport.project_id == project.id)
-    if current_user.role == UserRole.INCOMING_MEMBER.value:
+    if eff_role == UserRole.INCOMING_MEMBER.value:
         query = query.filter(HandoverReport.status == ReportStatus.APPROVED.value)
 
     reports = query.order_by(HandoverReport.version.desc()).all()
@@ -182,8 +191,9 @@ def get_handover_report(
         raise HTTPException(status_code=404, detail="Handover report not found")
 
     project = check_project_access(report.project_id, current_user, db)
+    eff_role = get_effective_project_role(project.id, current_user, db)
 
-    if current_user.role == UserRole.INCOMING_MEMBER.value and report.status != ReportStatus.APPROVED.value:
+    if eff_role == UserRole.INCOMING_MEMBER.value and report.status != ReportStatus.APPROVED.value:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Incoming team members can only access approved handover reports."
@@ -214,6 +224,8 @@ def get_handover_report(
         view_mode=report.view_mode,
         created_at=report.created_at,
         updated_at=report.updated_at,
+        departing_employee_id=report.departing_employee_id,
+        successor_id=report.successor_id,
         reviews=reviews_list
     )
 
@@ -233,15 +245,45 @@ def update_handover_report(
         allowed_roles=[UserRole.ADMIN.value, UserRole.PROJECT_MANAGER.value]
     )
 
+    if report.status == ReportStatus.APPROVED.value:
+        raise HTTPException(
+            status_code=400,
+            detail="Approved handover reports are immutable. Generate a new version or reopen review first.",
+        )
+
     if report_in.title is not None:
         report.title = report_in.title
     if report_in.report_content is not None:
         report.report_content = report_in.report_content
     if report_in.status is not None:
+        valid_statuses = {s.value for s in ReportStatus}
+        if report_in.status not in valid_statuses:
+            raise HTTPException(status_code=400, detail=f"Invalid report status. Allowed: {sorted(valid_statuses)}")
         report.status = report_in.status
 
+    db.add(
+        AuditLog(
+            user_id=current_user.id,
+            project_id=project.id,
+            action="HANDOVER_REPORT_UPDATED",
+            details=f"Updated handover report '{report.title}' (v{report.version}).",
+        )
+    )
     db.commit()
     db.refresh(report)
+
+    reviews_list = [
+        ReviewResponse(
+            id=rev.id,
+            report_id=rev.report_id,
+            reviewer_id=rev.reviewer_id,
+            reviewer_name=rev.reviewer.name if rev.reviewer else "Unknown",
+            action=rev.action,
+            comments=rev.comments,
+            created_at=rev.created_at,
+        )
+        for rev in report.reviews
+    ]
 
     return HandoverResponse(
         id=report.id,
@@ -258,7 +300,7 @@ def update_handover_report(
         updated_at=report.updated_at,
         departing_employee_id=report.departing_employee_id,
         successor_id=report.successor_id,
-        reviews=[]
+        reviews=reviews_list
     )
 
 @router.post("/handovers/{report_id}/approve", response_model=HandoverResponse)
@@ -322,6 +364,8 @@ def approve_handover_report(
         view_mode=report.view_mode,
         created_at=report.created_at,
         updated_at=report.updated_at,
+        departing_employee_id=report.departing_employee_id,
+        successor_id=report.successor_id,
         reviews=reviews_list
     )
 
@@ -386,6 +430,8 @@ def reject_handover_report(
         view_mode=report.view_mode,
         created_at=report.created_at,
         updated_at=report.updated_at,
+        departing_employee_id=report.departing_employee_id,
+        successor_id=report.successor_id,
         reviews=reviews_list
     )
 
@@ -400,8 +446,9 @@ def export_handover_pdf(
         raise HTTPException(status_code=404, detail="Handover report not found")
 
     check_project_access(report.project_id, current_user, db)
+    eff_role = get_effective_project_role(report.project_id, current_user, db)
 
-    if current_user.role == UserRole.INCOMING_MEMBER.value and report.status != ReportStatus.APPROVED.value:
+    if eff_role == UserRole.INCOMING_MEMBER.value and report.status != ReportStatus.APPROVED.value:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Incoming team members can only export approved handover reports."
@@ -417,5 +464,136 @@ def export_handover_pdf(
         headers={
             "Content-Disposition": f"attachment; filename={clean_filename}"
         }
+    )
+
+
+@router.get("/handovers/{report_id}/markdown")
+def export_handover_markdown(
+    report_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Export the 14-section structured handover report in portable Markdown format."""
+    report = db.query(HandoverReport).filter(HandoverReport.id == report_id).first()
+    if not report:
+        raise HTTPException(status_code=404, detail="Handover report not found")
+
+    check_project_access(report.project_id, current_user, db)
+    eff_role = get_effective_project_role(report.project_id, current_user, db)
+    if eff_role == UserRole.INCOMING_MEMBER.value and report.status != ReportStatus.APPROVED.value:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Incoming team members can only export approved handover reports.",
+        )
+
+    c = report.report_content or {}
+    meta = c.get("metadata") or {}
+    lines = [
+        f"# {meta.get('report_title') or report.title}",
+        "",
+        f"- **Project**: {meta.get('project_name', report.project_id)}",
+        f"- **Departing Employee**: {meta.get('departing_employee_name') or 'Project-Wide'}",
+        f"- **Successor**: {meta.get('successor_employee_name') or 'Unassigned'}",
+        f"- **Status**: {report.status} (v{report.version})",
+        f"- **Generated At**: {meta.get('generated_at', '')}",
+        "",
+    ]
+    for key, val in c.items():
+        if key == "metadata" or not isinstance(val, dict):
+            continue
+        lines.append(f"## {val.get('title', key)}")
+        lines.append("")
+        for sub_k, sub_v in val.items():
+            if sub_k == "title":
+                continue
+            if isinstance(sub_v, list):
+                if not sub_v:
+                    lines.append(f"- *{sub_k.replace('_', ' ')}*: None documented.")
+                else:
+                    for item in sub_v:
+                        if isinstance(item, dict):
+                            summary_bits = [f"{k}: {v}" for k, v in item.items() if v is not None and v != "" and not isinstance(v, (dict, list))]
+                            lines.append(f"- " + " | ".join(summary_bits))
+                        else:
+                            lines.append(f"- {item}")
+            elif sub_v:
+                lines.append(f"- **{sub_k.replace('_', ' ').title()}**: {sub_v}")
+        lines.append("")
+
+    md_text = "\n".join(lines)
+    clean_filename = f"Continuum_Handover_{report.project_id}_v{report.version}.md"
+    return Response(
+        content=md_text,
+        media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename={clean_filename}"},
+    )
+
+
+@router.post("/handovers/{report_id}/reopen", response_model=HandoverResponse)
+def reopen_handover_report(
+    report_id: int,
+    rev_in: ReviewCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Explicitly reopen an approved or rejected handover dossier back into pending_review."""
+    report = db.query(HandoverReport).filter(HandoverReport.id == report_id).first()
+    if not report:
+        raise HTTPException(status_code=404, detail="Handover report not found")
+
+    project = check_project_access(
+        report.project_id,
+        current_user,
+        db,
+        allowed_roles=[UserRole.ADMIN.value, UserRole.PROJECT_MANAGER.value],
+    )
+    report.status = ReportStatus.PENDING_REVIEW.value
+    db.add(
+        Review(
+            report_id=report.id,
+            reviewer_id=current_user.id,
+            action="REOPENED",
+            comments=rev_in.comments or "Handover report reopened for verification/updates.",
+        )
+    )
+    db.add(
+        AuditLog(
+            user_id=current_user.id,
+            project_id=project.id,
+            action="HANDOVER_REOPENED",
+            details=f"Handover report '{report.title}' (v{report.version}) reopened by {current_user.name}.",
+        )
+    )
+    db.commit()
+    db.refresh(report)
+
+    reviews_list = [
+        ReviewResponse(
+            id=rev.id,
+            report_id=rev.report_id,
+            reviewer_id=rev.reviewer_id,
+            reviewer_name=rev.reviewer.name if rev.reviewer else "Unknown",
+            action=rev.action,
+            comments=rev.comments,
+            created_at=rev.created_at,
+        )
+        for rev in report.reviews
+    ]
+    return HandoverResponse(
+        id=report.id,
+        project_id=report.project_id,
+        project_name=project.name,
+        created_by=report.created_by,
+        creator_name=report.creator.name if report.creator else "Unknown",
+        title=report.title,
+        report_content=report.report_content,
+        status=report.status,
+        version=report.version,
+        view_mode=report.view_mode,
+        created_at=report.created_at,
+        updated_at=report.updated_at,
+        departing_employee_id=report.departing_employee_id,
+        successor_id=report.successor_id,
+        reviews=reviews_list,
     )
 

@@ -1,6 +1,7 @@
 import React, { Suspense, lazy } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { AuthProvider, useAuth } from './context/AuthContext';
+import { ProjectProvider } from './context/ProjectContext';
 import { Layout, PageLoadingFallback } from './components/layout/Layout';
 
 // Lazy-loaded Pages for Route-Level Code Splitting
@@ -43,39 +44,41 @@ export const App: React.FC = () => {
   return (
     <AuthProvider>
       <BrowserRouter>
-        <Suspense fallback={<PageLoadingFallback />}>
-          <Routes>
-            <Route path="/login" element={<LoginPage />} />
+        <ProjectProvider>
+          <Suspense fallback={<PageLoadingFallback />}>
+            <Routes>
+              <Route path="/login" element={<LoginPage />} />
 
-            <Route
-              path="/"
-              element={
-                <ProtectedRoute>
-                  <Layout />
-                </ProtectedRoute>
-              }
-            >
-              <Route index element={<DashboardPage />} />
-              <Route path="projects" element={<ProjectsPage />} />
-              <Route path="projects/:id" element={<ProjectDetailPage />} />
-              <Route path="documents" element={<DocumentsPage />} />
-              <Route path="sources" element={<SourceIntegrationsPage />} />
-              <Route path="employees" element={<EmployeePassportPage />} />
-              <Route path="incoming-workspace" element={<IncomingWorkspacePage />} />
-              <Route path="ask-ai" element={<AskProjectAIPage />} />
-              <Route path="conflicts" element={<ConflictsPage />} />
-              <Route path="graph" element={<KnowledgeGraphPage />} />
-              <Route path="evidence" element={<EvidencePassportPage />} />
-              <Route path="tasks" element={<ContinuityBlueprintPage />} />
-              <Route path="handovers" element={<HandoverReportsPage />} />
-              <Route path="reviews" element={<ReviewCentrePage />} />
-              <Route path="team" element={<TeamPage />} />
-              <Route path="settings" element={<SettingsPage />} />
-            </Route>
+              <Route
+                path="/"
+                element={
+                  <ProtectedRoute>
+                    <Layout />
+                  </ProtectedRoute>
+                }
+              >
+                <Route index element={<DashboardPage />} />
+                <Route path="projects" element={<ProjectsPage />} />
+                <Route path="projects/:id" element={<ProjectDetailPage />} />
+                <Route path="documents" element={<DocumentsPage />} />
+                <Route path="sources" element={<SourceIntegrationsPage />} />
+                <Route path="employees" element={<EmployeePassportPage />} />
+                <Route path="incoming-workspace" element={<IncomingWorkspacePage />} />
+                <Route path="ask-ai" element={<AskProjectAIPage />} />
+                <Route path="conflicts" element={<ConflictsPage />} />
+                <Route path="graph" element={<KnowledgeGraphPage />} />
+                <Route path="evidence" element={<EvidencePassportPage />} />
+                <Route path="tasks" element={<ContinuityBlueprintPage />} />
+                <Route path="handovers" element={<HandoverReportsPage />} />
+                <Route path="reviews" element={<ReviewCentrePage />} />
+                <Route path="team" element={<TeamPage />} />
+                <Route path="settings" element={<SettingsPage />} />
+              </Route>
 
-            <Route path="*" element={<Navigate to="/" replace />} />
-          </Routes>
-        </Suspense>
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+          </Suspense>
+        </ProjectProvider>
       </BrowserRouter>
     </AuthProvider>
   );

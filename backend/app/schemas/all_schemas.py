@@ -439,8 +439,10 @@ class EmployeeProfileBase(BaseModel):
     contribution_summary: Optional[str] = None
 
 class EmployeeProfileCreate(EmployeeProfileBase):
-    project_id: int
+    project_id: Optional[int] = None
     user_id: Optional[int] = None
+    email: Optional[str] = None
+    project_role: Optional[str] = None
 
 class EmployeeProfileUpdate(BaseModel):
     name: Optional[str] = None
@@ -962,6 +964,10 @@ class HandoverAcknowledgeRequest(BaseModel):
     handover_id: Optional[int] = None
     comments: Optional[str] = None
 
+class HandoverTransitionRequest(BaseModel):
+    action: str  # submit_review, approve, request_changes, reopen, cancel
+    comments: Optional[str] = None
+
 class EmployeeHandoverResponse(BaseModel):
     id: int
     project_id: int
@@ -990,6 +996,7 @@ class IncomingWorkspaceResponse(BaseModel):
     handover: Optional[EmployeeHandoverResponse] = None
     passport: Optional[EmployeePassportResponse] = None
     approved_reports: List[HandoverResponse] = []
+    readiness: Optional[Dict[str, Any]] = None
 
 class AskCitation(BaseModel):
     source_type: str  # document, commit, api, pull_request, task

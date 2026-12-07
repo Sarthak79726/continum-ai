@@ -38,7 +38,14 @@ def trigger_project_reconstruction(
         )
 
     extractor = KnowledgeExtractor(db, project)
-    analysis_result = extractor.run_reconstruction(current_user.id)
+    try:
+        analysis_result = extractor.run_reconstruction(current_user.id)
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Knowledge reconstruction failed cleanly ({type(exc).__name__}).",
+        )
 
     return {
         "status": "success",

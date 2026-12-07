@@ -99,7 +99,7 @@ export const SettingsPage: React.FC = () => {
           <div>
             <span className="text-slate-500 text-[11px]">Security Tier</span>
             <div className="mt-0.5">
-              <Badge variant="completed">{user?.role}</Badge>
+              <Badge variant="active">{user?.role}</Badge>
             </div>
           </div>
         </div>
@@ -197,25 +197,25 @@ export const SettingsPage: React.FC = () => {
           <div>
             <span className="text-slate-500 text-[11px]">Relational Persistence</span>
             <div className="font-semibold text-slate-800 font-mono mt-0.5">
-              {statusData?.storage?.database || 'SQLite (SQLAlchemy Engine with Foreign Keys)'}
+              {loading ? 'Loading telemetry...' : statusData?.storage?.database || 'Unavailable'}
             </div>
           </div>
           <div>
             <span className="text-slate-500 text-[11px]">Semantic Vector Store</span>
             <div className="font-semibold text-slate-800 font-mono mt-0.5">
-              {statusData?.storage?.vector_store || 'ChromaDB (SentenceTransformers all-MiniLM-L6-v2)'}
+              {loading ? 'Loading telemetry...' : statusData?.storage?.vector_store || 'Unavailable'}
             </div>
           </div>
           <div>
-            <span className="text-slate-500 text-[11px]">Chroma Storage Path</span>
+            <span className="text-slate-500 text-[11px]">Vector Endpoint / Path</span>
             <div className="font-mono text-slate-600 text-[11px] mt-0.5">
-              {statusData?.storage?.vector_dir || './chroma_data'}
+              {loading ? 'Loading...' : statusData?.storage?.vector_dir || 'Restricted / Unavailable'}
             </div>
           </div>
           <div>
             <span className="text-slate-500 text-[11px]">Document Upload Directory</span>
             <div className="font-mono text-slate-600 text-[11px] mt-0.5">
-              {statusData?.storage?.upload_dir || './uploads'}
+              {loading ? 'Loading...' : statusData?.storage?.upload_dir || 'Restricted / Unavailable'}
             </div>
           </div>
         </div>

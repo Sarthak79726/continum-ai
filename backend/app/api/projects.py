@@ -1,7 +1,10 @@
+import os
+import shutil
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.database.session import get_db
 from app.core.dependencies import get_current_user, check_project_access, require_role, is_demo_account
 from app.models.all_models import (
@@ -65,6 +68,11 @@ def create_project(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
+    if current_user.role == UserRole.INCOMING_MEMBER.value:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Incoming team members cannot create new projects."
+        )
     project = Project(
         name=project_in.name.strip(),
         description=project_in.description.strip() if project_in.description else None,
@@ -186,8 +194,12 @@ def delete_project(
         allowed_roles=[UserRole.ADMIN.value, UserRole.PROJECT_MANAGER.value]
     )
 
-    # Clean up ChromaDB collection
+    # Clean up ChromaDB collection and project upload folder
     vector_store.delete_project_collection(project.id)
+    upload_root = os.path.abspath(settings.UPLOAD_DIRECTORY)
+    proj_upload_dir = os.path.abspath(os.path.join(upload_root, f"project_{project.id}"))
+    if os.path.commonpath([upload_root, proj_upload_dir]) == upload_root and os.path.isdir(proj_upload_dir):
+        shutil.rmtree(proj_upload_dir, ignore_errors=True)
 
     # Clean up audit logs and directional handover pointers before cascade project delete
     db.query(AuditLog).filter(AuditLog.project_id == project.id).delete()
@@ -206,7 +218,10 @@ def get_project_audit_logs(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    project = check_project_access(project_id, current_user, db)
+    project = check_project_access(
+        project_id, current_user, db,
+        allowed_roles=[UserRole.ADMIN.value, UserRole.PROJECT_MANAGER.value]
+    )
     logs = db.query(AuditLog).filter(
         AuditLog.project_id == project.id
     ).order_by(AuditLog.created_at.desc()).all()
@@ -241,6 +256,8 @@ def get_global_audit_logs(
         )
     if action:
         query = query.filter(AuditLog.action == action)
+    page = max(1, page)
+    page_size = min(max(1, page_size), 100)
     total = query.count()
     logs = query.order_by(AuditLog.created_at.desc()).offset((page - 1) * page_size).limit(page_size).all()
     return {

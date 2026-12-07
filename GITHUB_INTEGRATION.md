@@ -1,7 +1,7 @@
 # CONTINUUM AI — SOURCE CODE & GITHUB INTEGRATION GUIDE
 **Module:** `app.services.sources.github_service`  
 **Purpose:** Automated Code History, Commit Attribution, and Pull Request Intelligence  
-**Compliance Standard:** ISO/IEC 27001 Source Auditing
+**Audit Design:** Traceable Repository Source Ingestion & AST Analysis
 
 ---
 

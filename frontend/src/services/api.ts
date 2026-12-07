@@ -109,6 +109,8 @@ export const aiApi = {
 export const evidenceApi = {
   list: (projectId: number) =>
     api.get<EvidenceItem[]>(`/projects/${projectId}/evidence`).then((res) => res.data),
+  verifyProject: (projectId: number) =>
+    api.post<{ status: string; total_checked: number; verified: number; stale_or_needs_review: number }>(`/projects/${projectId}/evidence/verify`).then((res) => res.data),
   updateStatus: (evidenceId: number, data: { verification_status: string; quality_label?: string }) =>
     api.put<EvidenceItem>(`/evidence/${evidenceId}`, data).then((res) => res.data),
 };
@@ -151,8 +153,12 @@ export const handoverApi = {
     api.post<HandoverReport>(`/handovers/${reportId}/approve`, { action: 'approved', comments }).then((res) => res.data),
   reject: (reportId: number, comments?: string) =>
     api.post<HandoverReport>(`/handovers/${reportId}/reject`, { action: 'rejected', comments }).then((res) => res.data),
+  reopen: (reportId: number, comments?: string) =>
+    api.post<HandoverReport>(`/handovers/${reportId}/reopen`, { action: 'reopen', comments }).then((res) => res.data),
   downloadPdf: (reportId: number) =>
     api.get(`/handovers/${reportId}/pdf`, { responseType: 'blob' }).then((res) => res.data),
+  downloadMarkdown: (reportId: number) =>
+    api.get(`/handovers/${reportId}/markdown`, { responseType: 'blob' }).then((res) => res.data),
 };
 
 export const reviewApi = {
@@ -165,6 +171,8 @@ export const teamApi = {
     api.get<ProjectMember[]>(`/projects/${projectId}/members`).then((res) => res.data),
   addMember: (projectId: number, data: { email: string; role: string }) =>
     api.post<ProjectMember>(`/projects/${projectId}/members`, data).then((res) => res.data),
+  updateRole: (projectId: number, userId: number, role: string) =>
+    api.put<ProjectMember>(`/projects/${projectId}/members/${userId}`, null, { params: { role } }).then((res) => res.data),
   removeMember: (projectId: number, userId: number) =>
     api.delete(`/projects/${projectId}/members/${userId}`).then((res) => res.data),
 };
@@ -216,6 +224,10 @@ export const employeeApi = {
     api.post<{ status: string; message: string; acknowledged_at: string; acknowledged_by: string; handover_id?: number }>(`/employees/${id}/handover/acknowledge`, data).then((res) => res.data),
   completeHandover: (handoverId: number, comments?: string) =>
     api.post<EmployeeHandoverItem>(`/employees/handovers/${handoverId}/complete`, { comments }).then((res) => res.data),
+  transitionHandover: (handoverId: number, action: string, comments?: string) =>
+    api.post<EmployeeHandoverItem>(`/employees/handovers/${handoverId}/transition`, { action, comments }).then((res) => res.data),
+  delete: (employeeId: number) =>
+    api.delete(`/employees/${employeeId}`).then((res) => res.data),
   getActions: (id: number) =>
     api.get<ContinuationActionItem[]>(`/employees/${id}/actions`).then((res) => res.data),
   toggleAction: (actionId: number) =>
@@ -230,15 +242,27 @@ export const sourceApi = {
     data: { owner?: string; repo?: string; repo_url?: string; branch?: string; token?: string }
   ) =>
     api.post<any>(`/sources/project/${projectId}/github/connect`, data).then((res) => res.data),
-  syncGitHub: (projectId: number, data?: { branch?: string; token?: string }) =>
+  syncGitHub: (projectId: number, data?: { branch?: string; token?: string; source_id?: number }) =>
     api.post<any>(`/sources/project/${projectId}/github/sync`, data || {}).then((res) => res.data),
+  syncById: (sourceId: number, data?: { branch?: string; token?: string }) =>
+    api.post<any>(`/sources/${sourceId}/sync`, data || {}).then((res) => res.data),
+  updateBranch: (sourceId: number, branch: string) =>
+    api.put<{ status: string; source_id: number; branch: string }>(`/sources/${sourceId}/branch`, { branch }).then((res) => res.data),
+  disconnect: (sourceId: number) =>
+    api.delete<{ status: string; message: string }>(`/sources/${sourceId}`).then((res) => res.data),
+  getInventory: (projectId: number) =>
+    api.get<any>(`/sources/project/${projectId}/inventory`).then((res) => res.data),
 };
 
 export const conflictApi = {
   listByProject: (projectId: number) =>
     api.get<ConflictItem[]>(`/conflicts/project/${projectId}`).then((res) => res.data),
+  scan: (projectId: number) =>
+    api.post<ConflictItem[]>(`/conflicts/project/${projectId}/scan`).then((res) => res.data),
   resolve: (conflictId: number, data: { resolution_notes: string }) =>
     api.post<ConflictItem>(`/conflicts/${conflictId}/resolve`, data).then((res) => res.data),
+  reopen: (conflictId: number) =>
+    api.post<ConflictItem>(`/conflicts/${conflictId}/reopen`).then((res) => res.data),
 };
 
 export const askAiApi = {

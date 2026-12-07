@@ -92,10 +92,16 @@ class ProjectRetriever:
             ""
         ]
         for i, c in enumerate(chunks):
-            doc_name = c.get("document_name", "Unknown")
+            doc_name = str(c.get("document_name", "Unknown")).replace("</untrusted_document_evidence_context>", "[/context]")
             page = c.get("page_number", 1)
             cid = c.get("chunk_id", i)
-            text = c.get("text", "").strip()
+            text = (
+                str(c.get("text", ""))
+                .strip()
+                .replace("<untrusted_document_evidence_context>", "[context]")
+                .replace("</untrusted_document_evidence_context>", "[/context]")
+                .replace("--- SOURCE REF", "--- SOURCE_REF")
+            )
             context_parts.append(
                 f"--- SOURCE REF [{i+1}] (Doc: '{doc_name}', Page: {page}, Chunk ID: {cid}) ---\n{text}\n"
             )

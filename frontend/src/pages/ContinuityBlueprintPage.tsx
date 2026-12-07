@@ -11,17 +11,17 @@ import {
   Search,
   CheckSquare
 } from 'lucide-react';
-import { projectApi, taskApi } from '../services/api';
-import { Project, TaskItem } from '../types';
+import { taskApi } from '../services/api';
+import { useProject } from '../context/ProjectContext';
+import { TaskItem } from '../types';
 import { Badge } from '../components/common/Badge';
 import { Modal } from '../components/common/Modal';
 import { EmptyState } from '../components/common/EmptyState';
 
 export const ContinuityBlueprintPage: React.FC = () => {
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [selectedProjectId, setSelectedProjectId] = useState<number | null>(null);
+  const { projects, selectedProjectId, setSelectedProjectId, loadingProjects } = useProject();
   const [tasks, setTasks] = useState<TaskItem[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
 
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
@@ -36,29 +36,11 @@ export const ContinuityBlueprintPage: React.FC = () => {
   const [ownerVal, setOwnerVal] = useState('Incoming Member');
 
   useEffect(() => {
-    fetchProjects();
-  }, []);
-
-  useEffect(() => {
+    setTasks([]);
     if (selectedProjectId) {
       loadTasks(selectedProjectId);
     }
   }, [selectedProjectId]);
-
-  const fetchProjects = async () => {
-    try {
-      setLoading(true);
-      const projs = await projectApi.list();
-      setProjects(projs);
-      if (projs.length > 0) {
-        setSelectedProjectId(projs[0].id);
-      }
-    } catch (err) {
-      console.error(err);
-    } finally {
-      setLoading(false);
-    }
-  };
 
   const loadTasks = async (projId: number) => {
     try {
@@ -259,12 +241,17 @@ export const ContinuityBlueprintPage: React.FC = () => {
           <span className="text-[11px] text-slate-500">Separated Facts & Evidence References</span>
         </div>
 
-        {filteredTasks.length === 0 ? (
-          <div className="text-center py-12 text-xs text-slate-400">
+        {loading || loadingProjects ? (
+          <div className="text-center py-12 text-xs text-slate-500 font-mono">
+            Loading continuity tasks...
+          </div>
+        ) : filteredTasks.length === 0 ? (
+          <div className="text-center py-12 text-xs text-slate-500">
             No tasks match your search filter.
           </div>
         ) : (
-          <table className="w-full text-left text-xs">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs min-w-[760px]">
             <thead className="bg-slate-50 text-slate-600 font-medium border-b border-slate-100">
               <tr>
                 <th className="px-5 py-3 w-10">Done</th>
@@ -323,6 +310,7 @@ export const ContinuityBlueprintPage: React.FC = () => {
               ))}
             </tbody>
           </table>
+          </div>
         )}
       </div>
 

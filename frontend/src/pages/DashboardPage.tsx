@@ -137,7 +137,7 @@ export const DashboardPage: React.FC = () => {
                 <FileText className="w-4 h-4 text-cyan-600" />
               </div>
               <div className="text-2xl font-bold text-slate-900">{stats.documents_processed}</div>
-              <div className="text-[10px] text-cyan-600 font-medium mt-1">Indexed in ChromaDB</div>
+              <div className="text-[10px] text-cyan-700 font-medium mt-1">Processed & vector indexed</div>
             </div>
 
             <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
@@ -174,7 +174,11 @@ export const DashboardPage: React.FC = () => {
               </div>
               <div className="text-2xl font-bold text-slate-900">{stats.handover_reports}</div>
               <div className="text-[10px] text-indigo-600 font-medium mt-1">
-                {stats.pending_reviews > 0 ? `${stats.pending_reviews} pending review` : 'All approved'}
+                {stats.pending_reviews > 0
+                  ? `${stats.pending_reviews} pending review`
+                  : stats.handover_reports > 0
+                  ? 'All current reports reviewed'
+                  : 'No handover reports yet'}
               </div>
             </div>
           </div>
@@ -189,23 +193,29 @@ export const DashboardPage: React.FC = () => {
                 </h3>
                 <span className="text-[11px] text-slate-500">Live Breakdown</span>
               </div>
-              <div className="h-56">
-                <ResponsiveContainer width="100%" height="100%">
-                  <PieChart>
-                    <Pie
-                      data={stats.task_completion_distribution}
-                      innerRadius={60}
-                      outerRadius={85}
-                      paddingAngle={4}
-                      dataKey="value"
-                    >
-                      {stats.task_completion_distribution.map((entry, index) => (
-                        <Cell key={`cell-${index}`} fill={entry.color} />
-                      ))}
-                    </Pie>
-                    <Tooltip contentStyle={{ backgroundColor: '#0f172a', borderRadius: '8px', color: '#fff', fontSize: '11px' }} />
-                  </PieChart>
-                </ResponsiveContainer>
+              <div className="h-56 flex items-center justify-center">
+                {stats.task_completion_distribution.every((d) => d.value === 0) ? (
+                  <div className="text-center text-xs text-slate-500 px-4">
+                    No tasks extracted or created yet across your projects.
+                  </div>
+                ) : (
+                  <ResponsiveContainer width="100%" height="100%">
+                    <PieChart>
+                      <Pie
+                        data={stats.task_completion_distribution}
+                        innerRadius={60}
+                        outerRadius={85}
+                        paddingAngle={4}
+                        dataKey="value"
+                      >
+                        {stats.task_completion_distribution.map((entry, index) => (
+                          <Cell key={`cell-${index}`} fill={entry.color} />
+                        ))}
+                      </Pie>
+                      <Tooltip contentStyle={{ backgroundColor: '#0f172a', borderRadius: '8px', color: '#fff', fontSize: '11px' }} />
+                    </PieChart>
+                  </ResponsiveContainer>
+                )}
               </div>
               <div className="flex items-center justify-center gap-6 mt-2 text-xs">
                 {stats.task_completion_distribution.map((item) => (
@@ -225,15 +235,21 @@ export const DashboardPage: React.FC = () => {
                 </h3>
                 <span className="text-[11px] text-slate-500">Extracted from Sources</span>
               </div>
-              <div className="h-56">
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={stats.risk_severity_distribution} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
-                    <XAxis dataKey="severity" tick={{ fontSize: 11, fill: '#64748b' }} axisLine={false} tickLine={false} />
-                    <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: '#64748b' }} axisLine={false} tickLine={false} />
-                    <Tooltip contentStyle={{ backgroundColor: '#0f172a', borderRadius: '8px', color: '#fff', fontSize: '11px' }} />
-                    <Bar dataKey="count" fill="#0d9488" radius={[4, 4, 0, 0]} />
-                  </BarChart>
-                </ResponsiveContainer>
+              <div className="h-56 flex items-center justify-center">
+                {stats.risk_severity_distribution.every((d) => d.count === 0) ? (
+                  <div className="text-center text-xs text-slate-500 px-4">
+                    No risks or blockers flagged in current projects.
+                  </div>
+                ) : (
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={stats.risk_severity_distribution} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
+                      <XAxis dataKey="severity" tick={{ fontSize: 11, fill: '#64748b' }} axisLine={false} tickLine={false} />
+                      <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: '#64748b' }} axisLine={false} tickLine={false} />
+                      <Tooltip contentStyle={{ backgroundColor: '#0f172a', borderRadius: '8px', color: '#fff', fontSize: '11px' }} />
+                      <Bar dataKey="count" fill="#0d9488" radius={[4, 4, 0, 0]} />
+                    </BarChart>
+                  </ResponsiveContainer>
+                )}
               </div>
               <div className="text-center text-[11px] text-slate-500 mt-2">
                 Severity classified through structured epistemic reasoning

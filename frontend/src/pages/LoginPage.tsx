@@ -293,7 +293,7 @@ export const LoginPage: React.FC = () => {
             type="button"
             onClick={handleDemoLogin}
             disabled={loading}
-            className="w-full py-2 px-3 bg-slate-800 hover:bg-slate-750 text-slate-200 border border-slate-700/80 rounded-lg text-xs font-medium transition-colors flex items-center justify-center gap-2 cursor-pointer shadow-xs hover:border-teal-500/40"
+            className="w-full py-2 px-3 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700/80 rounded-lg text-xs font-medium transition-colors flex items-center justify-center gap-2 cursor-pointer shadow-xs hover:border-teal-500/40"
           >
             <Sparkles className="w-3.5 h-3.5 text-teal-400" />
             1-Click Demo Login (demo@continuum.ai)

@@ -1,7 +1,7 @@
 # CONTINUUM AI — EMPLOYEE KNOWLEDGE PASSPORT SPECIFICATION
-**Standard:** Enterprise Institutional Memory & Knowledge Handover Standard  
+**Standard:** Enterprise Institutional Memory & Knowledge Handover Specification  
 **Version:** 2.0  
-**Compliance Target:** ISO/IEC 27001 Evidence Grounding & Zero Knowledge Loss
+**Evidence Design:** Grounded Source Attribution & Directional Knowledge Preservation
 
 ---
 

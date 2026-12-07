@@ -3,8 +3,8 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 from app.database.session import get_db
-from app.core.dependencies import get_current_user, is_demo_account
-from app.models.all_models import HandoverReport, Project, ProjectMembership, User, UserRole
+from app.core.dependencies import get_current_user, is_demo_account, get_effective_project_role
+from app.models.all_models import HandoverReport, Project, ProjectMembership, ReportStatus, User, UserRole
 from app.schemas.all_schemas import HandoverResponse, ReviewResponse
 
 router = APIRouter(tags=["Review Centre"])
@@ -39,8 +39,18 @@ def list_review_center_reports(
     pending = []
     approved = []
     rejected = []
+    role_cache: Dict[int, str] = {}
 
     for r in reports:
+        eff_role = role_cache.get(r.project_id)
+        if eff_role is None:
+            eff_role = get_effective_project_role(r.project_id, current_user, db)
+            role_cache[r.project_id] = eff_role
+
+        # Incoming members may only view approved handover dossiers
+        if eff_role == UserRole.INCOMING_MEMBER.value and r.status != ReportStatus.APPROVED.value:
+            continue
+
         reviews_list = [
             ReviewResponse(
                 id=rev.id,
@@ -65,11 +75,13 @@ def list_review_center_reports(
             view_mode=r.view_mode,
             created_at=r.created_at,
             updated_at=r.updated_at,
+            departing_employee_id=r.departing_employee_id,
+            successor_id=r.successor_id,
             reviews=reviews_list
         )
-        if r.status == "approved":
+        if r.status == ReportStatus.APPROVED.value:
             approved.append(item)
-        elif r.status == "rejected":
+        elif r.status == ReportStatus.REJECTED.value:
             rejected.append(item)
         else:
             pending.append(item)
@@ -78,6 +90,6 @@ def list_review_center_reports(
         "pending": pending,
         "approved": approved,
         "rejected": rejected,
-        "total_reviews": len(reports)
+        "total_reviews": len(pending) + len(approved) + len(rejected)
     }
 

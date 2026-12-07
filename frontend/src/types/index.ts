@@ -470,6 +470,17 @@ export interface IncomingWorkspaceData {
   handover: EmployeeHandoverItem | null;
   passport: EmployeePassportData | null;
   approved_reports: HandoverReport[];
+  readiness?: {
+    tasks_completed: number;
+    tasks_total: number;
+    task_completion_pct: number;
+    has_acknowledged: boolean;
+    has_approved_handover: boolean;
+    bugs_count: number;
+    knowledge_gaps_count: number;
+    overall_readiness_pct: number;
+    calculation_formula: string;
+  };
 }
 
 

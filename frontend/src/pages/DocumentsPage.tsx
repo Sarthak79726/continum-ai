@@ -10,17 +10,17 @@ import {
   FolderGit2,
   Download
 } from 'lucide-react';
-import { projectApi, documentApi } from '../services/api';
-import { Project, ProjectDocument, DocumentChunk } from '../types';
+import { documentApi } from '../services/api';
+import { useProject } from '../context/ProjectContext';
+import { ProjectDocument, DocumentChunk } from '../types';
 import { Badge } from '../components/common/Badge';
 import { Modal } from '../components/common/Modal';
 import { EmptyState } from '../components/common/EmptyState';
 
 export const DocumentsPage: React.FC = () => {
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [selectedProjectId, setSelectedProjectId] = useState<number | null>(null);
+  const { projects, selectedProjectId, setSelectedProjectId, loadingProjects } = useProject();
   const [documents, setDocuments] = useState<ProjectDocument[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [uploading, setUploading] = useState(false);
@@ -32,23 +32,17 @@ export const DocumentsPage: React.FC = () => {
   const [loadingChunks, setLoadingChunks] = useState(false);
 
   useEffect(() => {
-    fetchInitialData();
-  }, []);
-
-  useEffect(() => {
+    setDocuments([]);
     if (selectedProjectId) {
       loadDocuments(selectedProjectId);
     }
   }, [selectedProjectId]);
 
-  const fetchInitialData = async () => {
+  const loadDocuments = async (projId: number) => {
     try {
       setLoading(true);
-      const projs = await projectApi.list();
-      setProjects(projs);
-      if (projs.length > 0) {
-        setSelectedProjectId(projs[0].id);
-      }
+      const docs = await documentApi.list(projId);
+      setDocuments(docs);
     } catch (err) {
       console.error(err);
     } finally {
@@ -56,19 +50,8 @@ export const DocumentsPage: React.FC = () => {
     }
   };
 
-  const loadDocuments = async (projId: number) => {
-    try {
-      const docs = await documentApi.list(projId);
-      setDocuments(docs);
-    } catch (err) {
-      console.error(err);
-    }
-  };
-
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (!selectedProjectId) return;
-    const files = e.target.files;
-    if (!files || files.length === 0) return;
+  const handleFilesSelected = async (files: FileList | null) => {
+    if (!selectedProjectId || !files || files.length === 0) return;
 
     setUploading(true);
     setUploadError(null);
@@ -87,6 +70,10 @@ export const DocumentsPage: React.FC = () => {
     } finally {
       setUploading(false);
     }
+  };
+
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    await handleFilesSelected(e.target.files);
   };
 
   const handleDelete = async (docId: number) => {
@@ -169,7 +156,18 @@ export const DocumentsPage: React.FC = () => {
       ) : (
         <>
           {/* Drag & Drop Upload Container */}
-          <div className="bg-white p-6 rounded-xl border-2 border-dashed border-slate-200 hover:border-teal-500 transition-colors text-center shadow-xs">
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              handleFilesSelected(e.dataTransfer?.files || null);
+            }}
+            className="bg-white p-6 rounded-xl border-2 border-dashed border-slate-200 hover:border-teal-500 transition-colors text-center shadow-xs"
+          >
             <input
               type="file"
               ref={fileInputRef}
@@ -206,15 +204,22 @@ export const DocumentsPage: React.FC = () => {
               <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
                 Ingested Documents ({documents.length})
               </h3>
-              <span className="text-[11px] text-slate-500 font-mono">ChromaDB Semantic Store</span>
+              <span className="text-[11px] text-slate-500 font-mono">
+                {documents.filter((d) => d.processing_status === 'processed').length} Processed
+              </span>
             </div>
 
-            {documents.length === 0 ? (
-              <div className="text-center py-8 text-xs text-slate-400">
+            {loading || loadingProjects ? (
+              <div className="text-center py-8 text-xs text-slate-500 font-mono">
+                Loading project documents...
+              </div>
+            ) : documents.length === 0 ? (
+              <div className="text-center py-8 text-xs text-slate-500">
                 No documents uploaded for this project yet.
               </div>
             ) : (
-              <table className="w-full text-left text-xs">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs min-w-[640px]">
                 <thead className="bg-slate-50 text-slate-600 font-medium border-b border-slate-100">
                   <tr>
                     <th className="px-5 py-2.5">File Name</th>
@@ -251,6 +256,11 @@ export const DocumentsPage: React.FC = () => {
                         >
                           {doc.processing_status}
                         </Badge>
+                        {doc.processing_status === 'failed' && doc.error_message && (
+                          <div className="text-[11px] text-rose-600 mt-1 max-w-[220px] truncate" title={doc.error_message}>
+                            {doc.error_message}
+                          </div>
+                        )}
                       </td>
                       <td className="px-4 py-3 text-right">
                         <div className="flex items-center justify-end gap-1.5">
@@ -281,6 +291,7 @@ export const DocumentsPage: React.FC = () => {
                   ))}
                 </tbody>
               </table>
+              </div>
             )}
           </div>
         </>

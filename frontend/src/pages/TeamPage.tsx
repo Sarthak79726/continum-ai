@@ -9,17 +9,17 @@ import {
   CheckCircle2,
   KeyRound
 } from 'lucide-react';
-import { projectApi, teamApi } from '../services/api';
-import { Project, ProjectMember } from '../types';
+import { teamApi } from '../services/api';
+import { useProject } from '../context/ProjectContext';
+import { ProjectMember } from '../types';
 import { Badge } from '../components/common/Badge';
 import { Modal } from '../components/common/Modal';
 import { EmptyState } from '../components/common/EmptyState';
 
 export const TeamPage: React.FC = () => {
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [selectedProjectId, setSelectedProjectId] = useState<number | null>(null);
+  const { projects, selectedProjectId, setSelectedProjectId, loadingProjects } = useProject();
   const [members, setMembers] = useState<ProjectMember[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
 
   // Add member modal
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -29,29 +29,11 @@ export const TeamPage: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    fetchProjects();
-  }, []);
-
-  useEffect(() => {
+    setMembers([]);
     if (selectedProjectId) {
       loadMembers(selectedProjectId);
     }
   }, [selectedProjectId]);
-
-  const fetchProjects = async () => {
-    try {
-      setLoading(true);
-      const projs = await projectApi.list();
-      setProjects(projs);
-      if (projs.length > 0) {
-        setSelectedProjectId(projs[0].id);
-      }
-    } catch (err) {
-      console.error(err);
-    } finally {
-      setLoading(false);
-    }
-  };
 
   const loadMembers = async (projId: number) => {
     try {
@@ -171,15 +153,20 @@ export const TeamPage: React.FC = () => {
           <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
             Workspace Members ({members.length})
           </h3>
-          <span className="text-[11px] text-slate-500 font-mono">Backend Enforced</span>
+          <span className="text-[11px] text-slate-500 font-mono">Project-Scoped RBAC</span>
         </div>
 
-        {loading ? (
+        {loading || loadingProjects ? (
           <div className="text-center py-12 text-xs text-slate-500 font-mono animate-pulse">
             Loading team permissions...
           </div>
+        ) : members.length === 0 ? (
+          <div className="text-center py-12 text-xs text-slate-500">
+            No members listed for this project.
+          </div>
         ) : (
-          <table className="w-full text-left text-xs">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs min-w-[600px]">
             <thead className="bg-slate-50 text-slate-600 font-medium border-b border-slate-100">
               <tr>
                 <th className="px-5 py-3">Member Name</th>
@@ -224,6 +211,7 @@ export const TeamPage: React.FC = () => {
               ))}
             </tbody>
           </table>
+          </div>
         )}
       </div>
 

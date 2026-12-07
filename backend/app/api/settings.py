@@ -3,10 +3,14 @@ from pydantic import BaseModel
 from typing import Dict, Any, Optional
 
 from app.core.config import settings
-from app.core.dependencies import get_current_user
-from app.models.all_models import User
+from app.core.dependencies import get_current_user, is_demo_account
+from app.models.all_models import AuditLog, User
+from sqlalchemy.orm import Session
+from app.database.session import get_db
 
 router = APIRouter(prefix="/settings", tags=["Settings"])
+
+SUPPORTED_AI_PROVIDERS = {"demo", "gemini", "openai", "groq", "anthropic", "ollama"}
 
 class SettingsUpdate(BaseModel):
     ai_provider: Optional[str] = None
@@ -58,20 +62,37 @@ def get_system_settings_status(
 @router.put("")
 def update_system_settings(
     update_in: SettingsUpdate,
+    db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ) -> Dict[str, Any]:
-    if current_user.role != "ADMIN":
+    if current_user.role != "ADMIN" or is_demo_account(current_user):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only system administrators can modify platform AI settings."
+            detail="Only non-demo system administrators can modify platform AI settings."
         )
 
     if update_in.ai_provider:
-        settings.AI_PROVIDER = update_in.ai_provider.lower().strip()
+        normalized_provider = update_in.ai_provider.lower().strip()
+        if normalized_provider not in SUPPORTED_AI_PROVIDERS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unsupported AI provider '{normalized_provider}'. Choose from: {sorted(SUPPORTED_AI_PROVIDERS)}"
+            )
+        settings.AI_PROVIDER = normalized_provider
     if update_in.ai_api_key is not None:
         settings.AI_API_KEY = update_in.ai_api_key.strip()
     if update_in.ai_model:
         settings.AI_MODEL = update_in.ai_model.strip()
+
+    if hasattr(db, "add") and hasattr(db, "commit"):
+        db.add(
+            AuditLog(
+                user_id=current_user.id,
+                action="SYSTEM_SETTINGS_UPDATED",
+                details=f"Admin '{current_user.email}' updated AI engine settings (provider={settings.AI_PROVIDER}, model={settings.AI_MODEL}).",
+            )
+        )
+        db.commit()
 
     return {
         "status": "success",

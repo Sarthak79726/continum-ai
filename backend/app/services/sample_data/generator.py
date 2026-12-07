@@ -300,8 +300,10 @@ def load_sample_dataset(db: Session, user: User) -> Project:
 
 def purge_sample_dataset(db: Session, user: User) -> bool:
     """
-    Removes demo projects and their associated Chroma collections.
+    Removes demo projects and their associated vector collections safely.
     """
+    from app.models.all_models import EmployeeHandover, AuditLog
+
     demo_projects = db.query(Project).filter(
         Project.owner_id == user.id,
         Project.is_demo == True
@@ -309,8 +311,13 @@ def purge_sample_dataset(db: Session, user: User) -> bool:
 
     for p in demo_projects:
         vector_store.delete_project_collection(p.id)
+        db.query(AuditLog).filter(AuditLog.project_id == p.id).delete()
+        db.query(EmployeeHandover).filter(EmployeeHandover.project_id == p.id).delete()
+        db.query(EmployeeProfile).filter(EmployeeProfile.project_id == p.id).update(
+            {"assigned_successor_id": None}
+        )
         db.delete(p)
-    
+
     db.commit()
     return True
 

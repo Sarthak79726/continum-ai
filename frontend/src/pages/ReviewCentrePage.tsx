@@ -37,6 +37,7 @@ export const ReviewCentrePage: React.FC = () => {
   const [reviewReport, setReviewReport] = useState<HandoverReport | null>(null);
   const [comments, setComments] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => {
     fetchReviews();
@@ -45,10 +46,12 @@ export const ReviewCentrePage: React.FC = () => {
   const fetchReviews = async () => {
     try {
       setLoading(true);
+      setActionError(null);
       const res = await reviewApi.listReviews();
       setData(res);
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
+      setActionError(err?.response?.data?.detail || 'Failed to load review queue.');
     } finally {
       setLoading(false);
     }
@@ -57,12 +60,13 @@ export const ReviewCentrePage: React.FC = () => {
   const handleApprove = async (reportId: number) => {
     try {
       setSubmitting(true);
+      setActionError(null);
       await handoverApi.approve(reportId, comments || 'Verified and approved.');
       await fetchReviews();
       setReviewReport(null);
       setComments('');
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setActionError(err?.response?.data?.detail || 'Failed to approve report.');
     } finally {
       setSubmitting(false);
     }
@@ -70,17 +74,33 @@ export const ReviewCentrePage: React.FC = () => {
 
   const handleReject = async (reportId: number) => {
     if (!comments.trim()) {
-      alert('Please specify rejection feedback or required revisions in the comments field.');
+      setActionError('Please specify rejection feedback or required revisions in the comments field.');
       return;
     }
     try {
       setSubmitting(true);
+      setActionError(null);
       await handoverApi.reject(reportId, comments);
       await fetchReviews();
       setReviewReport(null);
       setComments('');
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setActionError(err?.response?.data?.detail || 'Failed to reject report.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleReopen = async (reportId: number) => {
+    try {
+      setSubmitting(true);
+      setActionError(null);
+      await handoverApi.reopen(reportId, comments || 'Reopened for updated verification.');
+      await fetchReviews();
+      setReviewReport(null);
+      setComments('');
+    } catch (err: any) {
+      setActionError(err?.response?.data?.detail || 'Failed to reopen report.');
     } finally {
       setSubmitting(false);
     }
@@ -216,19 +236,55 @@ export const ReviewCentrePage: React.FC = () => {
       {/* Review Modal */}
       <Modal
         isOpen={!!reviewReport}
-        onClose={() => { setReviewReport(null); setComments(''); }}
+        onClose={() => { setReviewReport(null); setComments(''); setActionError(null); }}
         title={`Audit Handover Dossier: ${reviewReport?.title || ''}`}
-        maxWidth="xl"
+        maxWidth="2xl"
       >
         {reviewReport && (
           <div className="space-y-4 text-xs">
+            {actionError && (
+              <div className="p-2.5 bg-rose-50 border border-rose-200 text-rose-700 rounded-lg">
+                {actionError}
+              </div>
+            )}
+
             <div className="p-3 bg-slate-50 rounded-lg border border-slate-200">
               <div className="grid grid-cols-2 gap-2 text-slate-600">
                 <div><span className="font-semibold text-slate-900">Project:</span> {reviewReport.project_name}</div>
                 <div><span className="font-semibold text-slate-900">Version:</span> v{reviewReport.version}</div>
                 <div><span className="font-semibold text-slate-900">Author:</span> {reviewReport.creator_name}</div>
                 <div><span className="font-semibold text-slate-900">Current Status:</span> {reviewReport.status}</div>
+                {reviewReport.report_content?.metadata?.departing_employee_name && (
+                  <div className="col-span-2">
+                    <span className="font-semibold text-slate-900">Direction:</span>{' '}
+                    {reviewReport.report_content.metadata.departing_employee_name} →{' '}
+                    {reviewReport.report_content.metadata.successor_employee_name || 'Successor'}
+                  </div>
+                )}
               </div>
+            </div>
+
+            {/* Structured Report Sections Preview for Reviewer Verification */}
+            <div className="max-h-60 overflow-y-auto space-y-2.5 border border-slate-200 rounded-lg p-3 bg-white">
+              {Object.entries(reviewReport.report_content || {})
+                .filter(([key, val]) => key !== 'metadata' && typeof val === 'object' && val !== null)
+                .map(([key, sec]: [string, any]) => (
+                  <div key={key} className="pb-2 border-b border-slate-100 last:border-b-0">
+                    <div className="font-bold text-slate-900">{sec.title || key}</div>
+                    {sec.purpose && <p className="text-slate-600 mt-0.5">{sec.purpose}</p>}
+                    {sec.stack_summary && <p className="text-slate-600 mt-0.5 font-mono text-[11px]">{sec.stack_summary}</p>}
+                    {Array.isArray(sec.items) && (
+                      <div className="text-slate-600 mt-0.5">
+                        {sec.items.length} structured item(s){sec.items[0]?.title ? `: ${sec.items.slice(0, 3).map((x: any) => x.title).join('; ')}` : ''}
+                      </div>
+                    )}
+                    {Array.isArray(sec.roles) && sec.roles.length > 0 && (
+                      <div className="text-slate-600 mt-0.5">
+                        {sec.roles.map((rl: any) => `${rl.role}: ${rl.name}`).join(' | ')}
+                      </div>
+                    )}
+                  </div>
+                ))}
             </div>
 
             <div>
@@ -254,23 +310,36 @@ export const ReviewCentrePage: React.FC = () => {
               </button>
 
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={submitting}
-                  onClick={() => handleReject(reviewReport.id)}
-                  className="px-3.5 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg text-xs font-semibold transition-colors disabled:opacity-50"
-                >
-                  Reject with Notes
-                </button>
-                <button
-                  type="button"
-                  disabled={submitting}
-                  onClick={() => handleApprove(reviewReport.id)}
-                  className="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-semibold transition-colors flex items-center gap-1 disabled:opacity-50"
-                >
-                  <Check className="w-3.5 h-3.5" />
-                  {submitting ? 'Recording...' : 'Officially Approve'}
-                </button>
+                {reviewReport.status === 'pending_review' ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      onClick={() => handleReject(reviewReport.id)}
+                      className="px-3.5 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg text-xs font-semibold transition-colors disabled:opacity-50"
+                    >
+                      Reject with Notes
+                    </button>
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      onClick={() => handleApprove(reviewReport.id)}
+                      className="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-semibold transition-colors flex items-center gap-1 disabled:opacity-50"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      {submitting ? 'Recording...' : 'Officially Approve'}
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => handleReopen(reviewReport.id)}
+                    className="px-4 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-lg text-xs font-semibold transition-colors disabled:opacity-50"
+                  >
+                    Reopen for Review
+                  </button>
+                )}
               </div>
             </div>
           </div>

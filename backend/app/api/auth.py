@@ -1,3 +1,4 @@
+import os
 import re
 from typing import List, Dict, Any, Optional
 from datetime import datetime, timedelta, timezone
@@ -118,12 +119,8 @@ def register(user_in: UserRegister, request: Request = None, db: Session = Depen
     )
     db.add(audit)
 
-    # Generate token pair
-    access_token = create_access_token({"sub": str(user.id), "role": user.role})
+    # Generate session first so access token binds to revocable session ID
     raw_refresh = generate_secure_random_token(48)
-    refresh_jwt = create_refresh_token({"sub": str(user.id), "session_token": raw_refresh})
-
-    # Save session
     ip = get_client_ip(request)
     session = UserSession(
         user_id=user.id,
@@ -134,6 +131,10 @@ def register(user_in: UserRegister, request: Request = None, db: Session = Depen
         expires_at=datetime.now(timezone.utc) + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
     )
     db.add(session)
+    db.flush()
+
+    access_token = create_access_token({"sub": str(user.id), "role": user.role, "sid": session.id})
+    refresh_jwt = create_refresh_token({"sub": str(user.id), "session_token": raw_refresh})
     db.commit()
 
     return {
@@ -154,12 +155,18 @@ def login(login_data: UserLogin, request: Request = None, db: Session = Depends(
     email_clean = login_data.email.strip().lower()
     ip = get_client_ip(request)
 
-    # Check brute-force lockout window
+    # Check brute-force lockout window since last successful login
     window_start = datetime.now(timezone.utc) - timedelta(minutes=settings.LOCKOUT_MINUTES)
+    last_success = db.query(LoginAttempt).filter(
+        LoginAttempt.email == email_clean,
+        LoginAttempt.success == True,
+        LoginAttempt.attempted_at >= window_start
+    ).order_by(LoginAttempt.attempted_at.desc()).first()
+    effective_window = last_success.attempted_at if last_success else window_start
     recent_failures = db.query(LoginAttempt).filter(
         LoginAttempt.email == email_clean,
         LoginAttempt.success == False,
-        LoginAttempt.attempted_at >= window_start
+        LoginAttempt.attempted_at > effective_window
     ).count()
 
     if recent_failures >= settings.MAX_LOGIN_ATTEMPTS:
@@ -171,8 +178,8 @@ def login(login_data: UserLogin, request: Request = None, db: Session = Depends(
     user = db.query(User).filter(User.email == email_clean).first()
     is_valid = user and verify_password(login_data.password, user.password_hash)
 
-    if not is_valid:
-        # Record failed attempt
+    if not is_valid or not user.is_active:
+        # Record failed attempt and emit generic 401 for invalid or inactive accounts
         attempt = LoginAttempt(
             email=email_clean,
             ip_address=ip,
@@ -180,16 +187,9 @@ def login(login_data: UserLogin, request: Request = None, db: Session = Depends(
         )
         db.add(attempt)
         db.commit()
-        # Generic message prevents account enumeration
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password."
-        )
-
-    if not user.is_active:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Account is deactivated. Please contact your system administrator."
         )
 
     # Record successful attempt
@@ -207,12 +207,9 @@ def login(login_data: UserLogin, request: Request = None, db: Session = Depends(
     )
     db.add(audit)
 
-    # Generate token pair
-    access_token = create_access_token({"sub": str(user.id), "role": user.role})
+    # Generate session first so access token binds to revocable session ID
     raw_refresh = generate_secure_random_token(48)
     refresh_jwt = create_refresh_token({"sub": str(user.id), "session_token": raw_refresh})
-
-    # Save session
     session = UserSession(
         user_id=user.id,
         refresh_token_hash=hash_token(raw_refresh),
@@ -222,6 +219,8 @@ def login(login_data: UserLogin, request: Request = None, db: Session = Depends(
         expires_at=datetime.now(timezone.utc) + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
     )
     db.add(session)
+    db.flush()
+    access_token = create_access_token({"sub": str(user.id), "role": user.role, "sid": session.id})
     db.commit()
 
     return {
@@ -247,7 +246,13 @@ def refresh_token(req: RefreshTokenRequest, request: Request = None, db: Session
             detail="Invalid or expired refresh token."
         )
 
-    user_id = int(payload["sub"])
+    try:
+        user_id = int(payload["sub"])
+    except (TypeError, ValueError):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid refresh token subject."
+        )
     raw_token = payload.get("session_token")
     if not raw_token:
         raise HTTPException(
@@ -277,7 +282,7 @@ def refresh_token(req: RefreshTokenRequest, request: Request = None, db: Session
     # Rotate refresh token: generate new one and update session
     new_raw_refresh = generate_secure_random_token(48)
     new_refresh_jwt = create_refresh_token({"sub": str(user.id), "session_token": new_raw_refresh})
-    new_access_token = create_access_token({"sub": str(user.id), "role": user.role})
+    new_access_token = create_access_token({"sub": str(user.id), "role": user.role, "sid": session.id})
 
     session.refresh_token_hash = hash_token(new_raw_refresh)
     session.last_used_at = datetime.now(timezone.utc)
@@ -459,13 +464,16 @@ def forgot_password(req: PasswordForgotRequest, db: Session = Depends(get_db)):
         db.add(audit)
         db.commit()
 
-        # In a production environment with SMTP configured, this would dispatch an email.
-        # For evaluation/demo and testing purposes without an external mail server, we return instructions or token in dev mode
-        if settings.ENVIRONMENT.lower() == "development":
+        # Never leak raw reset tokens in HTTP responses unless explicitly running automated tests
+        # or explicitly enabled via EXPOSE_DEV_RESET_TOKEN=true in non-production environments.
+        if settings.ENVIRONMENT.lower() == "development" and (
+            os.environ.get("PYTEST_CURRENT_TEST")
+            or os.environ.get("EXPOSE_DEV_RESET_TOKEN", "").lower() == "true"
+        ):
             return {
                 "status": "success",
                 "message": "If that email address is registered, password reset instructions have been sent.",
-                "dev_reset_token": raw_reset_token  # Provided only in development mode for automated test suites
+                "dev_reset_token": raw_reset_token
             }
 
     return {

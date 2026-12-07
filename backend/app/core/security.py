@@ -108,10 +108,16 @@ def decode_token(token: str, expected_type: Optional[str] = None) -> Optional[Di
 def decode_access_token(token: str) -> Optional[Dict[str, Any]]:
     """Decodes access token, rejecting tokens that are not explicitly typed as access."""
     payload = decode_token(token, expected_type="access")
-    # Backwards compatibility: allow legacy tokens without explicit type during migration
+    # Backwards compatibility: allow legacy tokens without explicit type during migration,
+    # while still enforcing exp and sub claim requirements.
     if not payload:
         try:
-            legacy_payload = jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
+            legacy_payload = jwt.decode(
+                token,
+                settings.JWT_SECRET_KEY,
+                algorithms=[settings.JWT_ALGORITHM],
+                options={"require": ["exp", "sub"]},
+            )
             if legacy_payload.get("type") is None:
                 return legacy_payload
         except Exception:

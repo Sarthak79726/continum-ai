@@ -3,13 +3,19 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.database.session import get_db
-from app.core.dependencies import get_current_user, check_project_access
+from app.core.dependencies import get_current_user, check_project_access, is_demo_account
 from app.models.all_models import (
     Project, ProjectMembership, User, UserRole, AuditLog
 )
 from app.schemas.all_schemas import ProjectMemberAdd, ProjectMemberResponse
 
 router = APIRouter(tags=["Team & Access Management"])
+
+ASSIGNABLE_PROJECT_ROLES = {
+    UserRole.PROJECT_MANAGER.value,
+    UserRole.TEAM_MEMBER.value,
+    UserRole.INCOMING_MEMBER.value,
+}
 
 @router.get("/projects/{project_id}/members", response_model=List[ProjectMemberResponse])
 def get_project_members(
@@ -66,6 +72,19 @@ def add_project_member(
     if not user:
         raise HTTPException(status_code=404, detail=f"No user found with email '{member_in.email}'")
 
+    if is_demo_account(user) and not project.is_demo:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Shared demo accounts cannot be added to private user projects.",
+        )
+
+    requested_role = (member_in.role or UserRole.TEAM_MEMBER.value).strip().upper()
+    if requested_role not in ASSIGNABLE_PROJECT_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid project role '{requested_role}'. Allowed: {sorted(ASSIGNABLE_PROJECT_ROLES)}",
+        )
+
     existing = db.query(ProjectMembership).filter(
         ProjectMembership.project_id == project.id,
         ProjectMembership.user_id == user.id
@@ -76,7 +95,7 @@ def add_project_member(
     membership = ProjectMembership(
         project_id=project.id,
         user_id=user.id,
-        role=member_in.role.upper()
+        role=requested_role
     )
     db.add(membership)
 
@@ -84,7 +103,7 @@ def add_project_member(
         user_id=current_user.id,
         project_id=project.id,
         action="MEMBER_ADDED",
-        details=f"Added '{user.name}' ({user.email}) as {member_in.role} to '{project.name}'."
+        details=f"Added '{user.name}' ({user.email}) as {requested_role} to '{project.name}'."
     )
     db.add(audit)
     db.commit()
@@ -98,6 +117,57 @@ def add_project_member(
         email=user.email,
         role=membership.role,
         created_at=membership.created_at
+    )
+
+@router.put("/projects/{project_id}/members/{user_id}", response_model=ProjectMemberResponse)
+def update_project_member_role(
+    project_id: int,
+    user_id: int,
+    role: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    project = check_project_access(
+        project_id, current_user, db,
+        allowed_roles=[UserRole.ADMIN.value, UserRole.PROJECT_MANAGER.value]
+    )
+    if user_id == project.owner_id:
+        raise HTTPException(status_code=400, detail="Cannot change project owner's role via membership endpoint.")
+
+    requested_role = (role or "").strip().upper()
+    if requested_role not in ASSIGNABLE_PROJECT_ROLES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid project role '{requested_role}'. Allowed: {sorted(ASSIGNABLE_PROJECT_ROLES)}"
+        )
+
+    membership = db.query(ProjectMembership).filter(
+        ProjectMembership.project_id == project.id,
+        ProjectMembership.user_id == user_id
+    ).first()
+    if not membership or not membership.user:
+        raise HTTPException(status_code=404, detail="Membership record not found")
+
+    prev_role = membership.role
+    membership.role = requested_role
+    db.add(
+        AuditLog(
+            user_id=current_user.id,
+            project_id=project.id,
+            action="MEMBER_ROLE_UPDATED",
+            details=f"Updated '{membership.user.name}' role from {prev_role} to {requested_role}.",
+        )
+    )
+    db.commit()
+    db.refresh(membership)
+    return ProjectMemberResponse(
+        id=membership.id,
+        user_id=membership.user_id,
+        project_id=membership.project_id,
+        name=membership.user.name,
+        email=membership.user.email,
+        role=membership.role,
+        created_at=membership.created_at,
     )
 
 @router.delete("/projects/{project_id}/members/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -122,6 +192,14 @@ def remove_project_member(
     if not membership:
         raise HTTPException(status_code=404, detail="Membership record not found")
 
+    db.add(
+        AuditLog(
+            user_id=current_user.id,
+            project_id=project.id,
+            action="MEMBER_REMOVED",
+            details=f"Removed user ID {user_id} from '{project.name}'.",
+        )
+    )
     db.delete(membership)
     db.commit()
     return None

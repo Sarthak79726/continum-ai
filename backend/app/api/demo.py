@@ -1,10 +1,10 @@
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from typing import Dict, Any
 
 from app.database.session import get_db
 from app.core.dependencies import get_current_user
-from app.models.all_models import User
+from app.models.all_models import User, UserRole
 from app.services.sample_data.generator import load_sample_dataset, purge_sample_dataset
 
 router = APIRouter(prefix="/demo", tags=["Demonstration Dataset"])
@@ -20,6 +20,11 @@ def load_demo(
     Loads 4 realistic documents (.pdf, .txt, .csv, .docx),
     runs vector indexing in ChromaDB, and performs structured AI reconstruction.
     """
+    if current_user.role == UserRole.INCOMING_MEMBER.value:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Incoming members cannot load or purge demonstration datasets."
+        )
     proj = load_sample_dataset(db, current_user)
     return {
         "status": "success",
@@ -36,6 +41,11 @@ def purge_demo(
     """
     Removes the synthetic demonstration project and clears its vector index.
     """
+    if current_user.role == UserRole.INCOMING_MEMBER.value:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Incoming members cannot load or purge demonstration datasets."
+        )
     purge_sample_dataset(db, current_user)
     return {
         "status": "success",

@@ -212,7 +212,10 @@ def build_handover_content(
         "8_technical_architecture": {
             "title": "8. Technical Architecture & API Inventory",
             "components": overview_data.get("important_technical_components", []),
-            "stack_summary": "FastAPI, React TypeScript, SQLite/PostgreSQL, ChromaDB semantic vector index, JWT Auth.",
+            "stack_summary": (
+                f"{len(apis)} API endpoint(s), {len(schemas)} schema model(s), "
+                f"{len(commits)} commit(s), and {len(documents)} source document(s) analyzed in project evidence."
+            ) if (apis or schemas or commits or documents) else "No architecture stack evidence extracted yet.",
             "api_inventory": [{
                 "endpoint": f"{a.method} {a.endpoint_path}",
                 "status": a.implementation_status,

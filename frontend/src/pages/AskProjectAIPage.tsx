@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { useLocation } from 'react-router-dom';
 import {
   Sparkles,
   Send,
@@ -15,23 +16,25 @@ import {
   Layers,
   UserCheck
 } from 'lucide-react';
-import { projectApi, employeeApi, askAiApi } from '../services/api';
-import { Project, EmployeeProfile, AskAIResponse, AskCitation } from '../types';
+import { employeeApi, askAiApi } from '../services/api';
+import { useProject } from '../context/ProjectContext';
+import { EmployeeProfile, AskAIResponse, AskCitation } from '../types';
 
 interface ChatMessage {
   id: string;
   sender: 'user' | 'ai';
   text?: string;
   response?: AskAIResponse;
+  isError?: boolean;
   timestamp: string;
 }
 
 export const AskProjectAIPage: React.FC = () => {
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [selectedProjectId, setSelectedProjectId] = useState<number | null>(null);
+  const { projects, selectedProjectId, setSelectedProjectId } = useProject();
+  const location = useLocation();
   const [employees, setEmployees] = useState<EmployeeProfile[]>([]);
   const [selectedEmployeeId, setSelectedEmployeeId] = useState<number | ''>('');
-  const [roleScope, setRoleScope] = useState<string>('BACKEND');
+  const [roleScope, setRoleScope] = useState<string>('ALL');
 
   const [inputQuery, setInputQuery] = useState('');
   const [isAsking, setIsAsking] = useState(false);
@@ -50,23 +53,22 @@ export const AskProjectAIPage: React.FC = () => {
   ];
 
   useEffect(() => {
-    projectApi.list().then((projs) => {
-      setProjects(projs);
-      if (projs.length > 0) setSelectedProjectId(projs[0].id);
-    }).catch(console.error);
-  }, []);
-
-  useEffect(() => {
     if (!selectedProjectId) return;
+    const params = new URLSearchParams(location.search);
+    const paramEmpId = Number(params.get('employeeId'));
     setEmployees([]);
     setSelectedEmployeeId('');
     setMessages([]);
     employeeApi.listByProject(selectedProjectId).then((emps) => {
       setEmployees(emps);
-      const preferred = emps.find((e) => e.name.toLowerCase().includes('rahul')) || emps[0];
-      if (preferred) setSelectedEmployeeId(preferred.id);
+      if (paramEmpId && emps.some((e) => e.id === paramEmpId)) {
+        setSelectedEmployeeId(paramEmpId);
+      } else if (emps.length > 0) {
+        const departing = emps.find((e) => e.assigned_successor_id !== null) || emps[0];
+        setSelectedEmployeeId(departing.id);
+      }
     }).catch(console.error);
-  }, [selectedProjectId]);
+  }, [selectedProjectId, location.search]);
 
   useEffect(() => {
     chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -102,12 +104,13 @@ export const AskProjectAIPage: React.FC = () => {
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
       };
       setMessages((prev) => [...prev, aiMsg]);
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
       const errorMsg: ChatMessage = {
         id: Math.random().toString(),
         sender: 'ai',
-        text: 'Error contacting Project AI engine. Please verify the backend is running.',
+        isError: true,
+        text: err?.response?.data?.detail || 'Error contacting Project AI engine. Please verify backend availability and retry.',
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
       };
       setMessages((prev) => [...prev, errorMsg]);
@@ -133,7 +136,7 @@ export const AskProjectAIPage: React.FC = () => {
   };
 
   return (
-    <div className="flex flex-col h-[calc(100vh-6rem)]">
+    <div className="flex flex-col min-h-[540px] lg:h-[calc(100vh-7.5rem)]">
       {/* Header & Controls Bar */}
       <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 shrink-0 mb-4 shadow-xs">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
@@ -239,6 +242,15 @@ export const AskProjectAIPage: React.FC = () => {
                 <div className="max-w-2xl bg-teal-600 text-white rounded-2xl rounded-tr-xs px-4 py-3 shadow-md text-xs font-medium">
                   {msg.text}
                   <div className="text-[10px] text-teal-200 mt-1 text-right">{msg.timestamp}</div>
+                </div>
+              ) : msg.isError ? (
+                <div className="max-w-3xl w-full bg-rose-50 border border-rose-200 rounded-2xl rounded-tl-xs p-4 shadow-xs flex items-start gap-3">
+                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <div className="space-y-1">
+                    <div className="text-xs font-bold text-rose-800">Project AI Request Failed</div>
+                    <p className="text-xs text-rose-700">{msg.text}</p>
+                    <div className="text-[10px] text-rose-500">{msg.timestamp}</div>
+                  </div>
                 </div>
               ) : (
                 <div className="max-w-3xl w-full bg-slate-900 border border-slate-800 rounded-2xl rounded-tl-xs p-5 shadow-xs space-y-4">
