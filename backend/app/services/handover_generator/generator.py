@@ -1,11 +1,12 @@
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 from sqlalchemy.orm import Session
 from datetime import datetime, timezone
 
 from app.models.all_models import (
     Project, HandoverReport, Task, Decision, Risk, Dependency,
     ExtractedKnowledge, Evidence, Document, User,
-    EmployeeProfile, APIEndpointRecord, DatabaseSchemaRecord,
+    EmployeeProfile, CommitRecord, PullRequestRecord,
+    APIEndpointRecord, DatabaseSchemaRecord,
     BugDebtItem, BlockerItem, KnowledgeGapItem, ContinuationActionItem
 )
 
@@ -13,11 +14,13 @@ def build_handover_content(
     db: Session,
     project: Project,
     view_mode: str = "incoming_member_view",
-    creator_name: str = "Lead Engineer"
+    creator_name: str = "Lead Engineer",
+    departing_employee_id: Optional[int] = None,
+    successor_employee_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Constructs the 14-section comprehensive handover report content
-    from extracted and verified project state.
+    from extracted and verified project state, strictly scoped to departing_employee_id when supplied.
     """
     tasks = db.query(Task).filter(Task.project_id == project.id).all()
     completed_tasks = [t for t in tasks if t.status == "completed"]
@@ -50,17 +53,67 @@ def build_handover_content(
     ).first()
     unresolved_questions = questions_entry.structured_content if questions_entry else []
 
-    # Query employee profile data if available
+    # Query employee profile data strictly scoped when departing_employee_id is provided
     employees = db.query(EmployeeProfile).filter(EmployeeProfile.project_id == project.id).all()
-    apis = db.query(APIEndpointRecord).filter(APIEndpointRecord.project_id == project.id).all()
-    schemas = db.query(DatabaseSchemaRecord).filter(DatabaseSchemaRecord.project_id == project.id).all()
-    bugs = db.query(BugDebtItem).filter(BugDebtItem.project_id == project.id).all()
-    blockers = db.query(BlockerItem).filter(BlockerItem.project_id == project.id).all()
-    knowledge_gaps = db.query(KnowledgeGapItem).filter(KnowledgeGapItem.project_id == project.id).all()
-    action_items = db.query(ContinuationActionItem).filter(ContinuationActionItem.project_id == project.id).all()
+    departing_emp = (
+        db.query(EmployeeProfile)
+        .filter(EmployeeProfile.id == departing_employee_id, EmployeeProfile.project_id == project.id)
+        .first()
+        if departing_employee_id
+        else None
+    )
+    successor_emp = (
+        db.query(EmployeeProfile)
+        .filter(EmployeeProfile.id == successor_employee_id, EmployeeProfile.project_id == project.id)
+        .first()
+        if successor_employee_id
+        else (
+            db.query(EmployeeProfile).filter(EmployeeProfile.id == departing_emp.assigned_successor_id).first()
+            if (departing_emp and departing_emp.assigned_successor_id)
+            else None
+        )
+    )
 
-    # Team roles from DB or neutral owner fallback
-    if employees:
+    def _scope_emp(model_cls, col_name: str = "employee_id"):
+        q = db.query(model_cls).filter(model_cls.project_id == project.id)
+        if departing_emp:
+            q = q.filter(getattr(model_cls, col_name) == departing_emp.id)
+        return q.all()
+
+    apis = _scope_emp(APIEndpointRecord)
+    schemas = _scope_emp(DatabaseSchemaRecord)
+    bugs = _scope_emp(BugDebtItem)
+    blockers = _scope_emp(BlockerItem)
+    knowledge_gaps = _scope_emp(KnowledgeGapItem)
+    commits = _scope_emp(CommitRecord)
+    prs = _scope_emp(PullRequestRecord)
+    action_items = _scope_emp(ContinuationActionItem, col_name="departing_employee_id")
+
+    # Team roles explicitly identifying departing vs successor direction
+    if departing_emp:
+        team_roles = [
+            {
+                "role": f"Departing Contributor ({departing_emp.role_title})",
+                "name": departing_emp.name,
+                "responsibility": (
+                    ", ".join(departing_emp.responsibilities)
+                    if isinstance(departing_emp.responsibilities, list) and departing_emp.responsibilities
+                    else (departing_emp.contribution_summary or departing_emp.role_title)
+                ),
+            }
+        ]
+        if successor_emp:
+            team_roles.append({
+                "role": f"Designated Successor ({successor_emp.role_title})",
+                "name": successor_emp.name,
+                "responsibility": f"Receiving handover from {departing_emp.name}",
+            })
+        team_roles.append({
+            "role": "Project Owner",
+            "name": project.owner.name if project.owner else "Project Owner",
+            "responsibility": "Handover governance & approval sign-off",
+        })
+    elif employees:
         team_roles = [
             {"role": emp.role_title, "name": emp.name, "responsibility": ", ".join(emp.responsibilities) if isinstance(emp.responsibilities, list) else str(emp.responsibilities)}
             for emp in employees
@@ -76,11 +129,36 @@ def build_handover_content(
             {"role": "Project Owner", "name": project.owner.name if project.owner else "Project Owner", "responsibility": "Project oversight, contributor assignment, and handover sign-off"}
         ]
 
+    completed_work_items = [{
+        "title": t.title,
+        "description": t.description,
+        "owner": t.owner,
+        "source": t.source_reference
+    } for t in completed_tasks]
+    if departing_emp and commits:
+        for c in commits[:15]:
+            completed_work_items.append({
+                "title": f"Commit {c.commit_hash[:8]}: {c.message.splitlines()[0][:140]}",
+                "description": c.message[:300],
+                "owner": departing_emp.name,
+                "source": c.source_url or f"Branch {c.branch}",
+            })
+
     # Format 14 Sections
     sections = {
         "metadata": {
             "project_name": project.name,
-            "report_title": f"Knowledge Handover & Continuity Dossier — {project.name}",
+            "report_title": (
+                f"Knowledge Handover — {departing_emp.name} → {successor_emp.name if successor_emp else 'Successor'} ({project.name})"
+                if departing_emp
+                else f"Knowledge Handover & Continuity Dossier — {project.name}"
+            ),
+            "departing_employee_id": departing_emp.id if departing_emp else None,
+            "departing_employee_name": departing_emp.name if departing_emp else None,
+            "successor_employee_id": successor_emp.id if successor_emp else None,
+            "successor_employee_name": successor_emp.name if successor_emp else None,
+            "commits_included": len(commits),
+            "prs_included": len(prs),
             "generated_at": datetime.now(timezone.utc).strftime("%B %d, %Y %H:%M UTC"),
             "view_mode": view_mode,
             "created_by": creator_name,
@@ -101,12 +179,7 @@ def build_handover_content(
         },
         "4_completed_work": {
             "title": "4. Completed Work & Verified Milestones",
-            "items": [{
-                "title": t.title,
-                "description": t.description,
-                "owner": t.owner,
-                "source": t.source_reference
-            } for t in completed_tasks]
+            "items": completed_work_items
         },
         "5_ongoing_work": {
             "title": "5. Ongoing Work & Current Sprints",

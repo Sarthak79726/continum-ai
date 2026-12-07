@@ -5,17 +5,20 @@ import re
 from sqlalchemy.orm import Session
 
 from app.models.all_models import (
-    EmployeeProfile, CommitRecord, PullRequestRecord,
+    EmployeeProfile, EmployeeHandover, CommitRecord, PullRequestRecord,
     APIEndpointRecord, DatabaseSchemaRecord, BugDebtItem,
     BlockerItem, KnowledgeGapItem, WorkTimelineEvent,
     ContinuationActionItem, ConflictItem, Task, Decision,
     Dependency, Risk, DocumentChunk, HandoverReport, HandoverLifecycleStatus,
-    BugClassification, PriorityLevel, VerificationStatus, Project,
-    SourceConnection
+    ReportStatus, BugClassification, PriorityLevel, VerificationStatus, Project,
+    SourceConnection, User, UserRole, ProjectMembership, Review
 )
 from app.schemas.all_schemas import (
     EmployeePassportResponse,
     EmployeeProfileResponse,
+    EmployeeHandoverResponse,
+    HandoverResponse,
+    ReviewResponse,
     normalize_foreign_keys,
 )
 from app.services.sources.github_service import _infer_modules_from_files
@@ -92,10 +95,10 @@ class EmployeePassportService:
                 # Reconstruct strictly from real database records attributed to this employee/project
                 self._reconstruct_from_project_artifacts(employee, db)
 
-            # Advance lifecycle status ONLY after reconstruction succeeds and never regress later stages
+            # Advance lifecycle status ONLY from un-initiated reconstruction states;
+            # NEVER overwrite explicit HANDOVER_INITIATED, APPROVED, ACKNOWLEDGED, or COMPLETED states.
             advancing_from = {
                 HandoverLifecycleStatus.ACTIVE.value,
-                HandoverLifecycleStatus.HANDOVER_INITIATED.value,
                 HandoverLifecycleStatus.ANALYSING.value,
             }
             if original_status in advancing_from:
@@ -438,81 +441,160 @@ class EmployeePassportService:
                 evidence="requirements.txt / package manifest",
             ))
 
-        # 9. Grounded Continuation Action Plan
-        if db.query(ContinuationActionItem).filter(
+        # 9. Personalized Grounded Continuation Action Plan (idempotent enrichment per category)
+        existing_actions = db.query(ContinuationActionItem).filter(
             ContinuationActionItem.project_id == project_id,
             ContinuationActionItem.departing_employee_id == employee.id,
-        ).count() == 0:
-            docs_in_tree = [p for p in tree_paths if p.lower().endswith(".md")][:3]
+        ).all()
+        existing_titles = {a.title for a in existing_actions if a.title}
+        for act in existing_actions:
+            if employee.assigned_successor_id and act.successor_id != employee.assigned_successor_id:
+                act.successor_id = employee.assigned_successor_id
+
+        def _add_action_if_missing(
+            phase: str,
+            title: str,
+            description: str,
+            priority: str,
+            relevant_files: Optional[List[str]] = None,
+            evidence_snippet: Optional[str] = None,
+        ) -> None:
+            clean_title = title[:255]
+            if clean_title in existing_titles:
+                return
+            existing_titles.add(clean_title)
             db.add(ContinuationActionItem(
                 project_id=project_id,
                 departing_employee_id=employee.id,
                 successor_id=employee.assigned_successor_id,
-                phase="DAY_1",
-                title=f"Audit {employee.name}'s core repository modules and runtime setup",
-                description=(
-                    f"Review {len(emp_commits)} synced commits by {employee.name} and verify environment setup"
-                    + (f" via {', '.join(docs_in_tree)}." if docs_in_tree else ".")
-                ),
-                priority="high",
+                phase=phase,
+                title=clean_title,
+                description=description,
+                priority=priority,
                 is_completed=False,
-                relevant_files=touched_files[:6] or docs_in_tree,
-                evidence_snippet=f"{len(emp_commits)} commits in repository history",
+                relevant_files=relevant_files or [],
+                evidence_snippet=evidence_snippet,
             ))
-            for t in emp_tasks:
-                if (t.status or "").lower() != "completed":
-                    db.add(ContinuationActionItem(
-                        project_id=project_id,
-                        departing_employee_id=employee.id,
-                        successor_id=employee.assigned_successor_id,
-                        phase="DAY_2_3" if (t.priority or "").lower() in ("critical", "high") else "WEEK_1",
-                        title=f"Continue: {t.title}",
-                        description=t.description or f"Assigned to {employee.name} (status: {t.status}).",
-                        priority=(t.priority or "medium").lower() if (t.priority or "").lower() in ("critical", "high", "medium") else "medium",
-                        is_completed=False,
-                        relevant_files=[],
-                        evidence_snippet=t.source_reference or "Project task board",
-                    ))
-            for pr in emp_prs:
-                if not pr.is_merged:
-                    db.add(ContinuationActionItem(
-                        project_id=project_id,
-                        departing_employee_id=employee.id,
-                        successor_id=employee.assigned_successor_id,
-                        phase="DAY_2_3",
-                        title=f"Review and merge open PR #{pr.pr_number}: {pr.title[:140]}",
-                        description=pr.review_notes or pr.description or f"Open PR from {pr.source_branch} to {pr.target_branch}.",
-                        priority="high",
-                        is_completed=False,
-                        relevant_files=[],
-                        evidence_snippet=f"Pull Request #{pr.pr_number}",
-                    ))
-            if touched_files:
-                db.add(ContinuationActionItem(
-                    project_id=project_id,
-                    departing_employee_id=employee.id,
-                    successor_id=employee.assigned_successor_id,
-                    phase="WEEK_1",
-                    title=f"Walk through modified files owned by {employee.name}",
-                    description=f"Inspect implementation details and edge cases in: {', '.join(touched_files[:5])}.",
-                    priority="medium",
-                    is_completed=False,
-                    relevant_files=touched_files[:5],
-                    evidence_snippet="Git commit diff history",
-                ))
-            for risk in project_risks[:1]:
-                db.add(ContinuationActionItem(
-                    project_id=project_id,
-                    departing_employee_id=employee.id,
-                    successor_id=employee.assigned_successor_id,
-                    phase="DAY_30",
-                    title=f"Mitigate project risk: {risk.title}",
-                    description=risk.suggested_resolution or risk.description,
-                    priority="medium",
-                    is_completed=False,
+
+        docs_in_tree = [p for p in tree_paths if p.lower().endswith(".md")][:3]
+        resp_list = employee.responsibilities if isinstance(employee.responsibilities, list) else []
+        modules_label = ", ".join(resp_list[:5]) if resp_list else (employee.role_title or "Assigned Modules")
+        _add_action_if_missing(
+            phase="DAY_1",
+            title=f"Audit {employee.name}'s responsibilities ({modules_label[:120]})",
+            description=(
+                f"Review {len(emp_commits)} imported commits by {employee.name} covering {modules_label}"
+                + (f"; inspect documentation ({', '.join(docs_in_tree)})." if docs_in_tree else ".")
+            ),
+            priority="high",
+            relevant_files=touched_files[:6] or docs_in_tree,
+            evidence_snippet=f"{len(emp_commits)} commits in repository history; areas: {modules_label}",
+        )
+
+        # Every unresolved Bug/Tech Debt item belonging to departing employee creates an onboarding task
+        emp_bugs = db.query(BugDebtItem).filter(
+            BugDebtItem.project_id == project_id,
+            BugDebtItem.employee_id == employee.id,
+            BugDebtItem.classification != BugClassification.RESOLVED.value,
+        ).all()
+        for bug in emp_bugs[:8]:
+            _add_action_if_missing(
+                phase="DAY_2_3",
+                title=f"Investigate [{bug.issue_code}]: {bug.title[:180]}",
+                description=(bug.recommended_next_action or bug.description or "")[:800],
+                priority="high" if (bug.severity or "").lower() in ("critical", "high") else "medium",
+                relevant_files=[bug.file_path] if bug.file_path else [],
+                evidence_snippet=bug.evidence_snippet or f"{bug.issue_code} ({bug.affected_module})",
+            )
+
+        # Active blockers belonging to departing employee
+        emp_blockers = db.query(BlockerItem).filter(
+            BlockerItem.project_id == project_id,
+            BlockerItem.employee_id == employee.id,
+            BlockerItem.status == "active",
+        ).all()
+        for blk in emp_blockers[:5]:
+            _add_action_if_missing(
+                phase="DAY_2_3",
+                title=f"Resolve blocker: {blk.title[:190]}",
+                description=blk.required_assistance or blk.description,
+                priority="critical",
+                relevant_files=[],
+                evidence_snippet=blk.external_dependency or "Active handover blocker",
+            )
+
+        for t in emp_tasks:
+            if (t.status or "").lower() != "completed":
+                _add_action_if_missing(
+                    phase="DAY_2_3" if (t.priority or "").lower() in ("critical", "high") else "WEEK_1",
+                    title=f"Continue task: {t.title[:200]}",
+                    description=t.description or f"Assigned to {employee.name} (status: {t.status}).",
+                    priority=(t.priority or "medium").lower() if (t.priority or "").lower() in ("critical", "high", "medium") else "medium",
                     relevant_files=[],
-                    evidence_snippet=risk.source_reference or "Project risk register",
-                ))
+                    evidence_snippet=t.source_reference or "Project task board",
+                )
+
+        for pr in emp_prs:
+            if not pr.is_merged:
+                _add_action_if_missing(
+                    phase="DAY_2_3",
+                    title=f"Review and merge open PR #{pr.pr_number}: {pr.title[:140]}",
+                    description=pr.review_notes or pr.description or f"Open PR from {pr.source_branch} to {pr.target_branch}.",
+                    priority="high",
+                    relevant_files=[],
+                    evidence_snippet=f"Pull Request #{pr.pr_number}",
+                )
+
+        # Owned API endpoints belonging to departing employee
+        emp_apis = db.query(APIEndpointRecord).filter(
+            APIEndpointRecord.project_id == project_id,
+            APIEndpointRecord.employee_id == employee.id,
+        ).all()
+        if emp_apis:
+            ep_summary = ", ".join(f"{a.method} {a.endpoint_path}" for a in emp_apis[:5])
+            _add_action_if_missing(
+                phase="WEEK_1",
+                title=f"Verify {employee.name}'s API endpoints ({len(emp_apis)})",
+                description=f"Test and review request/auth behavior for: {ep_summary}.",
+                priority="medium",
+                relevant_files=list(dict.fromkeys([a.backend_module for a in emp_apis if a.backend_module]))[:5],
+                evidence_snippet=emp_apis[0].source_reference or ep_summary,
+            )
+
+        # Knowledge gaps belonging to departing employee
+        emp_gaps = db.query(KnowledgeGapItem).filter(
+            KnowledgeGapItem.project_id == project_id,
+            KnowledgeGapItem.employee_id == employee.id,
+        ).all()
+        for gap in emp_gaps[:5]:
+            _add_action_if_missing(
+                phase="WEEK_1",
+                title=f"Close knowledge gap: {gap.title[:180]}",
+                description=gap.description,
+                priority="high" if (gap.severity or "").lower() == "high" else "medium",
+                relevant_files=touched_files[:4],
+                evidence_snippet=f"Knowledge Gap ({gap.affected_component or gap.category})",
+            )
+
+        if touched_files:
+            _add_action_if_missing(
+                phase="WEEK_1",
+                title=f"Walk through modified files owned by {employee.name}",
+                description=f"Inspect implementation details and edge cases in: {', '.join(touched_files[:6])}.",
+                priority="medium",
+                relevant_files=touched_files[:6],
+                evidence_snippet="Git commit diff history",
+            )
+
+        for risk in project_risks[:1]:
+            _add_action_if_missing(
+                phase="DAY_30",
+                title=f"Mitigate project risk: {risk.title}",
+                description=risk.suggested_resolution or risk.description,
+                priority="medium",
+                relevant_files=[],
+                evidence_snippet=risk.source_reference or "Project risk register",
+            )
 
     def get_full_passport(self, employee_id: int, db: Session) -> Dict[str, Any]:
         """Compile complete passport response for an employee."""
@@ -599,8 +681,217 @@ class EmployeePassportService:
             "continuation_plan": actions
         }
 
-    def initiate_handover(self, project_id: int, departing_id: int, successor_id: Optional[int], notes: Optional[str], db: Session) -> Dict[str, Any]:
-        """Manager initiates handover for an employee within the same project."""
+    def _serialize_handover(self, handover: EmployeeHandover, db: Session) -> Dict[str, Any]:
+        """Serializes an explicit directional EmployeeHandover with departing/successor metadata."""
+        departing = db.query(EmployeeProfile).filter(EmployeeProfile.id == handover.departing_employee_id).first()
+        successor = (
+            db.query(EmployeeProfile).filter(EmployeeProfile.id == handover.successor_employee_id).first()
+            if handover.successor_employee_id
+            else None
+        )
+        commits_count = db.query(CommitRecord).filter(
+            CommitRecord.project_id == handover.project_id,
+            CommitRecord.employee_id == handover.departing_employee_id,
+        ).count()
+        bugs_count = db.query(BugDebtItem).filter(
+            BugDebtItem.project_id == handover.project_id,
+            BugDebtItem.employee_id == handover.departing_employee_id,
+        ).count()
+        gaps_count = db.query(KnowledgeGapItem).filter(
+            KnowledgeGapItem.project_id == handover.project_id,
+            KnowledgeGapItem.employee_id == handover.departing_employee_id,
+        ).count()
+
+        return EmployeeHandoverResponse(
+            id=handover.id,
+            project_id=handover.project_id,
+            departing_employee_id=handover.departing_employee_id,
+            successor_employee_id=handover.successor_employee_id,
+            departing_employee_name=departing.name if departing else f"Employee #{handover.departing_employee_id}",
+            departing_role_title=departing.role_title if departing else None,
+            successor_employee_name=successor.name if successor else None,
+            successor_role_title=successor.role_title if successor else None,
+            status=handover.status,
+            initiation_notes=handover.initiation_notes,
+            evidence_reviewed_at=handover.evidence_reviewed_at,
+            acknowledged_at=handover.acknowledged_at,
+            acknowledged_by_name=handover.acknowledged_by_name,
+            acknowledgement_comments=handover.acknowledgement_comments,
+            completed_at=handover.completed_at,
+            created_at=handover.created_at,
+            updated_at=handover.updated_at,
+            commits_count=commits_count,
+            bugs_count=bugs_count,
+            knowledge_gaps_count=gaps_count,
+        ).model_dump()
+
+    def _ensure_legacy_handovers_synced(self, project_id: int, db: Session) -> None:
+        """
+        Backfills explicit EmployeeHandover rows for any existing EmployeeProfile that already
+        had assigned_successor_id set before the employee_handovers table was added.
+        Never promotes profiles whose handover_status is merely EVIDENCE_REVIEW with no successor.
+        """
+        legacy_departing = (
+            db.query(EmployeeProfile)
+            .filter(
+                EmployeeProfile.project_id == project_id,
+                EmployeeProfile.assigned_successor_id.isnot(None),
+            )
+            .all()
+        )
+        created_any = False
+        for emp in legacy_departing:
+            if emp.assigned_successor_id == emp.id:
+                continue
+            existing = (
+                db.query(EmployeeHandover)
+                .filter(
+                    EmployeeHandover.project_id == project_id,
+                    EmployeeHandover.departing_employee_id == emp.id,
+                    EmployeeHandover.successor_employee_id == emp.assigned_successor_id,
+                )
+                .first()
+            )
+            if not existing:
+                ack_event = (
+                    db.query(WorkTimelineEvent)
+                    .filter(
+                        WorkTimelineEvent.project_id == project_id,
+                        WorkTimelineEvent.employee_id == emp.id,
+                        WorkTimelineEvent.event_type == "handover_acknowledged",
+                    )
+                    .order_by(WorkTimelineEvent.id.desc())
+                    .first()
+                )
+                succ = db.query(EmployeeProfile).filter(EmployeeProfile.id == emp.assigned_successor_id).first()
+                is_ack_state = emp.handover_status in (
+                    HandoverLifecycleStatus.ACKNOWLEDGED.value,
+                    HandoverLifecycleStatus.COMPLETED.value,
+                )
+                effective_status = (
+                    emp.handover_status
+                    if emp.handover_status != HandoverLifecycleStatus.EVIDENCE_REVIEW.value
+                    else HandoverLifecycleStatus.HANDOVER_INITIATED.value
+                )
+                handover = EmployeeHandover(
+                    project_id=project_id,
+                    departing_employee_id=emp.id,
+                    successor_employee_id=emp.assigned_successor_id,
+                    status=effective_status,
+                    initiation_notes="Migrated from existing handover assignment.",
+                    evidence_reviewed_at=datetime.now(timezone.utc),
+                    acknowledged_at=(ack_event.created_at if ack_event else (datetime.now(timezone.utc) if is_ack_state else None)),
+                    acknowledged_by_name=(succ.name if (is_ack_state and succ) else None),
+                    acknowledgement_comments=(ack_event.description if ack_event else None),
+                    completed_at=(datetime.now(timezone.utc) if emp.handover_status == HandoverLifecycleStatus.COMPLETED.value else None),
+                )
+                db.add(handover)
+                created_any = True
+        if created_any:
+            db.commit()
+
+    def list_project_handovers(self, project_id: int, db: Session) -> List[Dict[str, Any]]:
+        """List explicit directional handovers for a project, ordered newest first."""
+        self._ensure_legacy_handovers_synced(project_id, db)
+        handovers = (
+            db.query(EmployeeHandover)
+            .filter(EmployeeHandover.project_id == project_id)
+            .order_by(EmployeeHandover.updated_at.desc(), EmployeeHandover.id.desc())
+            .all()
+        )
+        return [self._serialize_handover(h, db) for h in handovers]
+
+    def get_incoming_workspace(
+        self,
+        project_id: int,
+        db: Session,
+        handover_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """
+        Builds the Incoming Workspace strictly from the departing employee's reconstructed
+        knowledge for the selected directional handover (never the successor's commits/profile).
+        """
+        self._ensure_legacy_handovers_synced(project_id, db)
+
+        query = db.query(EmployeeHandover).filter(EmployeeHandover.project_id == project_id)
+        if handover_id is not None:
+            handover = query.filter(EmployeeHandover.id == handover_id).first()
+            if not handover:
+                raise ValueError("Handover record not found in this project.")
+        else:
+            handover = query.order_by(EmployeeHandover.updated_at.desc(), EmployeeHandover.id.desc()).first()
+
+        if not handover:
+            return {
+                "handover": None,
+                "passport": None,
+                "approved_reports": [],
+            }
+
+        # Strictly compile the DEPARTING employee's knowledge passport
+        passport = self.get_full_passport(handover.departing_employee_id, db)
+
+        # Scope approved formal handover reports to departing employee (or general project reports)
+        project = db.query(Project).filter(Project.id == project_id).first()
+        reports = (
+            db.query(HandoverReport)
+            .filter(
+                HandoverReport.project_id == project_id,
+                HandoverReport.status == ReportStatus.APPROVED.value,
+                (HandoverReport.departing_employee_id == handover.departing_employee_id)
+                | (HandoverReport.departing_employee_id.is_(None)),
+            )
+            .order_by(HandoverReport.version.desc())
+            .all()
+        )
+        approved_reports = [
+            HandoverResponse(
+                id=r.id,
+                project_id=r.project_id,
+                project_name=project.name if project else None,
+                created_by=r.created_by,
+                creator_name=r.creator.name if r.creator else "Unknown",
+                title=r.title,
+                report_content=r.report_content,
+                status=r.status,
+                version=r.version,
+                view_mode=r.view_mode,
+                created_at=r.created_at,
+                updated_at=r.updated_at,
+                departing_employee_id=r.departing_employee_id,
+                successor_id=r.successor_id,
+                reviews=[
+                    ReviewResponse(
+                        id=rev.id,
+                        report_id=rev.report_id,
+                        reviewer_id=rev.reviewer_id,
+                        reviewer_name=rev.reviewer.name if rev.reviewer else "Unknown",
+                        action=rev.action,
+                        comments=rev.comments,
+                        created_at=rev.created_at,
+                    )
+                    for rev in r.reviews
+                ],
+            ).model_dump()
+            for r in reports
+        ]
+
+        return {
+            "handover": self._serialize_handover(handover, db),
+            "passport": passport,
+            "approved_reports": approved_reports,
+        }
+
+    def initiate_handover(
+        self,
+        project_id: int,
+        departing_id: int,
+        successor_id: Optional[int],
+        notes: Optional[str],
+        db: Session,
+        initiated_by_user_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Manager initiates explicit directional handover from departing_id -> successor_id."""
         emp = db.query(EmployeeProfile).filter(
             EmployeeProfile.id == departing_id,
             EmployeeProfile.project_id == project_id,
@@ -619,48 +910,207 @@ class EmployeePassportService:
                 raise ValueError("Departing employee and successor must be different profiles")
             emp.assigned_successor_id = successor_id
 
+        now_dt = datetime.now(timezone.utc)
         emp.handover_status = HandoverLifecycleStatus.HANDOVER_INITIATED.value
-        emp.handover_initiation_date = datetime.now(timezone.utc).isoformat()
+        emp.handover_initiation_date = now_dt.isoformat()
 
-        # Timeline event
+        # Upsert explicit directional EmployeeHandover record (never swapping departing/successor)
+        handover = (
+            db.query(EmployeeHandover)
+            .filter(
+                EmployeeHandover.project_id == project_id,
+                EmployeeHandover.departing_employee_id == departing_id,
+                EmployeeHandover.successor_employee_id == successor_id,
+                EmployeeHandover.status != HandoverLifecycleStatus.COMPLETED.value,
+            )
+            .first()
+        )
+        if not handover:
+            handover = EmployeeHandover(
+                project_id=project_id,
+                departing_employee_id=departing_id,
+                successor_employee_id=successor_id,
+                initiated_by_user_id=initiated_by_user_id,
+                status=HandoverLifecycleStatus.HANDOVER_INITIATED.value,
+                initiation_notes=notes,
+                evidence_reviewed_at=now_dt,
+            )
+            db.add(handover)
+        else:
+            handover.initiation_notes = notes or handover.initiation_notes
+            handover.evidence_reviewed_at = now_dt
+            if handover.status in (
+                HandoverLifecycleStatus.ACTIVE.value,
+                HandoverLifecycleStatus.ANALYSING.value,
+                HandoverLifecycleStatus.EVIDENCE_REVIEW.value,
+            ):
+                handover.status = HandoverLifecycleStatus.HANDOVER_INITIATED.value
+
+        # Timeline event on departing employee
         event = WorkTimelineEvent(
             project_id=project_id,
             employee_id=departing_id,
-            timestamp=datetime.now(timezone.utc).isoformat(),
+            timestamp=now_dt.isoformat(),
             event_type="handover_initiated",
             title="Handover Initiated by Management",
             description=notes or "Official transition handover process initiated.",
             source_reference="Management Governance Action",
-            verification_status=VerificationStatus.VERIFIED.value
+            verification_status=VerificationStatus.VERIFIED.value,
         )
         db.add(event)
+        db.flush()
+
+        # Reconstruct departing employee's passport (preserving HANDOVER_INITIATED state and enriching onboarding plan)
+        passport_payload = self.reconstruct_employee_knowledge(departing_id, db)
+        handover.evidence_reviewed_at = datetime.now(timezone.utc)
         db.commit()
+        db.refresh(handover)
 
-        # Run automatic knowledge reconstruction
-        return self.reconstruct_employee_knowledge(departing_id, db)
+        passport_payload["handover"] = self._serialize_handover(handover, db)
+        return passport_payload
 
-    def acknowledge_handover(self, employee_id: int, comments: Optional[str], db: Session) -> Dict[str, Any]:
-        """Successor acknowledges receipt of handover."""
+    def acknowledge_handover(
+        self,
+        employee_id: int,
+        comments: Optional[str],
+        db: Session,
+        handover_id: Optional[int] = None,
+        actor_user: Optional[User] = None,
+    ) -> Dict[str, Any]:
+        """Authorized successor or manager explicitly acknowledges receipt of handover."""
         emp = db.query(EmployeeProfile).filter(EmployeeProfile.id == employee_id).first()
         if not emp:
             raise ValueError("Employee not found")
+
+        handover = None
+        if handover_id is not None:
+            handover = (
+                db.query(EmployeeHandover)
+                .filter(
+                    EmployeeHandover.id == handover_id,
+                    EmployeeHandover.project_id == emp.project_id,
+                )
+                .first()
+            )
+            if not handover:
+                raise ValueError("Specified handover record not found in this project")
+            if handover.departing_employee_id != employee_id:
+                raise ValueError("Handover does not belong to the specified departing employee")
+        else:
+            self._ensure_legacy_handovers_synced(emp.project_id, db)
+            handover = (
+                db.query(EmployeeHandover)
+                .filter(
+                    EmployeeHandover.project_id == emp.project_id,
+                    EmployeeHandover.departing_employee_id == employee_id,
+                )
+                .order_by(EmployeeHandover.updated_at.desc(), EmployeeHandover.id.desc())
+                .first()
+            )
+
+        if not handover and emp.handover_status == HandoverLifecycleStatus.ACTIVE.value and not emp.assigned_successor_id:
+            raise ValueError("Cannot acknowledge handover before handover has been initiated")
+
+        # Verify explicit authorization when an actor user is present
+        if actor_user is not None:
+            project = db.query(Project).filter(Project.id == emp.project_id).first()
+            is_privileged = bool(
+                actor_user.role in (UserRole.ADMIN.value, UserRole.PROJECT_MANAGER.value)
+                or (project and project.owner_id == actor_user.id)
+            )
+            if not is_privileged:
+                membership = db.query(ProjectMembership).filter(
+                    ProjectMembership.project_id == emp.project_id,
+                    ProjectMembership.user_id == actor_user.id,
+                ).first()
+                eff_role = (membership.role if membership else actor_user.role)
+                succ_id = handover.successor_employee_id if handover else emp.assigned_successor_id
+                succ = db.query(EmployeeProfile).filter(EmployeeProfile.id == succ_id).first() if succ_id else None
+                is_designated_successor = bool(succ and succ.user_id == actor_user.id)
+                is_authorized_incoming = eff_role in (UserRole.PROJECT_MANAGER.value, UserRole.INCOMING_MEMBER.value)
+                if not is_designated_successor and not is_authorized_incoming:
+                    raise PermissionError("Only the designated successor or project manager can acknowledge this handover.")
+
+        now_dt = datetime.now(timezone.utc)
+        ack_name = actor_user.name if actor_user else "Authorized Successor"
+        if handover:
+            handover.status = HandoverLifecycleStatus.ACKNOWLEDGED.value
+            handover.acknowledged_at = now_dt
+            handover.acknowledged_by_user_id = actor_user.id if actor_user else None
+            handover.acknowledged_by_name = ack_name
+            handover.acknowledgement_comments = comments
 
         emp.handover_status = HandoverLifecycleStatus.ACKNOWLEDGED.value
 
         event = WorkTimelineEvent(
             project_id=emp.project_id,
             employee_id=employee_id,
-            timestamp=datetime.now(timezone.utc).isoformat(),
+            timestamp=now_dt.isoformat(),
             event_type="handover_acknowledged",
             title="Handover Acknowledged by Successor",
             description=comments or "Incoming developer confirmed receipt of handover dossier and continuation checklist.",
             source_reference="Successor Portal Sign-off",
-            verification_status=VerificationStatus.VERIFIED.value
+            verification_status=VerificationStatus.VERIFIED.value,
         )
         db.add(event)
         db.commit()
 
-        return {"status": "success", "handover_status": emp.handover_status, "acknowledged_at": datetime.now(timezone.utc).isoformat()}
+        return {
+            "status": "success",
+            "handover_status": emp.handover_status,
+            "acknowledged_at": now_dt.isoformat(),
+            "acknowledged_by": ack_name,
+            "handover_id": handover.id if handover else None,
+        }
+
+    def complete_handover(
+        self,
+        handover_id: int,
+        project_id: int,
+        comments: Optional[str],
+        db: Session,
+        actor_user: Optional[User] = None,
+    ) -> Dict[str, Any]:
+        """Explicitly finalizes an acknowledged handover as COMPLETED."""
+        handover = (
+            db.query(EmployeeHandover)
+            .filter(
+                EmployeeHandover.id == handover_id,
+                EmployeeHandover.project_id == project_id,
+            )
+            .first()
+        )
+        if not handover:
+            raise ValueError("Handover not found in this project")
+        if handover.status not in (
+            HandoverLifecycleStatus.ACKNOWLEDGED.value,
+            HandoverLifecycleStatus.COMPLETED.value,
+        ):
+            raise ValueError("Handover must be formally acknowledged by successor before marking completed")
+
+        now_dt = datetime.now(timezone.utc)
+        handover.status = HandoverLifecycleStatus.COMPLETED.value
+        handover.completed_at = handover.completed_at or now_dt
+
+        emp = db.query(EmployeeProfile).filter(EmployeeProfile.id == handover.departing_employee_id).first()
+        if emp:
+            emp.handover_status = HandoverLifecycleStatus.COMPLETED.value
+
+        db.add(
+            WorkTimelineEvent(
+                project_id=project_id,
+                employee_id=handover.departing_employee_id,
+                timestamp=now_dt.isoformat(),
+                event_type="handover_completed",
+                title="Handover Formally Completed",
+                description=comments or "Onboarding sign-off and knowledge transition completed.",
+                source_reference=f"Handover #{handover.id}",
+                verification_status=VerificationStatus.VERIFIED.value,
+            )
+        )
+        db.commit()
+        db.refresh(handover)
+        return self._serialize_handover(handover, db)
 
     def _seed_employee_api_inventory(self, employee: EmployeeProfile, db: Session):
         """Seed API inventory attributed to backend developer."""

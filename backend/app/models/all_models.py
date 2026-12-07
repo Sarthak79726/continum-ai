@@ -149,6 +149,7 @@ class Project(Base):
     continuation_actions = relationship("ContinuationActionItem", back_populates="project", cascade="all, delete-orphan")
     conflicts = relationship("ConflictItem", back_populates="project", cascade="all, delete-orphan")
     source_connections = relationship("SourceConnection", back_populates="project", cascade="all, delete-orphan")
+    employee_handovers = relationship("EmployeeHandover", back_populates="project", cascade="all, delete-orphan")
 
 class ProjectMembership(Base):
     __tablename__ = "project_memberships"
@@ -555,6 +556,29 @@ class ContinuationActionItem(Base):
     project = relationship("Project", back_populates="continuation_actions")
     departing_employee = relationship("EmployeeProfile", foreign_keys=[departing_employee_id])
     successor = relationship("EmployeeProfile", foreign_keys=[successor_id])
+
+class EmployeeHandover(Base):
+    __tablename__ = "employee_handovers"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
+    departing_employee_id = Column(Integer, ForeignKey("employee_profiles.id", ondelete="CASCADE"), nullable=False, index=True)
+    successor_employee_id = Column(Integer, ForeignKey("employee_profiles.id", ondelete="SET NULL"), nullable=True, index=True)
+    initiated_by_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    status = Column(String(50), default=HandoverLifecycleStatus.HANDOVER_INITIATED.value, nullable=False)
+    initiation_notes = Column(Text, nullable=True)
+    evidence_reviewed_at = Column(DateTime, nullable=True)
+    acknowledged_at = Column(DateTime, nullable=True)
+    acknowledged_by_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    acknowledged_by_name = Column(String(100), nullable=True)
+    acknowledgement_comments = Column(Text, nullable=True)
+    completed_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
+
+    project = relationship("Project", back_populates="employee_handovers")
+    departing_employee = relationship("EmployeeProfile", foreign_keys=[departing_employee_id])
+    successor_employee = relationship("EmployeeProfile", foreign_keys=[successor_employee_id])
 
 class ConflictItem(Base):
     __tablename__ = "conflict_items"

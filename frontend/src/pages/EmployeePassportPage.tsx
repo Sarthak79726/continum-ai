@@ -260,7 +260,7 @@ export const EmployeePassportPage: React.FC = () => {
     try {
       setIsInitiating(true);
       setErrorMessage(null);
-      await employeeApi.initiateHandover(targetEmpId, {
+      const initRes = await employeeApi.initiateHandover(targetEmpId, {
         departing_employee_id: targetEmpId,
         successor_id: successorId ? Number(successorId) : undefined,
         notes: handoverNotes
@@ -269,6 +269,9 @@ export const EmployeePassportPage: React.FC = () => {
         await handoverApi.generate(selectedProjectId, {
           title: `Knowledge Handover — ${activeEmployee?.name || 'Contributor'}`,
           view_mode: 'incoming_member_view',
+          departing_employee_id: targetEmpId,
+          successor_employee_id: successorId ? Number(successorId) : undefined,
+          handover_id: initRes?.data?.handover?.id,
         });
       }
       setShowInitiateModal(false);

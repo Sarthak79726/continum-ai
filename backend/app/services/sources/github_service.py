@@ -912,7 +912,7 @@ class GitHubService:
                 max_diff_budget = 40 if self.token else 8
                 reserve_remaining = 12
                 diffs_fetched = 0
-                commits_needing_diffs = [
+                commits_needing_diffs_raw = [
                     c for c in commits_raw
                     if (
                         c.get("sha", "").lower() not in existing_commits_by_hash
@@ -921,6 +921,18 @@ class GitHubService:
                         (existing_commits_by_hash.get(c.get("sha", "").lower()) or existing_commits_by_hash.get(c.get("sha", "")[:8].lower())).changed_files
                     )
                 ]
+                # Round-robin across contributors so every contributor gets diff coverage within budget
+                author_buckets: Dict[str, List[Dict[str, Any]]] = {}
+                for c in commits_needing_diffs_raw:
+                    c_auth = ((c.get("author") or {}).get("login") or ((c.get("commit") or {}).get("author") or {}).get("name") or "unknown").lower()
+                    author_buckets.setdefault(c_auth, []).append(c)
+                commits_needing_diffs: List[Dict[str, Any]] = []
+                bucket_lists = list(author_buckets.values())
+                max_bucket_len = max((len(b) for b in bucket_lists), default=0)
+                for b_idx in range(max_bucket_len):
+                    for bucket in bucket_lists:
+                        if b_idx < len(bucket):
+                            commits_needing_diffs.append(bucket[b_idx])
 
                 for c in commits_needing_diffs:
                     if diffs_fetched >= max_diff_budget:

@@ -363,6 +363,9 @@ class KnowledgeGraphResponse(BaseModel):
 class HandoverCreate(BaseModel):
     title: Optional[str] = None
     view_mode: Optional[str] = "incoming_member_view"
+    departing_employee_id: Optional[int] = None
+    successor_employee_id: Optional[int] = None
+    handover_id: Optional[int] = None
 
 class HandoverUpdate(BaseModel):
     title: Optional[str] = None
@@ -397,6 +400,8 @@ class HandoverResponse(BaseModel):
     view_mode: str
     created_at: datetime
     updated_at: datetime
+    departing_employee_id: Optional[int] = None
+    successor_id: Optional[int] = None
     reviews: List[ReviewResponse] = []
 
     model_config = {"from_attributes": True}
@@ -954,7 +959,37 @@ class HandoverInitiateRequest(BaseModel):
     notes: Optional[str] = None
 
 class HandoverAcknowledgeRequest(BaseModel):
+    handover_id: Optional[int] = None
     comments: Optional[str] = None
+
+class EmployeeHandoverResponse(BaseModel):
+    id: int
+    project_id: int
+    departing_employee_id: int
+    successor_employee_id: Optional[int] = None
+    departing_employee_name: str
+    departing_role_title: Optional[str] = None
+    successor_employee_name: Optional[str] = None
+    successor_role_title: Optional[str] = None
+    status: str
+    initiation_notes: Optional[str] = None
+    evidence_reviewed_at: Optional[datetime] = None
+    acknowledged_at: Optional[datetime] = None
+    acknowledged_by_name: Optional[str] = None
+    acknowledgement_comments: Optional[str] = None
+    completed_at: Optional[datetime] = None
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+    commits_count: int = 0
+    bugs_count: int = 0
+    knowledge_gaps_count: int = 0
+
+    model_config = {"from_attributes": True}
+
+class IncomingWorkspaceResponse(BaseModel):
+    handover: Optional[EmployeeHandoverResponse] = None
+    passport: Optional[EmployeePassportResponse] = None
+    approved_reports: List[HandoverResponse] = []
 
 class AskCitation(BaseModel):
     source_type: str  # document, commit, api, pull_request, task

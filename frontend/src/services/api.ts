@@ -16,6 +16,8 @@ import {
   User,
   EmployeeProfile,
   EmployeePassportData,
+  EmployeeHandoverItem,
+  IncomingWorkspaceData,
   ContinuationActionItem,
   SourceConnection,
   ConflictItem,
@@ -132,7 +134,16 @@ export const handoverApi = {
     api.get<HandoverReport[]>(`/projects/${projectId}/handovers`).then((res) => res.data),
   get: (reportId: number) =>
     api.get<HandoverReport>(`/handovers/${reportId}`).then((res) => res.data),
-  generate: (projectId: number, data: { title?: string; view_mode?: string }) =>
+  generate: (
+    projectId: number,
+    data: {
+      title?: string;
+      view_mode?: string;
+      departing_employee_id?: number;
+      successor_employee_id?: number;
+      handover_id?: number;
+    }
+  ) =>
     api.post<HandoverReport>(`/projects/${projectId}/handovers`, data).then((res) => res.data),
   update: (reportId: number, data: Partial<HandoverReport>) =>
     api.put<HandoverReport>(`/handovers/${reportId}`, data).then((res) => res.data),
@@ -192,8 +203,19 @@ export const employeeApi = {
     api.post<EmployeePassportData>(`/employees/${id}/reconstruct`).then((res) => res.data),
   initiateHandover: (id: number, data: { departing_employee_id?: number; successor_id?: number; notes?: string }) =>
     api.post<{ status: string; message: string; data: any }>(`/employees/${id}/handover/initiate`, data).then((res) => res.data),
-  acknowledgeHandover: (id: number, data: { comments?: string }) =>
-    api.post<{ status: string; message: string; acknowledged_at: string; acknowledged_by: string }>(`/employees/${id}/handover/acknowledge`, data).then((res) => res.data),
+  listHandovers: (projectId: number, signal?: AbortSignal) =>
+    api.get<EmployeeHandoverItem[]>(`/employees/project/${projectId}/handovers`, { signal }).then((res) => res.data),
+  getIncomingWorkspace: (projectId: number, handoverId?: number | null, signal?: AbortSignal) =>
+    api
+      .get<IncomingWorkspaceData>(`/employees/project/${projectId}/incoming-workspace`, {
+        params: handoverId ? { handover_id: handoverId } : undefined,
+        signal,
+      })
+      .then((res) => res.data),
+  acknowledgeHandover: (id: number, data: { handover_id?: number; comments?: string }) =>
+    api.post<{ status: string; message: string; acknowledged_at: string; acknowledged_by: string; handover_id?: number }>(`/employees/${id}/handover/acknowledge`, data).then((res) => res.data),
+  completeHandover: (handoverId: number, comments?: string) =>
+    api.post<EmployeeHandoverItem>(`/employees/handovers/${handoverId}/complete`, { comments }).then((res) => res.data),
   getActions: (id: number) =>
     api.get<ContinuationActionItem[]>(`/employees/${id}/actions`).then((res) => res.data),
   toggleAction: (actionId: number) =>

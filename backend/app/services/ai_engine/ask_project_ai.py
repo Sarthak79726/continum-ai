@@ -3,12 +3,14 @@ from sqlalchemy.orm import Session
 
 from app.models.all_models import (
     APIEndpointRecord,
+    BlockerItem,
     BugDebtItem,
     CommitRecord,
     ContinuationActionItem,
     DatabaseSchemaRecord,
     Decision,
     EmployeeProfile,
+    KnowledgeGapItem,
     Project,
     PullRequestRecord,
     Task,
@@ -58,8 +60,8 @@ class AskProjectAIService:
             "What tasks are on the continuation checklist?",
         ]
 
-        # 1. Contributor / Previous Developer Work Summary
-        if any(k in q_lower for k in ["working on", "work on", "previous developer", "contributed", "commits", "rahul"]):
+        # 1. Contributor / Previous Developer Work Summary & Responsibilities
+        if any(k in q_lower for k in ["working on", "work on", "previous developer", "contributed", "commits", "responsibilit", "module", "rahul"]):
             if not target_emp:
                 return {
                     "answer": (
@@ -82,6 +84,16 @@ class AskProjectAIService:
             prs = (
                 db.query(PullRequestRecord)
                 .filter(PullRequestRecord.project_id == project_id, PullRequestRecord.employee_id == target_emp.id)
+                .all()
+            )
+            bugs_owned = (
+                db.query(BugDebtItem)
+                .filter(BugDebtItem.project_id == project_id, BugDebtItem.employee_id == target_emp.id)
+                .all()
+            )
+            gaps_owned = (
+                db.query(KnowledgeGapItem)
+                .filter(KnowledgeGapItem.project_id == project_id, KnowledgeGapItem.employee_id == target_emp.id)
                 .all()
             )
 
@@ -107,9 +119,12 @@ class AskProjectAIService:
                 f"- **PR #{p.pr_number}**: {p.title} ({'Merged' if p.is_merged else 'Open'})"
                 for p in prs[:5]
             )
+            resps = target_emp.responsibilities if isinstance(target_emp.responsibilities, list) else []
             answer_sections = [
-                f"**{target_emp.name}** ({target_emp.role_title}) — recorded repository activity: **{len(commits)} commits**, **{len(prs)} pull requests**."
+                f"**{target_emp.name}** ({target_emp.role_title}) — recorded activity: **{len(commits)} commits**, **{len(prs)} pull requests**, **{len(bugs_owned)} bug/debt items**, **{len(gaps_owned)} knowledge gaps**."
             ]
+            if resps:
+                answer_sections.append(f"**Attributed Modules / Responsibilities:** {', '.join(resps)}")
             if target_emp.contribution_summary:
                 answer_sections.append(target_emp.contribution_summary)
             if commit_lines:
@@ -141,15 +156,19 @@ class AskProjectAIService:
                 "recommended_follow_ups": follow_ups,
             }
 
-        # 2. APIs / Endpoints
+        # 2. APIs / Endpoints (scoped to employee_id when specified)
         elif any(k in q_lower for k in ["api", "endpoint", "route", "unfinished endpoint"]):
-            apis = db.query(APIEndpointRecord).filter(APIEndpointRecord.project_id == project_id).all()
+            api_q = db.query(APIEndpointRecord).filter(APIEndpointRecord.project_id == project_id)
+            if employee_id and target_emp:
+                api_q = api_q.filter(APIEndpointRecord.employee_id == target_emp.id)
+            apis = api_q.all()
             if apis:
                 bullets = "\n".join(
                     f"- **`{a.method} {a.endpoint_path}`** (`{a.implementation_status}`, module: `{a.backend_module}`) — {a.description or ''}"
                     for a in apis[:15]
                 )
-                answer = f"Recorded {len(apis)} API endpoints in project sources:\n\n{bullets}"
+                scope_label = f" for **{target_emp.name}**" if (employee_id and target_emp) else ""
+                answer = f"Recorded {len(apis)} API endpoints{scope_label} in project sources:\n\n{bullets}"
                 for a in apis[:5]:
                     citations.append({
                         "source_type": "API_SPEC",
@@ -159,8 +178,9 @@ class AskProjectAIService:
                     })
                 confidence = "HIGH"
             else:
-                answer = "No API endpoints have been extracted from connected repository files or documents for this project yet."
-                missing_notice = "Zero APIEndpointRecord rows found. Sync source code and run Reconstruct AI on a contributor."
+                scope_label = f" for {target_emp.name}" if (employee_id and target_emp) else ""
+                answer = f"No API endpoints have been extracted from connected repository files or documents{scope_label} yet."
+                missing_notice = "Zero APIEndpointRecord rows found for this scope."
                 confidence = "INSUFFICIENT_EVIDENCE"
 
             return {
@@ -172,21 +192,35 @@ class AskProjectAIService:
                 "recommended_follow_ups": follow_ups,
             }
 
-        # 3. Unresolved Bugs / Technical Debt
-        elif any(k in q_lower for k in ["bug", "defect", "fail", "issue", "debt", "error"]):
-            bugs = (
-                db.query(BugDebtItem)
-                .filter(BugDebtItem.project_id == project_id, BugDebtItem.classification != "RESOLVED")
-                .all()
+        # 3. Unresolved Bugs / Technical Debt & Blockers (scoped to employee_id when specified)
+        elif any(k in q_lower for k in ["bug", "defect", "fail", "issue", "debt", "error", "blocker"]):
+            bug_q = db.query(BugDebtItem).filter(
+                BugDebtItem.project_id == project_id,
+                BugDebtItem.classification != "RESOLVED",
             )
-            if bugs:
-                bug_bullets = "\n".join(
-                    f"- **[{b.issue_code}] {b.title}** (`{b.classification}`, Severity: {b.severity.upper()})\n"
-                    f"  - *Module / File:* `{b.file_path or b.affected_module}`\n"
-                    f"  - *Next Action:* {b.recommended_next_action or 'Inspect item details.'}"
-                    for b in bugs[:12]
-                )
-                answer = f"Identified {len(bugs)} bug and technical debt items from project records:\n\n{bug_bullets}"
+            blk_q = db.query(BlockerItem).filter(BlockerItem.project_id == project_id)
+            if employee_id and target_emp:
+                bug_q = bug_q.filter(BugDebtItem.employee_id == target_emp.id)
+                blk_q = blk_q.filter(BlockerItem.employee_id == target_emp.id)
+            bugs = bug_q.all()
+            blockers = blk_q.all()
+            if bugs or blockers:
+                parts: List[str] = []
+                if bugs:
+                    bug_bullets = "\n".join(
+                        f"- **[{b.issue_code}] {b.title}** (`{b.classification}`, Severity: {b.severity.upper()})\n"
+                        f"  - *Module / File:* `{b.file_path or b.affected_module}`\n"
+                        f"  - *Next Action:* {b.recommended_next_action or 'Inspect item details.'}"
+                        for b in bugs[:12]
+                    )
+                    parts.append(f"Identified {len(bugs)} bug and technical debt findings:\n\n{bug_bullets}")
+                if blockers:
+                    blk_bullets = "\n".join(
+                        f"- **Blocker:** {blk.title} — {blk.required_assistance or blk.description}"
+                        for blk in blockers[:8]
+                    )
+                    parts.append(f"Active blockers ({len(blockers)}):\n\n{blk_bullets}")
+                answer = "\n\n".join(parts)
                 for b in bugs[:5]:
                     citations.append({
                         "source_type": "CODE_COMMIT",
@@ -196,8 +230,44 @@ class AskProjectAIService:
                     })
                 confidence = "HIGH"
             else:
-                answer = "No open bugs or technical debt items are currently recorded in this project."
+                scope_label = f" for {target_emp.name}" if (employee_id and target_emp) else ""
+                answer = f"No open bugs, blockers, or technical debt items are currently recorded{scope_label}."
                 missing_notice = "Zero active BugDebtItem entries found."
+                confidence = "MEDIUM"
+
+            return {
+                "answer": answer,
+                "confidence": confidence,
+                "citations": citations,
+                "missing_evidence_notice": missing_notice,
+                "contradictions_noted": None,
+                "recommended_follow_ups": follow_ups,
+            }
+
+        # 3b. Knowledge Gaps / Undocumented Ownership (scoped to employee_id when specified)
+        elif any(k in q_lower for k in ["gap", "undocumented", "bus factor", "missing doc"]):
+            gap_q = db.query(KnowledgeGapItem).filter(KnowledgeGapItem.project_id == project_id)
+            if employee_id and target_emp:
+                gap_q = gap_q.filter(KnowledgeGapItem.employee_id == target_emp.id)
+            gaps = gap_q.all()
+            if gaps:
+                gap_bullets = "\n".join(
+                    f"- **{g.title}** (`{g.category}`, Severity: {g.severity})\n  - {g.description}"
+                    for g in gaps[:10]
+                )
+                scope_label = f" for **{target_emp.name}**" if (employee_id and target_emp) else ""
+                answer = f"Identified {len(gaps)} knowledge gap(s){scope_label}:\n\n{gap_bullets}"
+                for g in gaps[:5]:
+                    citations.append({
+                        "source_type": "DOCUMENT",
+                        "title": g.title,
+                        "reference": g.affected_component or g.category,
+                        "quote_snippet": g.description[:140],
+                    })
+                confidence = "HIGH"
+            else:
+                answer = "No explicit knowledge gaps recorded for this scope."
+                missing_notice = "Zero KnowledgeGapItem rows found."
                 confidence = "MEDIUM"
 
             return {
@@ -212,7 +282,10 @@ class AskProjectAIService:
         # 4. Architecture Decisions / Migrations
         elif any(k in q_lower for k in ["why", "decision", "architecture", "migration", "schema", "database"]):
             decisions = db.query(Decision).filter(Decision.project_id == project_id).all()
-            schemas = db.query(DatabaseSchemaRecord).filter(DatabaseSchemaRecord.project_id == project_id).all()
+            schema_q = db.query(DatabaseSchemaRecord).filter(DatabaseSchemaRecord.project_id == project_id)
+            if employee_id and target_emp:
+                schema_q = schema_q.filter(DatabaseSchemaRecord.employee_id == target_emp.id)
+            schemas = schema_q.all()
             answer_parts: List[str] = []
             for d in decisions[:10]:
                 answer_parts.append(
@@ -254,9 +327,12 @@ class AskProjectAIService:
                 "recommended_follow_ups": follow_ups,
             }
 
-        # 5. Continuation Checklist / Tasks
-        elif any(k in q_lower for k in ["first", "checklist", "start", "continuation", "day 1", "priority", "task"]):
-            actions = db.query(ContinuationActionItem).filter(ContinuationActionItem.project_id == project_id).all()
+        # 5. Continuation Checklist / Tasks (scoped to departing employee_id when specified)
+        elif any(k in q_lower for k in ["first", "checklist", "start", "continuation", "day 1", "priority", "task", "onboard"]):
+            act_q = db.query(ContinuationActionItem).filter(ContinuationActionItem.project_id == project_id)
+            if employee_id and target_emp:
+                act_q = act_q.filter(ContinuationActionItem.departing_employee_id == target_emp.id)
+            actions = act_q.all()
             tasks = db.query(Task).filter(Task.project_id == project_id).all()
 
             if actions:

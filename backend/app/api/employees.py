@@ -9,13 +9,14 @@ logger = logging.getLogger("continuum.employees")
 from app.database.session import get_db
 from app.core.dependencies import get_current_user, check_project_access
 from app.models.all_models import (
-    User, UserRole, EmployeeProfile, ContinuationActionItem,
+    User, UserRole, EmployeeProfile, EmployeeHandover, ContinuationActionItem,
     HandoverLifecycleStatus
 )
 from app.schemas.all_schemas import (
     EmployeeProfileCreate, EmployeeProfileUpdate, EmployeeProfileResponse,
     EmployeePassportResponse, ContinuationActionItemResponse,
-    HandoverInitiateRequest, HandoverAcknowledgeRequest
+    HandoverInitiateRequest, HandoverAcknowledgeRequest,
+    EmployeeHandoverResponse, IncomingWorkspaceResponse,
 )
 from app.services.employee_passport.passport_service import passport_service
 
@@ -41,6 +42,65 @@ def list_project_employees(
         res.successor_name = succ_name
         results.append(res)
     return results
+
+
+@router.get("/project/{project_id}/handovers", response_model=List[EmployeeHandoverResponse])
+def list_project_employee_handovers(
+    project_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """List all explicit directional employee handovers (departing -> successor) for a project."""
+    check_project_access(project_id, current_user, db)
+    return passport_service.list_project_handovers(project_id, db)
+
+
+@router.get("/project/{project_id}/incoming-workspace", response_model=IncomingWorkspaceResponse)
+def get_project_incoming_workspace(
+    project_id: int,
+    handover_id: Optional[int] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Returns the Incoming Workspace payload scoped strictly to the selected directional handover
+    and compiled exclusively from the departing employee's reconstructed knowledge.
+    """
+    check_project_access(project_id, current_user, db)
+    try:
+        return passport_service.get_incoming_workspace(project_id=project_id, db=db, handover_id=handover_id)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@router.post("/handovers/{handover_id}/complete", response_model=EmployeeHandoverResponse)
+def complete_employee_handover(
+    handover_id: int,
+    req: Optional[HandoverAcknowledgeRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Marks an already-acknowledged handover as formally COMPLETED."""
+    handover = db.query(EmployeeHandover).filter(EmployeeHandover.id == handover_id).first()
+    if not handover:
+        raise HTTPException(status_code=404, detail="Handover not found")
+
+    check_project_access(
+        handover.project_id,
+        current_user,
+        db,
+        allowed_roles=[UserRole.ADMIN.value, UserRole.PROJECT_MANAGER.value],
+    )
+    try:
+        return passport_service.complete_handover(
+            handover_id=handover_id,
+            project_id=handover.project_id,
+            comments=req.comments if req else None,
+            db=db,
+            actor_user=current_user,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 @router.post("/project/{project_id}", response_model=EmployeeProfileResponse)
 def create_employee_profile(
@@ -223,13 +283,20 @@ def initiate_employee_handover(
         allowed_roles=[UserRole.ADMIN.value, UserRole.PROJECT_MANAGER.value]
     )
 
+    if req.departing_employee_id is not None and req.departing_employee_id != employee_id:
+        raise HTTPException(
+            status_code=400,
+            detail="departing_employee_id in request body does not match endpoint employee_id.",
+        )
+
     try:
         data = passport_service.initiate_handover(
             project_id=emp.project_id,
             departing_id=employee_id,
             successor_id=req.successor_id,
             notes=req.notes,
-            db=db
+            db=db,
+            initiated_by_user_id=current_user.id,
         )
         return {"status": "success", "message": "Handover initiated and knowledge reconstructed", "data": data}
     except ValueError as e:
@@ -242,7 +309,7 @@ def acknowledge_employee_handover(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    """Acknowledge receipt of handover by the incoming successor."""
+    """Acknowledge receipt of handover by the authorized incoming successor or manager."""
     emp = db.query(EmployeeProfile).filter(EmployeeProfile.id == employee_id).first()
     if not emp:
         raise HTTPException(status_code=404, detail="Employee not found")
@@ -250,11 +317,18 @@ def acknowledge_employee_handover(
     check_project_access(emp.project_id, current_user, db)
 
     try:
-        res = passport_service.acknowledge_handover(employee_id, req.comments, db)
-        res["acknowledged_by"] = current_user.name
+        res = passport_service.acknowledge_handover(
+            employee_id=employee_id,
+            comments=req.comments,
+            db=db,
+            handover_id=req.handover_id,
+            actor_user=current_user,
+        )
         return res
+    except PermissionError as pe:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(pe))
     except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        raise HTTPException(status_code=400, detail=str(e))
 
 @router.get("/{employee_id}/actions", response_model=List[ContinuationActionItemResponse])
 def get_employee_continuation_actions(

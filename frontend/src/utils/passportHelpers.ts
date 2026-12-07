@@ -1,4 +1,9 @@
-import type { EmployeePassportData, ForeignKeyReference } from '../types/index.ts';
+import type {
+  EmployeeHandoverItem,
+  EmployeePassportData,
+  EmployeeProfile,
+  ForeignKeyReference,
+} from '../types/index.ts';
 
 /**
  * Formats a normalized ForeignKeyReference (or defensive legacy string) for Database tab display.
@@ -60,4 +65,52 @@ export function getActiveEmployeeFromPassport(
     return undefined;
   }
   return passportData.employee.id === selectedEmployeeId ? passportData.employee : undefined;
+}
+
+/**
+ * Resolves the active handover direction (departing -> successor) strictly from explicit
+ * handover records, NEVER falling back to arbitrary profiles with EVIDENCE_REVIEW status.
+ */
+export function selectActiveHandover(
+  handovers: EmployeeHandoverItem[],
+  requestedHandoverId?: number | null
+): EmployeeHandoverItem | null {
+  if (!handovers || handovers.length === 0) {
+    return null;
+  }
+  if (requestedHandoverId != null) {
+    const matched = handovers.find((h) => h.id === requestedHandoverId);
+    if (matched) {
+      return matched;
+    }
+  }
+  return handovers[0];
+}
+
+/**
+ * Validates that an incoming workspace passport actually belongs to the departing employee
+ * rather than the successor (even if the successor also has repository commits).
+ */
+export function isWorkspacePassportMatchingDeparting(
+  handover: EmployeeHandoverItem | null,
+  passportData: EmployeePassportData | null,
+  employees?: EmployeeProfile[]
+): boolean {
+  if (!handover || !passportData) {
+    return false;
+  }
+  if (passportData.employee.id !== handover.departing_employee_id) {
+    return false;
+  }
+  if (
+    handover.successor_employee_id !== null &&
+    passportData.employee.id === handover.successor_employee_id
+  ) {
+    return false;
+  }
+  if (employees && employees.length > 0) {
+    const depExists = employees.some((e) => e.id === handover.departing_employee_id);
+    if (!depExists) return false;
+  }
+  return true;
 }

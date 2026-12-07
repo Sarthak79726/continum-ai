@@ -137,6 +137,8 @@ export interface HandoverReport {
   status: 'draft' | 'pending_review' | 'approved' | 'rejected';
   version: number;
   view_mode: 'pm_view' | 'incoming_member_view';
+  departing_employee_id?: number | null;
+  successor_id?: number | null;
   created_at: string;
   updated_at: string;
   reviews: ReviewItem[];
@@ -439,6 +441,35 @@ export interface AskAIResponse {
   missing_evidence_notice?: string | null;
   contradictions_noted?: string | null;
   recommended_follow_ups: string[];
+}
+
+export interface EmployeeHandoverItem {
+  id: number;
+  project_id: number;
+  departing_employee_id: number;
+  successor_employee_id: number | null;
+  departing_employee_name: string;
+  departing_role_title?: string | null;
+  successor_employee_name?: string | null;
+  successor_role_title?: string | null;
+  status: string;
+  initiation_notes?: string | null;
+  evidence_reviewed_at?: string | null;
+  acknowledged_at?: string | null;
+  acknowledged_by_name?: string | null;
+  acknowledgement_comments?: string | null;
+  completed_at?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+  commits_count: number;
+  bugs_count: number;
+  knowledge_gaps_count: number;
+}
+
+export interface IncomingWorkspaceData {
+  handover: EmployeeHandoverItem | null;
+  passport: EmployeePassportData | null;
+  approved_reports: HandoverReport[];
 }
 
 

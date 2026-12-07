@@ -4,9 +4,11 @@ import assert from 'node:assert/strict';
 import {
   formatForeignKeyReference,
   getActiveEmployeeFromPassport,
+  isWorkspacePassportMatchingDeparting,
+  selectActiveHandover,
   shouldApplyPassportResponse,
 } from '../src/utils/passportHelpers.ts';
-import type { EmployeePassportData, EmployeeProfile } from '../src/types/index.ts';
+import type { EmployeeHandoverItem, EmployeePassportData, EmployeeProfile } from '../src/types/index.ts';
 
 const makeEmployee = (id: number, name: string): EmployeeProfile => ({
   id,
@@ -130,4 +132,35 @@ test('formatForeignKeyReference formats canonical objects, metadata, and legacy 
   );
 
   assert.equal(formatForeignKeyReference('users.id'), 'users.id');
+});
+
+test('selectActiveHandover & isWorkspacePassportMatchingDeparting enforce Suraj -> Sarthak direction', () => {
+  const suraj = makeEmployee(11, 'surajsingh4507-del');
+  const sarthak = makeEmployee(10, 'Sarthak Gaware');
+  const handover: EmployeeHandoverItem = {
+    id: 1,
+    project_id: 1,
+    departing_employee_id: suraj.id,
+    successor_employee_id: sarthak.id,
+    departing_employee_name: suraj.name,
+    successor_employee_name: sarthak.name,
+    status: 'HANDOVER_INITIATED',
+    commits_count: 15,
+    bugs_count: 4,
+    knowledge_gaps_count: 1,
+  };
+
+  assert.equal(selectActiveHandover([handover])?.departing_employee_id, suraj.id);
+  assert.equal(selectActiveHandover([]) , null);
+
+  // Reject Sarthak's passport in incoming workspace when Sarthak is the successor
+  assert.equal(
+    isWorkspacePassportMatchingDeparting(handover, makePassport(sarthak), [sarthak, suraj]),
+    false
+  );
+  // Accept Suraj's passport when Suraj is departing
+  assert.equal(
+    isWorkspacePassportMatchingDeparting(handover, makePassport(suraj), [sarthak, suraj]),
+    true
+  );
 });

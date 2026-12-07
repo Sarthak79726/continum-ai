@@ -6,7 +6,8 @@ from sqlalchemy.orm import Session
 from app.database.session import get_db
 from app.core.dependencies import get_current_user, check_project_access
 from app.models.all_models import (
-    HandoverReport, Review, Project, User, UserRole, ReportStatus, AuditLog
+    HandoverReport, Review, Project, User, UserRole, ReportStatus, AuditLog,
+    EmployeeProfile, EmployeeHandover,
 )
 from app.schemas.all_schemas import (
     HandoverCreate, HandoverUpdate, HandoverResponse, ReviewCreate, ReviewResponse
@@ -29,11 +30,56 @@ def generate_handover_report(
     prior_count = db.query(HandoverReport).filter(HandoverReport.project_id == project.id).count()
     version = prior_count + 1
 
+    departing_id = req.departing_employee_id
+    successor_id = req.successor_employee_id
+
+    if req.handover_id is not None:
+        h = (
+            db.query(EmployeeHandover)
+            .filter(EmployeeHandover.id == req.handover_id, EmployeeHandover.project_id == project.id)
+            .first()
+        )
+        if not h:
+            raise HTTPException(status_code=404, detail="Handover record not found in this project")
+        departing_id = h.departing_employee_id
+        successor_id = h.successor_employee_id
+    else:
+        if departing_id is not None:
+            dep_emp = (
+                db.query(EmployeeProfile)
+                .filter(EmployeeProfile.id == departing_id, EmployeeProfile.project_id == project.id)
+                .first()
+            )
+            if not dep_emp:
+                raise HTTPException(status_code=400, detail="Departing employee does not belong to this project")
+            if successor_id is None:
+                successor_id = dep_emp.assigned_successor_id
+        if successor_id is not None:
+            succ_emp = (
+                db.query(EmployeeProfile)
+                .filter(EmployeeProfile.id == successor_id, EmployeeProfile.project_id == project.id)
+                .first()
+            )
+            if not succ_emp:
+                raise HTTPException(status_code=400, detail="Successor employee does not belong to this project")
+        if departing_id is None:
+            latest_h = (
+                db.query(EmployeeHandover)
+                .filter(EmployeeHandover.project_id == project.id)
+                .order_by(EmployeeHandover.updated_at.desc(), EmployeeHandover.id.desc())
+                .first()
+            )
+            if latest_h:
+                departing_id = latest_h.departing_employee_id
+                successor_id = successor_id or latest_h.successor_employee_id
+
     content = build_handover_content(
         db=db,
         project=project,
         view_mode=req.view_mode or "incoming_member_view",
-        creator_name=current_user.name
+        creator_name=current_user.name,
+        departing_employee_id=departing_id,
+        successor_employee_id=successor_id,
     )
 
     report_title = req.title or f"Knowledge Handover & Continuity Plan — {project.name} (v{version})"
@@ -45,7 +91,9 @@ def generate_handover_report(
         report_content=content,
         status=ReportStatus.PENDING_REVIEW.value,
         version=version,
-        view_mode=req.view_mode or "incoming_member_view"
+        view_mode=req.view_mode or "incoming_member_view",
+        departing_employee_id=departing_id,
+        successor_id=successor_id,
     )
     db.add(report)
     db.commit()
@@ -73,6 +121,8 @@ def generate_handover_report(
         view_mode=report.view_mode,
         created_at=report.created_at,
         updated_at=report.updated_at,
+        departing_employee_id=report.departing_employee_id,
+        successor_id=report.successor_id,
         reviews=[]
     )
 
@@ -115,6 +165,8 @@ def list_project_handovers(
             view_mode=r.view_mode,
             created_at=r.created_at,
             updated_at=r.updated_at,
+            departing_employee_id=r.departing_employee_id,
+            successor_id=r.successor_id,
             reviews=reviews_list
         ))
     return result
@@ -204,6 +256,8 @@ def update_handover_report(
         view_mode=report.view_mode,
         created_at=report.created_at,
         updated_at=report.updated_at,
+        departing_employee_id=report.departing_employee_id,
+        successor_id=report.successor_id,
         reviews=[]
     )
 

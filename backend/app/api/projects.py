@@ -5,7 +5,8 @@ from sqlalchemy.orm import Session
 from app.database.session import get_db
 from app.core.dependencies import get_current_user, check_project_access, require_role, is_demo_account
 from app.models.all_models import (
-    Project, ProjectMembership, Document, Task, Risk, User, UserRole, AuditLog
+    Project, ProjectMembership, Document, Task, Risk, User, UserRole, AuditLog,
+    EmployeeProfile, EmployeeHandover
 )
 from app.schemas.all_schemas import ProjectCreate, ProjectUpdate, ProjectResponse
 from app.services.vector_store.chroma_service import vector_store
@@ -188,8 +189,12 @@ def delete_project(
     # Clean up ChromaDB collection
     vector_store.delete_project_collection(project.id)
 
-    # Clean up audit logs
+    # Clean up audit logs and directional handover pointers before cascade project delete
     db.query(AuditLog).filter(AuditLog.project_id == project.id).delete()
+    db.query(EmployeeHandover).filter(EmployeeHandover.project_id == project.id).delete()
+    db.query(EmployeeProfile).filter(EmployeeProfile.project_id == project.id).update(
+        {"assigned_successor_id": None}
+    )
 
     db.delete(project)
     db.commit()
