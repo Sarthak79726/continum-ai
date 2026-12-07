@@ -1,6 +1,10 @@
+import logging
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import ValidationError
 from sqlalchemy.orm import Session
+
+logger = logging.getLogger("continuum.employees")
 
 from app.database.session import get_db
 from app.core.dependencies import get_current_user, check_project_access
@@ -113,6 +117,23 @@ def update_employee_profile(
     db.refresh(emp)
     return EmployeeProfileResponse.model_validate(emp)
 
+def _log_passport_validation_error(action: str, employee_id: int, ve: ValidationError) -> None:
+    """Log safe Pydantic field paths and error types without exposing confidential payload values."""
+    safe_errors = [
+        {
+            "field": ".".join(str(p) for p in err.get("loc", ())),
+            "type": err.get("type", "validation_error"),
+        }
+        for err in ve.errors()
+    ]
+    logger.error(
+        "%s validation failed for employee_id=%s: %s",
+        action,
+        employee_id,
+        safe_errors,
+    )
+
+
 @router.get("/{employee_id}/passport", response_model=EmployeePassportResponse)
 def get_employee_passport(
     employee_id: int,
@@ -132,7 +153,14 @@ def get_employee_passport(
 
     try:
         data = passport_service.get_full_passport(employee_id, db)
+        EmployeePassportResponse.model_validate(data)
         return data
+    except ValidationError as ve:
+        _log_passport_validation_error("Passport response", employee_id, ve)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Employee passport data failed schema validation.",
+        )
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
 
@@ -157,9 +185,26 @@ def reconstruct_employee_knowledge(
 
     try:
         data = passport_service.reconstruct_employee_knowledge(employee_id, db)
+        EmployeePassportResponse.model_validate(data)
         return data
+    except ValidationError as ve:
+        _log_passport_validation_error("Passport reconstruction", employee_id, ve)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Reconstructed passport data failed schema validation.",
+        )
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except Exception as exc:
+        logger.error(
+            "Passport reconstruction failed for employee_id=%s: %s",
+            employee_id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Knowledge reconstruction failed safely; existing passport state preserved.",
+        )
 
 @router.post("/{employee_id}/handover/initiate")
 def initiate_employee_handover(

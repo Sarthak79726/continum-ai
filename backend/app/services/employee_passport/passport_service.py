@@ -7,9 +7,10 @@ from app.models.all_models import (
     APIEndpointRecord, DatabaseSchemaRecord, BugDebtItem,
     BlockerItem, KnowledgeGapItem, WorkTimelineEvent,
     ContinuationActionItem, ConflictItem, Task, Decision,
-    HandoverReport, HandoverLifecycleStatus, BugClassification,
-    PriorityLevel, VerificationStatus, Project
+    Risk, DocumentChunk, HandoverReport, HandoverLifecycleStatus,
+    BugClassification, PriorityLevel, VerificationStatus, Project
 )
+from app.schemas.all_schemas import EmployeePassportResponse, EmployeeProfileResponse
 
 class EmployeePassportService:
     """
@@ -20,87 +21,245 @@ class EmployeePassportService:
 
     def reconstruct_employee_knowledge(self, employee_id: int, db: Session) -> Dict[str, Any]:
         """
-        Reconstruct the full technical profile and contributions for a departing employee.
+        Reconstruct the full technical profile and contributions for an employee
+        atomically. If any step or schema validation fails, rolls back all changes
+        so existing passport records and handover_status are never corrupted.
         """
         employee = db.query(EmployeeProfile).filter(EmployeeProfile.id == employee_id).first()
         if not employee:
             raise ValueError(f"Employee with ID {employee_id} not found")
 
+        project = db.query(Project).filter(Project.id == employee.project_id).first()
         project_id = employee.project_id
         now_str = datetime.now(timezone.utc).isoformat()
+        original_status = employee.handover_status
 
-        # 1. Update handover status to ANALYSING
-        employee.handover_status = HandoverLifecycleStatus.ANALYSING.value
-        db.commit()
+        is_rahul_demo = bool(
+            project and project.is_demo and "rahul" in (employee.name or "").lower()
+        )
 
-        # 2. Reconstruct API Handover Inventory if not already generated
-        existing_apis = db.query(APIEndpointRecord).filter(
-            APIEndpointRecord.project_id == project_id,
-            APIEndpointRecord.employee_id == employee_id
+        try:
+            if is_rahul_demo:
+                if db.query(APIEndpointRecord).filter(
+                    APIEndpointRecord.project_id == project_id,
+                    APIEndpointRecord.employee_id == employee_id,
+                ).count() == 0:
+                    self._seed_employee_api_inventory(employee, db)
+
+                if db.query(DatabaseSchemaRecord).filter(
+                    DatabaseSchemaRecord.project_id == project_id,
+                    DatabaseSchemaRecord.employee_id == employee_id,
+                ).count() == 0:
+                    self._seed_employee_schema_records(employee, db)
+
+                if db.query(BugDebtItem).filter(
+                    BugDebtItem.project_id == project_id,
+                    BugDebtItem.employee_id == employee_id,
+                ).count() == 0:
+                    self._seed_employee_bugs_and_debt(employee, db)
+
+                if db.query(BlockerItem).filter(
+                    BlockerItem.project_id == project_id,
+                    BlockerItem.employee_id == employee_id,
+                ).count() == 0:
+                    self._seed_employee_blockers(employee, db)
+
+                if db.query(KnowledgeGapItem).filter(
+                    KnowledgeGapItem.project_id == project_id,
+                    KnowledgeGapItem.employee_id == employee_id,
+                ).count() == 0:
+                    self._seed_employee_knowledge_gaps(employee, db)
+
+                if db.query(ContinuationActionItem).filter(
+                    ContinuationActionItem.project_id == project_id,
+                    ContinuationActionItem.departing_employee_id == employee_id,
+                ).count() == 0:
+                    self._seed_continuation_actions(employee, db)
+
+                if db.query(ConflictItem).filter(ConflictItem.project_id == project_id).count() == 0:
+                    self._seed_project_conflicts(project_id, db)
+            else:
+                # Reconstruct strictly from real database records attributed to this employee/project
+                self._reconstruct_from_project_artifacts(employee, db)
+
+            # Advance lifecycle status ONLY after reconstruction succeeds and never regress later stages
+            advancing_from = {
+                HandoverLifecycleStatus.ACTIVE.value,
+                HandoverLifecycleStatus.HANDOVER_INITIATED.value,
+                HandoverLifecycleStatus.ANALYSING.value,
+            }
+            if original_status in advancing_from:
+                employee.handover_status = HandoverLifecycleStatus.EVIDENCE_REVIEW.value
+            employee.last_activity_date = now_str
+
+            db.flush()
+            passport_payload = self.get_full_passport(employee_id, db)
+            # Validate output against Pydantic response schema BEFORE committing
+            EmployeePassportResponse.model_validate(passport_payload)
+            db.commit()
+            return passport_payload
+        except Exception:
+            db.rollback()
+            raise
+
+    def _reconstruct_from_project_artifacts(self, employee: EmployeeProfile, db: Session) -> None:
+        """
+        Derives timeline events, blockers, knowledge gaps, and continuation actions
+        solely from genuine database records (tasks, commits, PRs, risks, responsibilities)
+        for non-Rahul or real project employees without fabricating unrelated data.
+        """
+        project_id = employee.project_id
+        name_parts = (employee.name or "").strip().split()
+        first_name = name_parts[0] if name_parts else ""
+
+        emp_tasks = (
+            db.query(Task)
+            .filter(Task.project_id == project_id, Task.owner.ilike(f"%{first_name}%"))
+            .all()
+            if first_name
+            else []
+        )
+        emp_commits = db.query(CommitRecord).filter(
+            CommitRecord.project_id == project_id,
+            CommitRecord.employee_id == employee.id,
+        ).all()
+        emp_prs = db.query(PullRequestRecord).filter(
+            PullRequestRecord.project_id == project_id,
+            PullRequestRecord.employee_id == employee.id,
+        ).all()
+        project_risks = db.query(Risk).filter(Risk.project_id == project_id).all()
+
+        # 1. Ensure timeline entries exist for employee's own tasks if no timeline events exist yet
+        existing_events = db.query(WorkTimelineEvent).filter(
+            WorkTimelineEvent.employee_id == employee.id
         ).count()
+        if existing_events == 0:
+            for t in emp_tasks:
+                db.add(WorkTimelineEvent(
+                    project_id=project_id,
+                    employee_id=employee.id,
+                    timestamp=(t.created_at.isoformat() if t.created_at else datetime.now(timezone.utc).isoformat()),
+                    event_type="task_completed" if t.status == "completed" else "task_started",
+                    title=f"Task ({t.status}): {t.title}",
+                    description=t.description or "Extracted from project task records.",
+                    source_reference=t.source_reference or "Project Tasks",
+                    verification_status=VerificationStatus.VERIFIED.value if t.source_reference else VerificationStatus.UNVERIFIED.value,
+                ))
 
-        if existing_apis == 0:
-            self._seed_employee_api_inventory(employee, db)
-
-        # 3. Reconstruct Database & Schema Handover
-        existing_schemas = db.query(DatabaseSchemaRecord).filter(
-            DatabaseSchemaRecord.project_id == project_id,
-            DatabaseSchemaRecord.employee_id == employee_id
-        ).count()
-
-        if existing_schemas == 0:
-            self._seed_employee_schema_records(employee, db)
-
-        # 4. Reconstruct Unresolved Bugs & Technical Debt
-        existing_bugs = db.query(BugDebtItem).filter(
-            BugDebtItem.project_id == project_id,
-            BugDebtItem.employee_id == employee_id
-        ).count()
-
-        if existing_bugs == 0:
-            self._seed_employee_bugs_and_debt(employee, db)
-
-        # 5. Reconstruct Blockers & Investigation History
+        # 2. Ground blockers in blocked tasks owned by employee (if none exist yet)
         existing_blockers = db.query(BlockerItem).filter(
             BlockerItem.project_id == project_id,
-            BlockerItem.employee_id == employee_id
+            BlockerItem.employee_id == employee.id,
         ).count()
-
         if existing_blockers == 0:
-            self._seed_employee_blockers(employee, db)
+            for t in emp_tasks:
+                if (t.status or "").lower() in ("blocked", "pending"):
+                    db.add(BlockerItem(
+                        project_id=project_id,
+                        employee_id=employee.id,
+                        title=t.title,
+                        description=t.description or f"Task currently marked '{t.status}' for {employee.name}.",
+                        external_dependency=t.source_reference or "Project task board",
+                        required_assistance="Review task status and unblock dependencies during handover.",
+                        status="active",
+                    ))
 
-        # 6. Reconstruct Knowledge Gaps
+        # 3. Ground knowledge gaps in missing test/doc evidence for employee commits/PRs/responsibilities
         existing_gaps = db.query(KnowledgeGapItem).filter(
             KnowledgeGapItem.project_id == project_id,
-            KnowledgeGapItem.employee_id == employee_id
+            KnowledgeGapItem.employee_id == employee.id,
         ).count()
-
         if existing_gaps == 0:
-            self._seed_employee_knowledge_gaps(employee, db)
+            untested_prs = [pr for pr in emp_prs if not pr.has_tests]
+            for pr in untested_prs:
+                db.add(KnowledgeGapItem(
+                    project_id=project_id,
+                    employee_id=employee.id,
+                    title=f"PR #{pr.pr_number} ({pr.title}) lacks automated test coverage",
+                    category="code_without_tests",
+                    description=pr.review_notes or f"Pull request '{pr.title}' on branch '{pr.source_branch}' has no recorded tests.",
+                    affected_component=pr.source_branch,
+                    severity="medium",
+                ))
+            if not emp_commits and not emp_prs and not emp_tasks:
+                doc_count = db.query(DocumentChunk).filter(DocumentChunk.project_id == project_id).count()
+                db.add(KnowledgeGapItem(
+                    project_id=project_id,
+                    employee_id=employee.id,
+                    title=f"Limited attributed repository/task records for {employee.name}",
+                    category="missing_documentation",
+                    description=(
+                        f"Scanned {doc_count} project document chunks, 0 authored commits, and 0 assigned tasks for {employee.name} "
+                        f"({employee.role_title}). Connect a repository or upload role documentation to enrich evidence."
+                    ),
+                    affected_component=employee.department or "Engineering",
+                    severity="low",
+                ))
 
-        # 7. Generate Continuation Action Items for Successor
+        # 4. Generate grounded continuation checklist items if none exist yet
         existing_actions = db.query(ContinuationActionItem).filter(
             ContinuationActionItem.project_id == project_id,
-            ContinuationActionItem.departing_employee_id == employee_id
+            ContinuationActionItem.departing_employee_id == employee.id,
         ).count()
-
         if existing_actions == 0:
-            self._seed_continuation_actions(employee, db)
+            for t in emp_tasks:
+                if (t.status or "").lower() != "completed":
+                    db.add(ContinuationActionItem(
+                        project_id=project_id,
+                        departing_employee_id=employee.id,
+                        successor_id=employee.assigned_successor_id,
+                        phase="DAY_1" if (t.priority or "").lower() in ("critical", "high") else "WEEK_1",
+                        title=f"Continue: {t.title}",
+                        description=t.description or f"Assigned to {employee.name} (status: {t.status}).",
+                        priority=(t.priority or "medium").lower() if (t.priority or "").lower() in ("critical", "high", "medium") else "medium",
+                        is_completed=False,
+                        relevant_files=[],
+                        evidence_snippet=t.source_reference or "Project task board",
+                    ))
+            for pr in emp_prs:
+                if not pr.is_merged:
+                    db.add(ContinuationActionItem(
+                        project_id=project_id,
+                        departing_employee_id=employee.id,
+                        successor_id=employee.assigned_successor_id,
+                        phase="DAY_2_3",
+                        title=f"Review and resolve open PR #{pr.pr_number}: {pr.title}",
+                        description=pr.review_notes or pr.description or f"Open pull request from {pr.source_branch} to {pr.target_branch}.",
+                        priority="high",
+                        is_completed=False,
+                        relevant_files=[],
+                        evidence_snippet=f"Pull Request #{pr.pr_number}",
+                    ))
+            if not emp_tasks and not emp_prs:
+                resps = employee.responsibilities or []
+                scope_text = ", ".join(resps) if resps else employee.role_title
+                db.add(ContinuationActionItem(
+                    project_id=project_id,
+                    departing_employee_id=employee.id,
+                    successor_id=employee.assigned_successor_id,
+                    phase="DAY_1",
+                    title=f"Review handover scope for {employee.name} ({employee.role_title})",
+                    description=f"Verify operational ownership and documentation covering: {scope_text}.",
+                    priority="medium",
+                    is_completed=False,
+                    relevant_files=[],
+                    evidence_snippet=f"Employee profile {employee.employee_id_code or employee.id}",
+                ))
 
-        # 8. Check for any unresolved conflicts
-        existing_conflicts = db.query(ConflictItem).filter(
-            ConflictItem.project_id == project_id
-        ).count()
-
-        if existing_conflicts == 0:
-            self._seed_project_conflicts(project_id, db)
-
-        # 9. Update handover status to EVIDENCE_REVIEW
-        employee.handover_status = HandoverLifecycleStatus.EVIDENCE_REVIEW.value
-        employee.last_activity_date = now_str
-        db.commit()
-
-        return self.get_full_passport(employee_id, db)
+            # Surface high-severity project risks once if relevant
+            for risk in project_risks[:1]:
+                db.add(ContinuationActionItem(
+                    project_id=project_id,
+                    departing_employee_id=employee.id,
+                    successor_id=employee.assigned_successor_id,
+                    phase="DAY_30",
+                    title=f"Mitigate project risk: {risk.title}",
+                    description=risk.suggested_resolution or risk.description,
+                    priority="medium",
+                    is_completed=False,
+                    relevant_files=[],
+                    evidence_snippet=risk.source_reference or "Project risk register",
+                ))
 
     def get_full_passport(self, employee_id: int, db: Session) -> Dict[str, Any]:
         """Compile complete passport response for an employee."""
@@ -111,6 +270,10 @@ class EmployeePassportService:
         successor = None
         if employee.assigned_successor_id:
             successor = db.query(EmployeeProfile).filter(EmployeeProfile.id == employee.assigned_successor_id).first()
+
+        employee_resp = EmployeeProfileResponse.model_validate(employee)
+        employee_resp.successor_name = successor.name if successor else None
+        successor_resp = EmployeeProfileResponse.model_validate(successor) if successor else None
 
         timeline = db.query(WorkTimelineEvent).filter(
             WorkTimelineEvent.employee_id == employee_id
@@ -144,10 +307,16 @@ class EmployeePassportService:
             KnowledgeGapItem.employee_id == employee_id
         ).all()
 
-        tasks = db.query(Task).filter(
-            Task.project_id == employee.project_id,
-            Task.owner.ilike(f"%{employee.name.split()[0]}%")
-        ).all()
+        name_parts = (employee.name or "").strip().split()
+        first_name = name_parts[0] if name_parts else ""
+        tasks = (
+            db.query(Task).filter(
+                Task.project_id == employee.project_id,
+                Task.owner.ilike(f"%{first_name}%")
+            ).all()
+            if first_name
+            else []
+        )
 
         decisions = db.query(Decision).filter(
             Decision.project_id == employee.project_id
@@ -159,8 +328,8 @@ class EmployeePassportService:
         ).all()
 
         return {
-            "employee": employee,
-            "successor": successor,
+            "employee": employee_resp,
+            "successor": successor_resp,
             "timeline": timeline,
             "commits": commits,
             "pull_requests": prs,

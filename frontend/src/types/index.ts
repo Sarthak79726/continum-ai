@@ -284,7 +284,7 @@ export interface DatabaseSchemaRecord {
   description: string | null;
   columns: { name: string; type: string; nullable?: boolean; primary_key?: boolean; foreign_key?: string }[];
   relationships: { target: string; type: string }[];
-  foreign_keys: string[];
+  foreign_keys: (string | Record<string, any>)[];
   indexes: string[];
   migration_script: string | null;
   is_pending: boolean;

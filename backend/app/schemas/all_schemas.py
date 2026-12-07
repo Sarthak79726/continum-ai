@@ -1,6 +1,24 @@
-from datetime import datetime
-from typing import Optional, List, Dict, Any
-from pydantic import BaseModel, Field
+from datetime import datetime, timezone
+from typing import Optional, List, Dict, Any, Union
+from pydantic import BaseModel, Field, field_validator
+import numpy as np
+
+
+def _sanitize_numpy(value: Any) -> Any:
+    """Converts NumPy scalars/arrays into native Python primitives without relaxing type validation."""
+    if isinstance(value, np.ndarray):
+        return [_sanitize_numpy(v) for v in value.tolist()]
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.floating):
+        return float(value)
+    if isinstance(value, np.bool_):
+        return bool(value)
+    if isinstance(value, dict):
+        return {k: _sanitize_numpy(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_numpy(v) for v in value]
+    return value
 
 # --- AUTH & USER ---
 class UserBase(BaseModel):
@@ -174,6 +192,31 @@ class TaskResponse(TaskBase):
     evidence_id: Optional[int] = None
     created_at: datetime
 
+    @field_validator("status", mode="before")
+    @classmethod
+    def _default_status(cls, v):
+        return "pending" if v is None else v
+
+    @field_validator("priority", mode="before")
+    @classmethod
+    def _default_priority(cls, v):
+        return "medium" if v is None else v
+
+    @field_validator("owner", mode="before")
+    @classmethod
+    def _default_owner(cls, v):
+        return "Unassigned" if v is None else v
+
+    @field_validator("is_recommendation", mode="before")
+    @classmethod
+    def _default_rec(cls, v):
+        return False if v is None else _sanitize_numpy(v)
+
+    @field_validator("created_at", mode="before")
+    @classmethod
+    def _default_created_at(cls, v):
+        return datetime.now(timezone.utc) if v is None else v
+
     model_config = {"from_attributes": True}
 
 # --- DECISIONS ---
@@ -188,6 +231,11 @@ class DecisionResponse(DecisionCreate):
     id: int
     project_id: int
     created_at: datetime
+
+    @field_validator("created_at", mode="before")
+    @classmethod
+    def _default_created_at(cls, v):
+        return datetime.now(timezone.utc) if v is None else v
 
     model_config = {"from_attributes": True}
 
@@ -409,6 +457,26 @@ class EmployeeProfileResponse(EmployeeProfileBase):
     updated_at: datetime
     successor_name: Optional[str] = None
 
+    @field_validator("department", mode="before")
+    @classmethod
+    def _default_department(cls, v):
+        return "Engineering" if v is None else v
+
+    @field_validator("responsibilities", mode="before")
+    @classmethod
+    def _default_responsibilities(cls, v):
+        return [] if v is None else _sanitize_numpy(v)
+
+    @field_validator("handover_status", mode="before")
+    @classmethod
+    def _default_handover_status(cls, v):
+        return "ACTIVE" if v is None else v
+
+    @field_validator("created_at", "updated_at", mode="before")
+    @classmethod
+    def _default_timestamps(cls, v):
+        return datetime.now(timezone.utc) if v is None else v
+
     model_config = {"from_attributes": True}
 
 class CommitRecordResponse(BaseModel):
@@ -417,7 +485,7 @@ class CommitRecordResponse(BaseModel):
     employee_id: int
     commit_hash: str
     message: str
-    branch: str
+    branch: str = "main"
     changed_files: List[str] = []
     insertions: int = 0
     deletions: int = 0
@@ -426,6 +494,31 @@ class CommitRecordResponse(BaseModel):
     affected_modules: List[str] = []
     timestamp: Optional[str] = None
     source_url: Optional[str] = None
+
+    @field_validator("branch", mode="before")
+    @classmethod
+    def _default_branch(cls, v):
+        return "main" if v is None else v
+
+    @field_validator("changed_files", "affected_modules", mode="before")
+    @classmethod
+    def _default_lists(cls, v):
+        return [] if v is None else _sanitize_numpy(v)
+
+    @field_validator("insertions", "deletions", mode="before")
+    @classmethod
+    def _default_ints(cls, v):
+        return 0 if v is None else _sanitize_numpy(v)
+
+    @field_validator("is_merged", mode="before")
+    @classmethod
+    def _default_merged(cls, v):
+        return True if v is None else _sanitize_numpy(v)
+
+    @field_validator("has_tests", mode="before")
+    @classmethod
+    def _default_tests(cls, v):
+        return False if v is None else _sanitize_numpy(v)
 
     model_config = {"from_attributes": True}
 
@@ -437,13 +530,28 @@ class PullRequestRecordResponse(BaseModel):
     title: str
     description: Optional[str] = None
     source_branch: str
-    target_branch: str
+    target_branch: str = "main"
     is_merged: bool = False
     has_tests: bool = False
     open_review_comments: int = 0
     review_notes: Optional[str] = None
     timestamp: Optional[str] = None
     source_url: Optional[str] = None
+
+    @field_validator("target_branch", mode="before")
+    @classmethod
+    def _default_target_branch(cls, v):
+        return "main" if v is None else v
+
+    @field_validator("is_merged", "has_tests", mode="before")
+    @classmethod
+    def _default_bools(cls, v):
+        return False if v is None else _sanitize_numpy(v)
+
+    @field_validator("open_review_comments", mode="before")
+    @classmethod
+    def _default_comments(cls, v):
+        return 0 if v is None else _sanitize_numpy(v)
 
     model_config = {"from_attributes": True}
 
@@ -467,6 +575,36 @@ class APIEndpointRecordResponse(BaseModel):
     source_reference: Optional[str] = None
     last_modified: Optional[str] = None
 
+    @field_validator("request_params", "request_body", "response_structure", mode="before")
+    @classmethod
+    def _default_dicts(cls, v):
+        return {} if v is None else _sanitize_numpy(v)
+
+    @field_validator("database_tables", "frontend_callers", mode="before")
+    @classmethod
+    def _default_api_lists(cls, v):
+        return [] if v is None else _sanitize_numpy(v)
+
+    @field_validator("auth_required", mode="before")
+    @classmethod
+    def _default_auth_req(cls, v):
+        return True if v is None else _sanitize_numpy(v)
+
+    @field_validator("permissions_required", mode="before")
+    @classmethod
+    def _default_perms(cls, v):
+        return "Authenticated" if v is None else v
+
+    @field_validator("test_coverage_status", mode="before")
+    @classmethod
+    def _default_cov(cls, v):
+        return "MISSING_TESTS" if v is None else v
+
+    @field_validator("implementation_status", mode="before")
+    @classmethod
+    def _default_impl(cls, v):
+        return "COMPLETED" if v is None else v
+
     model_config = {"from_attributes": True}
 
 class DatabaseSchemaRecordResponse(BaseModel):
@@ -478,11 +616,21 @@ class DatabaseSchemaRecordResponse(BaseModel):
     description: Optional[str] = None
     columns: List[Dict[str, Any]] = []
     relationships: List[Dict[str, Any]] = []
-    foreign_keys: List[Dict[str, Any]] = []
+    foreign_keys: List[Union[str, Dict[str, Any]]] = []
     indexes: List[str] = []
     migration_script: Optional[str] = None
     is_pending: bool = False
     dependent_modules: List[str] = []
+
+    @field_validator("columns", "relationships", "foreign_keys", "indexes", "dependent_modules", mode="before")
+    @classmethod
+    def _default_schema_lists(cls, v):
+        return [] if v is None else _sanitize_numpy(v)
+
+    @field_validator("is_pending", mode="before")
+    @classmethod
+    def _default_pending(cls, v):
+        return False if v is None else _sanitize_numpy(v)
 
     model_config = {"from_attributes": True}
 
@@ -507,6 +655,21 @@ class BugDebtItemResponse(BaseModel):
     confidence_level: str = "HIGH"
     created_at: datetime
 
+    @field_validator("confidence_level", mode="before")
+    @classmethod
+    def _default_conf(cls, v):
+        return "HIGH" if v is None else v
+
+    @field_validator("line_number", mode="before")
+    @classmethod
+    def _sanitize_line(cls, v):
+        return _sanitize_numpy(v)
+
+    @field_validator("created_at", mode="before")
+    @classmethod
+    def _default_created_at(cls, v):
+        return datetime.now(timezone.utc) if v is None else v
+
     model_config = {"from_attributes": True}
 
 class BlockerItemResponse(BaseModel):
@@ -521,6 +684,16 @@ class BlockerItemResponse(BaseModel):
     status: str = "active"
     created_at: datetime
 
+    @field_validator("status", mode="before")
+    @classmethod
+    def _default_status(cls, v):
+        return "active" if v is None else v
+
+    @field_validator("created_at", mode="before")
+    @classmethod
+    def _default_created_at(cls, v):
+        return datetime.now(timezone.utc) if v is None else v
+
     model_config = {"from_attributes": True}
 
 class KnowledgeGapItemResponse(BaseModel):
@@ -533,6 +706,16 @@ class KnowledgeGapItemResponse(BaseModel):
     affected_component: Optional[str] = None
     severity: str = "medium"
     created_at: datetime
+
+    @field_validator("severity", mode="before")
+    @classmethod
+    def _default_severity(cls, v):
+        return "medium" if v is None else v
+
+    @field_validator("created_at", mode="before")
+    @classmethod
+    def _default_created_at(cls, v):
+        return datetime.now(timezone.utc) if v is None else v
 
     model_config = {"from_attributes": True}
 
@@ -548,6 +731,16 @@ class WorkTimelineEventResponse(BaseModel):
     verification_status: str = "VERIFIED"
     source_url: Optional[str] = None
     created_at: datetime
+
+    @field_validator("verification_status", mode="before")
+    @classmethod
+    def _default_verif(cls, v):
+        return "VERIFIED" if v is None else v
+
+    @field_validator("created_at", mode="before")
+    @classmethod
+    def _default_created_at(cls, v):
+        return datetime.now(timezone.utc) if v is None else v
 
     model_config = {"from_attributes": True}
 
@@ -566,6 +759,21 @@ class ContinuationActionItemResponse(BaseModel):
     relevant_files: List[str] = []
     evidence_snippet: Optional[str] = None
     created_at: datetime
+
+    @field_validator("relevant_files", mode="before")
+    @classmethod
+    def _default_files(cls, v):
+        return [] if v is None else _sanitize_numpy(v)
+
+    @field_validator("is_completed", mode="before")
+    @classmethod
+    def _default_completed(cls, v):
+        return False if v is None else _sanitize_numpy(v)
+
+    @field_validator("created_at", mode="before")
+    @classmethod
+    def _default_created_at(cls, v):
+        return datetime.now(timezone.utc) if v is None else v
 
     model_config = {"from_attributes": True}
 
@@ -616,7 +824,7 @@ class EmployeePassportResponse(BaseModel):
     continuation_plan: List[ContinuationActionItemResponse] = []
 
 class HandoverInitiateRequest(BaseModel):
-    departing_employee_id: int
+    departing_employee_id: Optional[int] = None
     successor_id: Optional[int] = None
     notes: Optional[str] = None
 

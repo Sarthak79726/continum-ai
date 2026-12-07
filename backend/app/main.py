@@ -4,6 +4,7 @@ import threading
 from contextlib import asynccontextmanager
 from urllib.parse import urlparse
 from fastapi import FastAPI, Request
+from fastapi.exceptions import ResponseValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -202,6 +203,27 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(ResponseValidationError)
+async def response_validation_exception_handler(request: Request, exc: ResponseValidationError):
+    safe_fields = [
+        {
+            "field": ".".join(str(p) for p in err.get("loc", ())),
+            "type": err.get("type", "validation_error"),
+        }
+        for err in exc.errors()
+    ]
+    logger.error(
+        "ResponseValidationError on %s %s: %s",
+        request.method,
+        request.url.path,
+        safe_fields,
+    )
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Response schema validation error."},
+    )
 
 
 @app.exception_handler(Exception)

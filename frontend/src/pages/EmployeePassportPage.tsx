@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   UserCheck,
   GitCommit,
@@ -51,21 +51,56 @@ export const EmployeePassportPage: React.FC = () => {
   const [successorId, setSuccessorId] = useState<number | ''>('');
   const [handoverNotes, setHandoverNotes] = useState('');
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [passportError, setPassportError] = useState<string | null>(null);
+
+  const selectedEmployeeIdRef = useRef<number | null>(null);
+  useEffect(() => {
+    selectedEmployeeIdRef.current = selectedEmployeeId;
+  }, [selectedEmployeeId]);
+  const projectReqIdRef = useRef(0);
+  const passportReqIdRef = useRef(0);
+  const passportAbortRef = useRef<AbortController | null>(null);
 
   // Load Projects on Mount
   useEffect(() => {
+    let active = true;
     projectApi.list().then((projs) => {
+      if (!active) return;
       setProjects(projs);
       if (projs.length > 0) {
         setSelectedProjectId(projs[0].id);
       }
-    }).catch(console.error);
+    }).catch((err) => {
+      if (active) {
+        console.error('Failed to load projects:', err);
+        setErrorMessage('Failed to load projects.');
+      }
+    });
+    return () => {
+      active = false;
+    };
   }, []);
 
   // Load Employees when Project changes
   useEffect(() => {
-    if (!selectedProjectId) return;
+    if (!selectedProjectId) {
+      setEmployees([]);
+      setSelectedEmployeeId(null);
+      setPassportData(null);
+      setPassportError(null);
+      return;
+    }
+    const reqId = ++projectReqIdRef.current;
+    passportAbortRef.current?.abort();
+    setEmployees([]);
+    setSelectedEmployeeId(null);
+    setPassportData(null);
+    setPassportError(null);
+    setErrorMessage(null);
+
     employeeApi.listByProject(selectedProjectId).then((emps) => {
+      if (reqId !== projectReqIdRef.current) return;
       setEmployees(emps);
       if (emps.length > 0) {
         // Prefer Rahul or first employee
@@ -75,61 +110,125 @@ export const EmployeePassportPage: React.FC = () => {
         setSelectedEmployeeId(null);
         setPassportData(null);
       }
-    }).catch(console.error);
+    }).catch((err) => {
+      if (reqId !== projectReqIdRef.current) return;
+      console.error('Failed to load employees:', err);
+      setErrorMessage('Failed to load project employee profiles.');
+    });
   }, [selectedProjectId]);
 
   // Load Full Passport when Employee changes
   useEffect(() => {
     if (!selectedEmployeeId) {
+      passportAbortRef.current?.abort();
       setPassportData(null);
+      setPassportError(null);
+      setIsLoading(false);
       return;
     }
     loadPassport(selectedEmployeeId);
+    return () => {
+      passportAbortRef.current?.abort();
+    };
   }, [selectedEmployeeId]);
 
   const loadPassport = async (empId: number) => {
+    passportAbortRef.current?.abort();
+    const controller = new AbortController();
+    passportAbortRef.current = controller;
+    const reqId = ++passportReqIdRef.current;
+
+    setPassportData(null);
+    setPassportError(null);
+    setErrorMessage(null);
+    setIsLoading(true);
+
     try {
-      setIsLoading(true);
-      const data = await employeeApi.getPassport(empId);
+      const data = await employeeApi.getPassport(empId, controller.signal);
+      if (reqId !== passportReqIdRef.current || selectedEmployeeIdRef.current !== empId) {
+        return;
+      }
       setPassportData(data);
-    } catch (err) {
+    } catch (err: any) {
+      if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') {
+        return;
+      }
+      if (reqId !== passportReqIdRef.current || selectedEmployeeIdRef.current !== empId) {
+        return;
+      }
       console.error('Failed to load employee passport:', err);
+      const detail = err?.response?.data?.detail;
+      setPassportData(null);
+      setPassportError(
+        typeof detail === 'string' && detail.trim()
+          ? detail
+          : 'Failed to load knowledge passport for this employee.'
+      );
     } finally {
-      setIsLoading(false);
+      if (reqId === passportReqIdRef.current) {
+        setIsLoading(false);
+      }
     }
   };
 
   const handleReconstruct = async () => {
-    if (!selectedEmployeeId) return;
+    const targetEmpId = selectedEmployeeId;
+    if (!targetEmpId) return;
+    passportAbortRef.current?.abort();
+    const reqId = ++passportReqIdRef.current;
+
     try {
       setIsReconstructing(true);
-      const data = await employeeApi.reconstruct(selectedEmployeeId);
+      setErrorMessage(null);
+      setStatusMessage(null);
+      const data = await employeeApi.reconstruct(targetEmpId);
+      if (reqId !== passportReqIdRef.current || selectedEmployeeIdRef.current !== targetEmpId) {
+        return;
+      }
       setPassportData(data);
+      setPassportError(null);
+      setEmployees((prev) =>
+        prev.map((emp) => (emp.id === data.employee.id ? data.employee : emp))
+      );
       setStatusMessage('Knowledge Passport reconstructed from authorized repository and document sources!');
       setTimeout(() => setStatusMessage(null), 4000);
-    } catch (err) {
+    } catch (err: any) {
+      if (reqId !== passportReqIdRef.current || selectedEmployeeIdRef.current !== targetEmpId) {
+        return;
+      }
       console.error(err);
-      setStatusMessage('Reconstruction failed.');
+      const detail = err?.response?.data?.detail;
+      setErrorMessage(
+        typeof detail === 'string' && detail.trim() ? `Reconstruction failed: ${detail}` : 'Reconstruction failed.'
+      );
     } finally {
-      setIsReconstructing(false);
+      if (reqId === passportReqIdRef.current) {
+        setIsReconstructing(false);
+      }
     }
   };
 
   const handleInitiateHandover = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedEmployeeId) return;
+    const targetEmpId = selectedEmployeeId;
+    if (!targetEmpId) return;
     try {
-      await employeeApi.initiateHandover(selectedEmployeeId, {
+      setErrorMessage(null);
+      await employeeApi.initiateHandover(targetEmpId, {
+        departing_employee_id: targetEmpId,
         successor_id: successorId ? Number(successorId) : undefined,
         notes: handoverNotes
       });
       setShowInitiateModal(false);
       setStatusMessage('Handover initiated successfully!');
-      loadPassport(selectedEmployeeId);
+      loadPassport(targetEmpId);
       setTimeout(() => setStatusMessage(null), 4000);
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
-      setStatusMessage('Failed to initiate handover.');
+      const detail = err?.response?.data?.detail;
+      setErrorMessage(
+        typeof detail === 'string' && detail.trim() ? detail : 'Failed to initiate handover.'
+      );
     }
   };
 
@@ -149,7 +248,8 @@ export const EmployeePassportPage: React.FC = () => {
     }
   };
 
-  const activeEmployee = passportData?.employee;
+  const activeEmployee =
+    passportData && passportData.employee.id === selectedEmployeeId ? passportData.employee : undefined;
 
   return (
     <div className="space-y-6">
@@ -187,6 +287,13 @@ export const EmployeePassportPage: React.FC = () => {
           </select>
         </div>
       </div>
+
+      {errorMessage && (
+        <div className="p-3 bg-rose-500/10 border border-rose-500/40 rounded-xl text-rose-300 text-xs flex items-center justify-between animate-fadeIn">
+          <span>{errorMessage}</span>
+          <button onClick={() => setErrorMessage(null)} className="text-rose-400 hover:text-white">✕</button>
+        </div>
+      )}
 
       {statusMessage && (
         <div className="p-3 bg-teal-500/10 border border-teal-500/40 rounded-xl text-teal-300 text-xs flex items-center justify-between animate-fadeIn">
@@ -443,7 +550,7 @@ export const EmployeePassportPage: React.FC = () => {
                     Tacit Knowledge Gaps Identified
                   </div>
                   <p className="text-xs text-slate-400 leading-relaxed">
-                    AI identified <strong>{passportData.knowledge_gaps.length} areas</strong> where Rahul held exclusive institutional knowledge with minimal repository documentation.
+                    AI identified <strong>{passportData.knowledge_gaps.length} areas</strong> where {activeEmployee.name} held exclusive institutional knowledge with minimal repository documentation.
                   </p>
                   <div className="mt-3 space-y-2">
                     {passportData.knowledge_gaps.map((gap) => (
@@ -648,6 +755,23 @@ export const EmployeePassportPage: React.FC = () => {
                         <strong>Key Columns:</strong> {schema.columns.map(c => c.name).join(', ')}
                       </div>
                     )}
+                    {schema.foreign_keys && schema.foreign_keys.length > 0 && (
+                      <div className="mt-1.5 text-[11px] text-slate-400">
+                        <strong>Foreign Keys:</strong>{' '}
+                        {schema.foreign_keys
+                          .map((fk) =>
+                            typeof fk === 'string'
+                              ? fk
+                              : [fk.column, fk.references || fk.target].filter(Boolean).join(' -> ') || JSON.stringify(fk)
+                          )
+                          .join(', ')}
+                      </div>
+                    )}
+                    {schema.indexes && schema.indexes.length > 0 && (
+                      <div className="mt-1 text-[11px] text-slate-400">
+                        <strong>Indexes:</strong> {schema.indexes.join(', ')}
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
@@ -793,14 +917,16 @@ export const EmployeePassportPage: React.FC = () => {
               </div>
 
               {/* Group By Phase */}
-              {['DAY_1', 'DAY_2_3', 'WEEK_1', 'DAY_30'].map((phaseKey) => {
+              {['DAY_1', 'DAY_2_3', 'WEEK_1', 'DAY_30', 'DAY_60', 'DAY_90'].map((phaseKey) => {
                 const items = passportData.continuation_plan.filter((i) => i.phase === phaseKey);
                 if (items.length === 0) return null;
                 const phaseTitle =
                   phaseKey === 'DAY_1' ? 'Phase 1: Day 1 Immediate Onboarding' :
                   phaseKey === 'DAY_2_3' ? 'Phase 2: Days 2–3 Bug Resolution & Pipeline Setup' :
                   phaseKey === 'WEEK_1' ? 'Phase 3: Week 1 Integration & Feature Continuation' :
-                  'Phase 4: Day 30+ Long-Term Architectural Roadmap';
+                  phaseKey === 'DAY_30' ? 'Phase 4: Day 30 Architectural Review & Ownership' :
+                  phaseKey === 'DAY_60' ? 'Phase 5: Day 60 Cross-Service Reliability' :
+                  'Phase 6: Day 90+ Long-Term Architectural Roadmap';
 
                 return (
                   <div key={phaseKey} className="space-y-3">
@@ -861,6 +987,17 @@ export const EmployeePassportPage: React.FC = () => {
               })}
             </div>
           )}
+        </div>
+      ) : selectedEmployeeId && passportError ? (
+        <div className="p-10 text-center bg-rose-950/20 border border-rose-500/40 rounded-2xl space-y-3">
+          <p className="text-sm font-semibold text-rose-300">Failed to load Employee Knowledge Passport</p>
+          <p className="text-xs text-rose-200/80 max-w-md mx-auto">{passportError}</p>
+          <button
+            onClick={() => loadPassport(selectedEmployeeId)}
+            className="px-4 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-200 text-xs font-medium transition-colors"
+          >
+            Retry Loading Passport
+          </button>
         </div>
       ) : (
         <div className="p-12 text-center text-slate-500 bg-slate-900 border border-slate-800 rounded-2xl">

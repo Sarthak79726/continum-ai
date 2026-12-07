@@ -68,17 +68,40 @@ export const IncomingWorkspacePage: React.FC = () => {
   }, [selectedProjectId]);
 
   useEffect(() => {
-    if (!departingEmployee) return;
+    if (!departingEmployee) {
+      setPassportData(null);
+      return;
+    }
+    const controller = new AbortController();
+    let cancelled = false;
     setIsLoading(true);
-    employeeApi.getPassport(departingEmployee.id).then((data) => {
-      setPassportData(data);
-      if (departingEmployee.handover_status === 'COMPLETED' || departingEmployee.handover_status === 'ACKNOWLEDGED') {
-        setAcknowledgementInfo({
-          acknowledged_at: new Date().toISOString(),
-          acknowledged_by: incomingEmployee?.name || 'Incoming Developer'
-        });
-      }
-    }).catch(console.error).finally(() => setIsLoading(false));
+    setPassportData(null);
+    employeeApi
+      .getPassport(departingEmployee.id, controller.signal)
+      .then((data) => {
+        if (cancelled) return;
+        setPassportData(data);
+        if (departingEmployee.handover_status === 'COMPLETED' || departingEmployee.handover_status === 'ACKNOWLEDGED') {
+          setAcknowledgementInfo({
+            acknowledged_at: new Date().toISOString(),
+            acknowledged_by: incomingEmployee?.name || 'Incoming Developer'
+          });
+        }
+      })
+      .catch((err) => {
+        if (!cancelled && err?.name !== 'CanceledError' && err?.code !== 'ERR_CANCELED') {
+          console.error(err);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
   }, [departingEmployee, incomingEmployee]);
 
   const handleToggleChecklist = async (actionId: number) => {
