@@ -7,6 +7,8 @@ import httpx
 import numpy as np
 import pytest
 
+from pydantic import ValidationError
+
 from app.core.security import create_access_token, get_password_hash
 from app.database.session import SessionLocal
 from app.main import app
@@ -22,7 +24,11 @@ from app.models.all_models import (
     User,
     UserRole,
 )
-from app.schemas.all_schemas import EmployeePassportResponse
+from app.schemas.all_schemas import (
+    DatabaseSchemaRecordResponse,
+    EmployeePassportResponse,
+    ForeignKeyReference,
+)
 from app.services.sample_data.generator import load_sample_dataset
 
 
@@ -108,7 +114,11 @@ def test_http_get_and_reconstruct_all_demo_employees():
 
                 if "rahul" in emp_name.lower():
                     assert len(validated_rec.schema_records) >= 1
-                    assert any(isinstance(fk, str) for sr in validated_rec.schema_records for fk in sr.foreign_keys)
+                    assert all(
+                        isinstance(fk, ForeignKeyReference) and bool(fk.references)
+                        for sr in validated_rec.schema_records
+                        for fk in sr.foreign_keys
+                    )
                 else:
                     bug_files = [b.file_path or "" for b in validated_rec.bugs_and_debt]
                     assert not any("payments.py" in fp for fp in bug_files), (
@@ -434,11 +444,262 @@ def test_postgres_nullable_columns_mixed_foreign_keys_and_numpy_scalars():
     assert validated.employee.id == 7
     assert validated.commits[0].insertions == 24
     assert validated.commits[0].changed_files == ["backend/app/database/session.py"]
-    assert validated.schema_records[0].foreign_keys[0] == "users.id"
-    assert isinstance(validated.schema_records[0].foreign_keys[1], dict)
+    assert isinstance(validated.schema_records[0].foreign_keys[0], ForeignKeyReference)
+    assert validated.schema_records[0].foreign_keys[0].references == "users.id"
+    assert validated.schema_records[0].foreign_keys[0].target_table == "users"
+    assert validated.schema_records[0].foreign_keys[0].target_column == "id"
+    assert validated.schema_records[0].foreign_keys[0].column is None
+    assert validated.schema_records[0].foreign_keys[1].references == "projects.id"
+    assert validated.schema_records[0].foreign_keys[1].column == "project_id"
     assert validated.tasks[0].is_recommendation is True
     assert validated.tasks[0].status == "pending"
     assert validated.bugs_and_debt[0].line_number == 88
+
+
+def test_exact_production_foreign_keys_and_canonical_normalization():
+    """
+    Reproduces the exact 3 legacy PostgreSQL foreign_keys errors from production logs:
+      - schema_records[1].foreign_keys = ['users.id', 'departments.id']
+      - schema_records[2].foreign_keys = ['student_profiles.id']
+    Verifies GET /api/employees/{id}/passport normalizes them to canonical
+    ForeignKeyReference objects without DB reset, preserves dict metadata, handles
+    empty/nullable/malformed legacy records safely, and produces canonical dicts on re-seed.
+    """
+    admin_id, _, _, token = _get_or_create_demo_admin_and_project()
+    db = SessionLocal()
+    proj = Project(
+        name=f"Legacy FK Compat Test {uuid.uuid4().hex[:6]}",
+        description="Reproduces Render production foreign_keys legacy strings and mixed records",
+        owner_id=admin_id,
+        is_demo=True,
+    )
+    db.add(proj)
+    db.commit()
+    db.refresh(proj)
+
+    try:
+        db.add(ProjectMembership(project_id=proj.id, user_id=admin_id, role=UserRole.ADMIN.value))
+        emp = EmployeeProfile(
+            project_id=proj.id,
+            name="Rahul Sharma",
+            employee_id_code="ENG-LEGACY-02",
+            role_title="Lead Backend Engineer",
+            department="Engineering",
+            handover_status=HandoverLifecycleStatus.ACTIVE.value,
+        )
+        db.add(emp)
+        db.commit()
+        db.refresh(emp)
+
+        # Index 0: empty foreign_keys
+        db.add(
+            DatabaseSchemaRecord(
+                project_id=proj.id,
+                employee_id=emp.id,
+                model_name="User",
+                table_name="users",
+                foreign_keys=[],
+            )
+        )
+        # Index 1: exact production error #1 & #2 ('users.id', 'departments.id')
+        db.add(
+            DatabaseSchemaRecord(
+                project_id=proj.id,
+                employee_id=emp.id,
+                model_name="StudentProfile",
+                table_name="student_profiles",
+                foreign_keys=["users.id", "departments.id"],
+            )
+        )
+        # Index 2: exact production error #3 ('student_profiles.id')
+        db.add(
+            DatabaseSchemaRecord(
+                project_id=proj.id,
+                employee_id=emp.id,
+                model_name="PaymentTransaction",
+                table_name="payment_transactions",
+                foreign_keys=["student_profiles.id"],
+            )
+        )
+        # Index 3: mixed legacy + dict with metadata + malformed legacy entries + None/empty
+        db.add(
+            DatabaseSchemaRecord(
+                project_id=proj.id,
+                employee_id=emp.id,
+                model_name="Enrollment",
+                table_name="enrollments",
+                foreign_keys=[
+                    None,
+                    "",
+                    12345,
+                    {},
+                    "courses.id",
+                    {
+                        "column": "term_id",
+                        "references": "academic_terms.id",
+                        "on_delete": "CASCADE",
+                        "constraint_name": "fk_enrollment_term",
+                    },
+                ],
+            )
+        )
+        # Index 4: NULL foreign_keys JSON column (PostgreSQL nullable column)
+        db.add(
+            DatabaseSchemaRecord(
+                project_id=proj.id,
+                employee_id=emp.id,
+                model_name="AuditMarker",
+                table_name="audit_markers",
+                foreign_keys=None,
+            )
+        )
+        db.commit()
+        emp_id = emp.id
+    finally:
+        db.close()
+
+    async def _run():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            resp = await client.get(
+                f"/api/employees/{emp_id}/passport",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert resp.status_code == 200, resp.text
+            payload = resp.json()
+            validated = EmployeePassportResponse.model_validate(payload)
+            records = validated.schema_records
+            assert len(records) == 5
+
+            assert records[0].foreign_keys == []
+            assert [fk.references for fk in records[1].foreign_keys] == ["users.id", "departments.id"]
+            assert records[1].foreign_keys[0].target_table == "users"
+            assert records[1].foreign_keys[0].target_column == "id"
+            assert records[1].foreign_keys[0].column is None  # Does not invent unknown column
+            assert [fk.references for fk in records[2].foreign_keys] == ["student_profiles.id"]
+
+            assert [fk.references for fk in records[3].foreign_keys] == [
+                "courses.id",
+                "academic_terms.id",
+            ]
+            assert records[3].foreign_keys[1].column == "term_id"
+            assert records[3].foreign_keys[1].on_delete == "CASCADE"
+            assert records[3].foreign_keys[1].constraint_name == "fk_enrollment_term"
+            assert records[4].foreign_keys == []
+
+    try:
+        asyncio.run(_run())
+
+        # Direct schema validation: preserves dotless string without inventing column,
+        # and still enforces strict Pydantic validation on invalid explicit objects.
+        dotless = DatabaseSchemaRecordResponse.model_validate(
+            {
+                "id": 99,
+                "project_id": 1,
+                "model_name": "TenantLink",
+                "table_name": "tenant_links",
+                "foreign_keys": ["tenants"],
+            }
+        )
+        assert dotless.foreign_keys[0].references == "tenants"
+        assert dotless.foreign_keys[0].target_table is None
+        assert dotless.foreign_keys[0].target_column is None
+
+        with pytest.raises(ValidationError):
+            DatabaseSchemaRecordResponse.model_validate(
+                {
+                    "id": 100,
+                    "project_id": 1,
+                    "model_name": "InvalidFK",
+                    "table_name": "invalid_fk",
+                    "foreign_keys": [{"references": 123}],
+                }
+            )
+    finally:
+        db = SessionLocal()
+        try:
+            for orphan in db.query(Project).filter(Project.name.like("Legacy FK Compat Test %")).all():
+                db.delete(orphan)
+            db.commit()
+        finally:
+            db.close()
+
+
+def test_reconstruct_produces_canonical_foreign_keys_for_future_records():
+    """
+    Verifies newly seeded DatabaseSchemaRecord entries generated by reconstruction
+    store canonical dict foreign_keys with column, target_table, target_column, references.
+    """
+    admin_id, _, _, token = _get_or_create_demo_admin_and_project()
+    db = SessionLocal()
+    proj = Project(
+        name=f"Canonical FK Seed Test {uuid.uuid4().hex[:6]}",
+        description="Canonical producer test",
+        owner_id=admin_id,
+        is_demo=True,
+    )
+    db.add(proj)
+    db.commit()
+    db.refresh(proj)
+
+    try:
+        db.add(ProjectMembership(project_id=proj.id, user_id=admin_id, role=UserRole.ADMIN.value))
+        emp = EmployeeProfile(
+            project_id=proj.id,
+            name="Rahul Sharma",
+            employee_id_code="ENG-CANON-02",
+            role_title="Lead Backend Engineer",
+            department="Engineering",
+            handover_status=HandoverLifecycleStatus.ACTIVE.value,
+        )
+        db.add(emp)
+        db.commit()
+        db.refresh(emp)
+        emp_id = emp.id
+    finally:
+        db.close()
+
+    async def _run():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            resp = await client.post(
+                f"/api/employees/{emp_id}/reconstruct",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert resp.status_code == 200, resp.text
+            validated = EmployeePassportResponse.model_validate(resp.json())
+            assert len(validated.schema_records) == 3
+            student_fks = validated.schema_records[1].foreign_keys
+            assert student_fks[0].column == "user_id"
+            assert student_fks[0].target_table == "users"
+            assert student_fks[0].target_column == "id"
+            assert student_fks[0].references == "users.id"
+            assert student_fks[1].column == "department_id"
+            assert student_fks[1].references == "departments.id"
+
+    try:
+        asyncio.run(_run())
+        db_check = SessionLocal()
+        try:
+            stored = (
+                db_check.query(DatabaseSchemaRecord)
+                .filter(DatabaseSchemaRecord.employee_id == emp_id)
+                .order_by(DatabaseSchemaRecord.id.asc())
+                .all()
+            )
+            assert isinstance(stored[1].foreign_keys[0], dict)
+            assert stored[1].foreign_keys[0]["column"] == "user_id"
+            assert stored[1].foreign_keys[0]["references"] == "users.id"
+        finally:
+            db_check.close()
+    finally:
+        db = SessionLocal()
+        try:
+            for orphan in db.query(Project).filter(Project.name.like("Canonical FK Seed Test %")).all():
+                db.delete(orphan)
+            db.commit()
+        finally:
+            db.close()
 
 
 def test_failed_reconstruction_rolls_back_atomically():

@@ -1,5 +1,6 @@
 from typing import Dict, Any, List, Optional
 from datetime import datetime, timezone
+import logging
 from sqlalchemy.orm import Session
 
 from app.models.all_models import (
@@ -10,7 +11,13 @@ from app.models.all_models import (
     Risk, DocumentChunk, HandoverReport, HandoverLifecycleStatus,
     BugClassification, PriorityLevel, VerificationStatus, Project
 )
-from app.schemas.all_schemas import EmployeePassportResponse, EmployeeProfileResponse
+from app.schemas.all_schemas import (
+    EmployeePassportResponse,
+    EmployeeProfileResponse,
+    normalize_foreign_keys,
+)
+
+logger = logging.getLogger("continuum.passport")
 
 class EmployeePassportService:
     """
@@ -291,9 +298,12 @@ class EmployeePassportService:
             APIEndpointRecord.employee_id == employee_id
         ).all()
 
-        schemas = db.query(DatabaseSchemaRecord).filter(
-            DatabaseSchemaRecord.employee_id == employee_id
-        ).all()
+        schemas = [
+            self._serialize_schema_record(rec)
+            for rec in db.query(DatabaseSchemaRecord).filter(
+                DatabaseSchemaRecord.employee_id == employee_id
+            ).all()
+        ]
 
         bugs = db.query(BugDebtItem).filter(
             BugDebtItem.employee_id == employee_id
@@ -523,6 +533,37 @@ class EmployeePassportService:
             )
             db.add(rec)
 
+    def _serialize_schema_record(self, rec: DatabaseSchemaRecord) -> Dict[str, Any]:
+        """Normalizes DB schema records (including legacy string or malformed foreign_keys) without mutating DB."""
+        raw_fk = rec.foreign_keys
+        normalized_fks = normalize_foreign_keys(raw_fk, drop_malformed=True)
+        if isinstance(raw_fk, list):
+            non_empty_raw = sum(
+                1 for item in raw_fk
+                if item is not None and not (isinstance(item, str) and not item.strip())
+            )
+            if len(normalized_fks) < non_empty_raw:
+                logger.warning(
+                    "Dropped %s malformed legacy foreign_key entries on schema_record id=%s",
+                    non_empty_raw - len(normalized_fks),
+                    rec.id,
+                )
+        return {
+            "id": rec.id,
+            "project_id": rec.project_id,
+            "employee_id": rec.employee_id,
+            "model_name": rec.model_name,
+            "table_name": rec.table_name,
+            "description": rec.description,
+            "columns": rec.columns if rec.columns is not None else [],
+            "relationships": rec.relationships if rec.relationships is not None else [],
+            "foreign_keys": normalized_fks,
+            "indexes": rec.indexes if rec.indexes is not None else [],
+            "migration_script": rec.migration_script,
+            "is_pending": bool(rec.is_pending) if rec.is_pending is not None else False,
+            "dependent_modules": rec.dependent_modules if rec.dependent_modules is not None else [],
+        }
+
     def _seed_employee_schema_records(self, employee: EmployeeProfile, db: Session):
         """Seed database schema models developed by employee."""
         schemas = [
@@ -556,7 +597,20 @@ class EmployeePassportService:
                     {"name": "year_of_study", "type": "Integer"}
                 ],
                 "relationships": [{"target": "user", "type": "many-to-one"}, {"target": "department", "type": "many-to-one"}],
-                "foreign_keys": ["users.id", "departments.id"],
+                "foreign_keys": [
+                    {
+                        "column": "user_id",
+                        "target_table": "users",
+                        "target_column": "id",
+                        "references": "users.id",
+                    },
+                    {
+                        "column": "department_id",
+                        "target_table": "departments",
+                        "target_column": "id",
+                        "references": "departments.id",
+                    },
+                ],
                 "indexes": ["ix_students_matric"],
                 "migration_script": "alembic/versions/init_schema.py",
                 "is_pending": False,
@@ -574,7 +628,14 @@ class EmployeePassportService:
                     {"name": "status", "type": "String(50)", "default": "PENDING"}
                 ],
                 "relationships": [{"target": "student", "type": "many-to-one"}],
-                "foreign_keys": ["student_profiles.id"],
+                "foreign_keys": [
+                    {
+                        "column": "student_id",
+                        "target_table": "student_profiles",
+                        "target_column": "id",
+                        "references": "student_profiles.id",
+                    },
+                ],
                 "indexes": ["ix_payments_gateway_ref"],
                 "migration_script": "Draft in PR #51",
                 "is_pending": True,

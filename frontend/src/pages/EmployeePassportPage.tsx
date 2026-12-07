@@ -25,6 +25,11 @@ import {
   employeeApi
 } from '../services/api';
 import {
+  formatForeignKeyReference,
+  getActiveEmployeeFromPassport,
+  shouldApplyPassportResponse,
+} from '../utils/passportHelpers';
+import {
   Project,
   EmployeeProfile,
   EmployeePassportData,
@@ -145,7 +150,14 @@ export const EmployeePassportPage: React.FC = () => {
 
     try {
       const data = await employeeApi.getPassport(empId, controller.signal);
-      if (reqId !== passportReqIdRef.current || selectedEmployeeIdRef.current !== empId) {
+      if (
+        !shouldApplyPassportResponse({
+          requestId: reqId,
+          currentRequestId: passportReqIdRef.current,
+          targetEmployeeId: empId,
+          selectedEmployeeId: selectedEmployeeIdRef.current,
+        })
+      ) {
         return;
       }
       setPassportData(data);
@@ -153,7 +165,14 @@ export const EmployeePassportPage: React.FC = () => {
       if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') {
         return;
       }
-      if (reqId !== passportReqIdRef.current || selectedEmployeeIdRef.current !== empId) {
+      if (
+        !shouldApplyPassportResponse({
+          requestId: reqId,
+          currentRequestId: passportReqIdRef.current,
+          targetEmployeeId: empId,
+          selectedEmployeeId: selectedEmployeeIdRef.current,
+        })
+      ) {
         return;
       }
       console.error('Failed to load employee passport:', err);
@@ -182,7 +201,14 @@ export const EmployeePassportPage: React.FC = () => {
       setErrorMessage(null);
       setStatusMessage(null);
       const data = await employeeApi.reconstruct(targetEmpId);
-      if (reqId !== passportReqIdRef.current || selectedEmployeeIdRef.current !== targetEmpId) {
+      if (
+        !shouldApplyPassportResponse({
+          requestId: reqId,
+          currentRequestId: passportReqIdRef.current,
+          targetEmployeeId: targetEmpId,
+          selectedEmployeeId: selectedEmployeeIdRef.current,
+        })
+      ) {
         return;
       }
       setPassportData(data);
@@ -193,7 +219,14 @@ export const EmployeePassportPage: React.FC = () => {
       setStatusMessage('Knowledge Passport reconstructed from authorized repository and document sources!');
       setTimeout(() => setStatusMessage(null), 4000);
     } catch (err: any) {
-      if (reqId !== passportReqIdRef.current || selectedEmployeeIdRef.current !== targetEmpId) {
+      if (
+        !shouldApplyPassportResponse({
+          requestId: reqId,
+          currentRequestId: passportReqIdRef.current,
+          targetEmployeeId: targetEmpId,
+          selectedEmployeeId: selectedEmployeeIdRef.current,
+        })
+      ) {
         return;
       }
       console.error(err);
@@ -248,8 +281,7 @@ export const EmployeePassportPage: React.FC = () => {
     }
   };
 
-  const activeEmployee =
-    passportData && passportData.employee.id === selectedEmployeeId ? passportData.employee : undefined;
+  const activeEmployee = getActiveEmployeeFromPassport(passportData, selectedEmployeeId);
 
   return (
     <div className="space-y-6">
@@ -759,11 +791,8 @@ export const EmployeePassportPage: React.FC = () => {
                       <div className="mt-1.5 text-[11px] text-slate-400">
                         <strong>Foreign Keys:</strong>{' '}
                         {schema.foreign_keys
-                          .map((fk) =>
-                            typeof fk === 'string'
-                              ? fk
-                              : [fk.column, fk.references || fk.target].filter(Boolean).join(' -> ') || JSON.stringify(fk)
-                          )
+                          .map((fk) => formatForeignKeyReference(fk))
+                          .filter(Boolean)
                           .join(', ')}
                       </div>
                     )}

@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from typing import Optional, List, Dict, Any, Union
+from typing import Optional, List, Dict, Any
 from pydantic import BaseModel, Field, field_validator
 import numpy as np
 
@@ -607,6 +607,126 @@ class APIEndpointRecordResponse(BaseModel):
 
     model_config = {"from_attributes": True}
 
+class ForeignKeyReference(BaseModel):
+    """Canonical representation of a database schema foreign-key reference."""
+
+    column: Optional[str] = None
+    target_table: Optional[str] = None
+    target_column: Optional[str] = None
+    references: str
+    on_delete: Optional[str] = None
+    on_update: Optional[str] = None
+    constraint_name: Optional[str] = None
+
+    model_config = {"extra": "allow"}
+
+
+def _split_reference_parts(reference: str) -> tuple[Optional[str], Optional[str]]:
+    """Splits a 'table.column' string into (target_table, target_column) without inventing missing parts."""
+    if "." not in reference:
+        return None, None
+    table_part, col_part = [part.strip() for part in reference.split(".", 1)]
+    if table_part and col_part:
+        return table_part, col_part
+    return None, None
+
+
+def _normalize_foreign_key_entry(entry: Any) -> Optional[Dict[str, Any]]:
+    """
+    Normalizes a single foreign-key value (legacy string or canonical/partial dict)
+    into the canonical dictionary structure while preserving existing metadata.
+    Returns None for empty/null legacy placeholders; raises ValueError if malformed.
+    """
+    if entry is None:
+        return None
+
+    clean = _sanitize_numpy(entry)
+    if isinstance(clean, BaseModel):
+        clean = clean.model_dump()
+
+    if isinstance(clean, str):
+        ref = clean.strip()
+        if not ref:
+            return None
+        target_table, target_column = _split_reference_parts(ref)
+        return {
+            "column": None,
+            "target_table": target_table,
+            "target_column": target_column,
+            "references": ref,
+        }
+
+    if isinstance(clean, dict):
+        if not clean or all(v is None or (isinstance(v, str) and not v.strip()) for v in clean.values()):
+            return None
+
+        normalized = dict(clean)
+        raw_ref = normalized.get("references")
+        if raw_ref is None and normalized.get("target") is not None:
+            raw_ref = normalized.get("target")
+
+        raw_table = normalized.get("target_table")
+        raw_target_col = normalized.get("target_column")
+
+        if raw_ref is None:
+            if isinstance(raw_table, str) and raw_table.strip():
+                t_clean = raw_table.strip()
+                if isinstance(raw_target_col, str) and raw_target_col.strip():
+                    raw_ref = f"{t_clean}.{raw_target_col.strip()}"
+                else:
+                    raw_ref = t_clean
+
+        if not isinstance(raw_ref, str) or not raw_ref.strip():
+            raise ValueError("Foreign key dict requires a non-empty string 'references' or target")
+
+        ref_str = raw_ref.strip()
+        inferred_table, inferred_col = _split_reference_parts(ref_str)
+
+        normalized["references"] = ref_str
+        if normalized.get("target_table") is None and inferred_table is not None:
+            normalized["target_table"] = inferred_table
+        if normalized.get("target_column") is None and inferred_col is not None:
+            normalized["target_column"] = inferred_col
+        normalized.setdefault("column", None)
+        return normalized
+
+    raise ValueError(f"Unsupported foreign key entry type: {type(clean).__name__}")
+
+
+def normalize_foreign_keys(raw_value: Any, *, drop_malformed: bool = False) -> List[Any]:
+    """
+    Normalizes database schema foreign_keys across legacy strings, canonical dicts,
+    empty/null values, and malformed legacy JSON records.
+    """
+    if raw_value is None:
+        return []
+
+    clean_value = _sanitize_numpy(raw_value)
+    if isinstance(clean_value, str):
+        items: List[Any] = [clean_value]
+    elif isinstance(clean_value, dict):
+        items = [clean_value]
+    elif isinstance(clean_value, (list, tuple)):
+        items = list(clean_value)
+    else:
+        if drop_malformed:
+            return []
+        return [clean_value]
+
+    normalized_items: List[Any] = []
+    for item in items:
+        try:
+            normalized = _normalize_foreign_key_entry(item)
+        except ValueError:
+            if drop_malformed:
+                continue
+            normalized_items.append(item)
+            continue
+        if normalized is not None:
+            normalized_items.append(normalized)
+    return normalized_items
+
+
 class DatabaseSchemaRecordResponse(BaseModel):
     id: int
     project_id: int
@@ -616,13 +736,18 @@ class DatabaseSchemaRecordResponse(BaseModel):
     description: Optional[str] = None
     columns: List[Dict[str, Any]] = []
     relationships: List[Dict[str, Any]] = []
-    foreign_keys: List[Union[str, Dict[str, Any]]] = []
+    foreign_keys: List[ForeignKeyReference] = []
     indexes: List[str] = []
     migration_script: Optional[str] = None
     is_pending: bool = False
     dependent_modules: List[str] = []
 
-    @field_validator("columns", "relationships", "foreign_keys", "indexes", "dependent_modules", mode="before")
+    @field_validator("foreign_keys", mode="before")
+    @classmethod
+    def _normalize_foreign_keys(cls, v):
+        return normalize_foreign_keys(v, drop_malformed=False)
+
+    @field_validator("columns", "relationships", "indexes", "dependent_modules", mode="before")
     @classmethod
     def _default_schema_lists(cls, v):
         return [] if v is None else _sanitize_numpy(v)

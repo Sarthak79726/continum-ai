@@ -275,6 +275,17 @@ export interface APIEndpointRecord {
   last_modified: string | null;
 }
 
+export interface ForeignKeyReference {
+  column?: string | null;
+  target_table?: string | null;
+  target_column?: string | null;
+  references: string;
+  on_delete?: string | null;
+  on_update?: string | null;
+  constraint_name?: string | null;
+  [key: string]: unknown;
+}
+
 export interface DatabaseSchemaRecord {
   id: number;
   project_id: number;
@@ -284,7 +295,7 @@ export interface DatabaseSchemaRecord {
   description: string | null;
   columns: { name: string; type: string; nullable?: boolean; primary_key?: boolean; foreign_key?: string }[];
   relationships: { target: string; type: string }[];
-  foreign_keys: (string | Record<string, any>)[];
+  foreign_keys: (ForeignKeyReference | string)[];
   indexes: string[];
   migration_script: string | null;
   is_pending: boolean;
