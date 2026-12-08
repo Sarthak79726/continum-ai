@@ -4,11 +4,27 @@ from datetime import datetime, timezone
 
 from app.models.all_models import (
     Project, HandoverReport, Task, Decision, Risk, Dependency,
-    ExtractedKnowledge, Evidence, Document, User,
+    ExtractedKnowledge, Evidence, Document, User, SourceConnection,
     EmployeeProfile, CommitRecord, PullRequestRecord,
     APIEndpointRecord, DatabaseSchemaRecord,
     BugDebtItem, BlockerItem, KnowledgeGapItem, ContinuationActionItem
 )
+
+
+def _matches_contributor(text: str, emp: EmployeeProfile) -> bool:
+    hay = (text or "").lower()
+    if not hay:
+        return False
+    tokens = [emp.name.lower()]
+    first = emp.name.split()[0].lower() if emp.name else ""
+    if len(first) >= 3:
+        tokens.append(first)
+    if emp.employee_id_code:
+        handle = emp.employee_id_code.replace("gh:", "").strip().lower()
+        if len(handle) >= 3:
+            tokens.append(handle)
+    return any(tok in hay for tok in tokens)
+
 
 def build_handover_content(
     db: Session,
@@ -17,22 +33,19 @@ def build_handover_content(
     creator_name: str = "Lead Engineer",
     departing_employee_id: Optional[int] = None,
     successor_employee_id: Optional[int] = None,
+    report_status: str = "pending_review",
 ) -> Dict[str, Any]:
     """
-    Constructs the 14-section comprehensive handover report content
-    from extracted and verified project state, strictly scoped to departing_employee_id when supplied.
+    Constructs the comprehensive multi-section handover report content from extracted and
+    verified project state, strictly scoped to departing_employee_id when supplied.
     """
-    tasks = db.query(Task).filter(Task.project_id == project.id).all()
-    completed_tasks = [t for t in tasks if t.status == "completed"]
-    ongoing_tasks = [t for t in tasks if t.status == "in_progress"]
-    pending_tasks = [t for t in tasks if t.status in ["pending", "blocked"]]
-    recommendations = [t for t in tasks if t.is_recommendation]
-
-    decisions = db.query(Decision).filter(Decision.project_id == project.id).all()
-    risks = db.query(Risk).filter(Risk.project_id == project.id).all()
-    dependencies = db.query(Dependency).filter(Dependency.project_id == project.id).all()
-    evidence_items = db.query(Evidence).filter(Evidence.project_id == project.id).all()
+    all_tasks = db.query(Task).filter(Task.project_id == project.id).all()
+    all_decisions = db.query(Decision).filter(Decision.project_id == project.id).all()
+    all_risks = db.query(Risk).filter(Risk.project_id == project.id).all()
+    all_dependencies = db.query(Dependency).filter(Dependency.project_id == project.id).all()
+    all_evidence = db.query(Evidence).filter(Evidence.project_id == project.id).all()
     documents = db.query(Document).filter(Document.project_id == project.id).all()
+    sources = db.query(SourceConnection).filter(SourceConnection.project_id == project.id).all()
 
     # Overview from extracted knowledge
     overview_entry = db.query(ExtractedKnowledge).filter(
@@ -44,7 +57,7 @@ def build_handover_content(
         "project_purpose": project.description or f"Operational continuity handover for {project.name}",
         "main_objectives": ["Preserve system continuity", "Provide clear technical ramp-up context"],
         "current_development_stage": "Active Development",
-        "important_technical_components": ["Core Engine", "Web Client", "API Gateway"]
+        "important_technical_components": ["Core Engine", "API Services", "Data Layer"]
     }
 
     questions_entry = db.query(ExtractedKnowledge).filter(
@@ -53,7 +66,6 @@ def build_handover_content(
     ).first()
     unresolved_questions = questions_entry.structured_content if questions_entry else []
 
-    # Query employee profile data strictly scoped when departing_employee_id is provided
     employees = db.query(EmployeeProfile).filter(EmployeeProfile.project_id == project.id).all()
     departing_emp = (
         db.query(EmployeeProfile)
@@ -88,6 +100,68 @@ def build_handover_content(
     commits = _scope_emp(CommitRecord)
     prs = _scope_emp(PullRequestRecord)
     action_items = _scope_emp(ContinuationActionItem, col_name="departing_employee_id")
+
+    # Scope project-level tasks/decisions/risks/dependencies when departing_emp is specified
+    if departing_emp:
+        emp_files = set()
+        for c in commits:
+            for f in (c.changed_files or []):
+                emp_files.add(f.lower())
+        tasks = [
+            t for t in all_tasks
+            if t.is_recommendation
+            or _matches_contributor(f"{t.owner or ''} {t.description or ''} {t.source_reference or ''}", departing_emp)
+        ] or all_tasks
+        decisions = [
+            d for d in all_decisions
+            if _matches_contributor(f"{d.title} {d.description} {d.source_reference or ''}", departing_emp)
+            or any(fn in (d.source_reference or "").lower() for fn in emp_files)
+        ] or all_decisions
+        risks = [
+            r for r in all_risks
+            if _matches_contributor(f"{r.title} {r.description} {r.source_reference or ''}", departing_emp)
+        ] or all_risks
+        dependencies = all_dependencies
+        scoped_doc_ids = {d.id for d in documents if getattr(d, "contributor_id", None) == departing_emp.id}
+        evidence_items = (
+            [ev for ev in all_evidence if ev.document_id in scoped_doc_ids]
+            if scoped_doc_ids
+            else all_evidence
+        )
+    else:
+        tasks = all_tasks
+        decisions = all_decisions
+        risks = all_risks
+        dependencies = all_dependencies
+        evidence_items = all_evidence
+
+    completed_tasks = [t for t in tasks if t.status == "completed"]
+    ongoing_tasks = [t for t in tasks if t.status == "in_progress"]
+    pending_tasks = [t for t in tasks if t.status in ["pending", "blocked"]]
+    recommendations = [t for t in tasks if t.is_recommendation]
+
+    # Collect environment, deployment, and source file coverage from code_inventory
+    env_vars: List[str] = []
+    deployments: List[Dict[str, Any]] = []
+    ext_deps: List[str] = []
+    coverage_notes: List[str] = []
+    for src in sources:
+        meta = src.metadata_json or {}
+        inv = meta.get("code_inventory") or {}
+        for ev_var in inv.get("env_vars") or []:
+            if ev_var not in env_vars:
+                env_vars.append(ev_var)
+        for dep_cfg in inv.get("deployments") or []:
+            deployments.append(dep_cfg)
+        for pkg in inv.get("dependencies") or []:
+            if pkg not in ext_deps:
+                ext_deps.append(pkg)
+        if meta.get("sync_warning"):
+            coverage_notes.append(f"{src.connection_name}: {meta['sync_warning']}")
+        if src.sync_status == "partial":
+            coverage_notes.append(
+                f"{src.connection_name}: Partial sync ({meta.get('commits_synced', 0)}/{meta.get('commits_discovered', 0)} commits inspected)."
+            )
 
     # Team roles explicitly identifying departing vs successor direction
     if departing_emp:
@@ -162,7 +236,7 @@ def build_handover_content(
             "generated_at": datetime.now(timezone.utc).strftime("%B %d, %Y %H:%M UTC"),
             "view_mode": view_mode,
             "created_by": creator_name,
-            "status": "draft"
+            "status": report_status
         },
         "1_project_overview": {
             "title": "1. Project Overview",
@@ -301,7 +375,21 @@ def build_handover_content(
                 "status": doc.processing_status,
                 "chunks": len(doc.chunks)
             } for doc in documents]
-        }
+        },
+        "15_environment_and_deployment": {
+            "title": "15. Environment Variables, Dependencies & Deployment",
+            "env_var_names": env_vars,
+            "external_dependencies": ext_deps[:25],
+            "deployments": deployments,
+        },
+        "16_analysis_limitations": {
+            "title": "16. Evidence Scope, Limitations & Verification Status",
+            "notices": coverage_notes or (
+                ["Analysis covers all synchronized repository files, commit history, and processed documents."]
+                if (sources or documents)
+                else ["No repositories or documents have been indexed yet."]
+            ),
+        },
     }
 
     return sections

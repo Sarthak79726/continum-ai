@@ -329,7 +329,10 @@ class GitHubService:
     """
 
     def __init__(self, token: Optional[str] = None):
-        self.token = (token or os.environ.get("GITHUB_TOKEN") or "").strip() or None
+        explicit_tok = (token or "").strip()
+        allow_env_fallback = os.environ.get("ALLOW_GLOBAL_GITHUB_TOKEN_FALLBACK", "false").lower() == "true"
+        env_tok = os.environ.get("GITHUB_TOKEN", "").strip() if allow_env_fallback else ""
+        self.token = (explicit_tok or env_tok) or None
         self.headers = {
             "Accept": "application/vnd.github.v3+json",
             "User-Agent": "Continuum-AI-Handover-Platform",

@@ -23,9 +23,14 @@ export interface Project {
   owner_id: number;
   owner_name: string;
   is_demo: boolean;
+  archived_at?: string | null;
   document_count: number;
   task_count: number;
   risk_count: number;
+  source_count?: number;
+  employee_count?: number;
+  api_count?: number;
+  sync_job_id?: number | null;
   created_at: string;
   updated_at: string;
 }
@@ -38,6 +43,10 @@ export interface ProjectDocument {
   file_type: string;
   file_size: number;
   processing_status: 'uploaded' | 'processing' | 'processed' | 'failed';
+  category?: string;
+  contributor_id?: number | null;
+  version?: number;
+  preview_text?: string | null;
   error_message: string | null;
   chunk_count: number;
   created_at: string;
@@ -64,6 +73,11 @@ export interface EvidenceItem {
   page_number: number | null;
   verification_status: 'VERIFIED' | 'NEEDS_REVIEW' | 'CONFLICTING' | 'UNVERIFIED';
   quality_label: string;
+  flagged?: boolean;
+  flagged_reason?: string | null;
+  verified_by?: number | null;
+  verified_at?: string | null;
+  verification_notes?: string | null;
   created_at: string;
 }
 
@@ -264,7 +278,23 @@ export interface GraphNodeInspection {
 
 export interface DashboardStats {
   total_projects: number;
+  active_projects?: number;
+  connected_repos?: number;
+  contributors?: number;
   documents_processed: number;
+  synced_commits?: number;
+  extracted_apis?: number;
+  identified_components?: number;
+  confirmed_bugs?: number;
+  potential_risks?: number;
+  active_blockers?: number;
+  knowledge_gaps?: number;
+  pending_handovers?: number;
+  completed_handovers?: number;
+  handover_readiness_pct?: number;
+  evidence_coverage_pct?: number;
+  readiness_formula?: string;
+  coverage_formula?: string;
   completed_tasks: number;
   pending_tasks: number;
   in_progress_tasks: number;
@@ -277,6 +307,11 @@ export interface DashboardStats {
   activity_timeline: any[];
   task_completion_distribution: { name: string; value: number; color: string }[];
   risk_severity_distribution: { severity: string; count: number }[];
+  recent_synchronizations?: any[];
+  upcoming_handovers?: any[];
+  high_priority_risks?: any[];
+  contributor_concentration?: any[];
+  recent_architecture_changes?: any[];
 }
 
 export interface ProjectMember {
@@ -480,10 +515,50 @@ export interface ConflictItem {
   statement_b: string;
   source_b: string;
   conflict_type: string;
-  resolution_status: 'open' | 'resolved';
+  resolution_status: 'open' | 'investigating' | 'resolved' | 'dismissed';
+  assigned_to_user_id?: number | null;
+  assigned_to_name?: string | null;
   resolved_by: string | null;
   resolution_notes: string | null;
+  dismissal_reason?: string | null;
   created_at: string;
+}
+
+export interface BackgroundJobItem {
+  id: number;
+  project_id: number | null;
+  user_id: number | null;
+  job_type: string;
+  target_id: number | null;
+  status: 'queued' | 'running' | 'partial' | 'completed' | 'failed' | 'cancelled';
+  progress_pct: number;
+  current_step: string;
+  cancel_requested: boolean;
+  result_json: Record<string, any>;
+  error_message: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface SearchResultItem {
+  entity_type: string;
+  entity_id: string;
+  project_id: number;
+  project_name: string;
+  title: string;
+  subtitle?: string | null;
+  snippet?: string | null;
+  route: string;
+  badge?: string | null;
+}
+
+export interface GlobalSearchResponse {
+  query: string;
+  total: number;
+  categories: Record<string, SearchResultItem[]>;
+  results: SearchResultItem[];
 }
 
 export interface SourceConnection {
@@ -494,7 +569,7 @@ export interface SourceConnection {
   repository_url: string | null;
   branch: string;
   auth_token_preview: string | null;
-  sync_status: 'connected' | 'syncing' | 'synced' | 'failed' | 'synthetic_demo';
+  sync_status: 'connected' | 'queued' | 'syncing' | 'synced' | 'partial' | 'failed' | 'synthetic_demo';
   last_synced_at: string | null;
   metadata_json: Record<string, any>;
   created_at: string;
@@ -559,6 +634,11 @@ export interface IncomingWorkspaceData {
   handover: EmployeeHandoverItem | null;
   passport: EmployeePassportData | null;
   approved_reports: HandoverReport[];
+  snapshot?: {
+    id: number;
+    snapshot_reason: string;
+    created_at: string | null;
+  } | null;
   readiness?: {
     tasks_completed: number;
     tasks_total: number;

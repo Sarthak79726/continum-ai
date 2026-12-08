@@ -27,9 +27,10 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
       </div>
       <h3 className="text-sm font-semibold text-slate-900 mb-1">{title}</h3>
       <p className="text-xs text-slate-500 max-w-sm mb-4 leading-relaxed">{description}</p>
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center justify-center gap-2">
         {actionText && onAction && (
           <button
+            type="button"
             onClick={onAction}
             className="px-3.5 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg shadow-xs transition-colors"
           >
@@ -38,6 +39,7 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
         )}
         {secondaryActionText && onSecondaryAction && (
           <button
+            type="button"
             onClick={onSecondaryAction}
             className="px-3.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors"
           >

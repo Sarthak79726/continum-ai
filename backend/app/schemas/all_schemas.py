@@ -22,8 +22,8 @@ def _sanitize_numpy(value: Any) -> Any:
 
 # --- AUTH & USER ---
 class UserBase(BaseModel):
-    name: str
-    email: str
+    name: str = Field(min_length=1, max_length=100)
+    email: str = Field(min_length=3, max_length=120)
 
 class UserRegister(UserBase):
     password: str = Field(min_length=6)
@@ -84,7 +84,10 @@ class ProjectBase(BaseModel):
     status: Optional[str] = "active"
 
 class ProjectCreate(ProjectBase):
-    pass
+    github_repo_url: Optional[str] = None
+    github_branch: Optional[str] = None
+    github_token: Optional[str] = None
+    auto_sync: Optional[bool] = True
 
 class ProjectUpdate(BaseModel):
     name: Optional[str] = None
@@ -94,6 +97,9 @@ class ProjectUpdate(BaseModel):
 class ProjectMemberAdd(BaseModel):
     email: str
     role: str = "TEAM_MEMBER"
+
+class ProjectMemberRoleUpdate(BaseModel):
+    role: str
 
 class ProjectMemberResponse(BaseModel):
     id: int
@@ -108,16 +114,26 @@ class ProjectResponse(ProjectBase):
     id: int
     owner_id: int
     is_demo: bool
+    archived_at: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
     owner_name: Optional[str] = None
     document_count: Optional[int] = 0
     task_count: Optional[int] = 0
     risk_count: Optional[int] = 0
+    source_count: Optional[int] = 0
+    employee_count: Optional[int] = 0
+    api_count: Optional[int] = 0
+    sync_job_id: Optional[int] = None
 
     model_config = {"from_attributes": True}
 
 # --- DOCUMENT & CHUNKS ---
+class DocumentUpdateRequest(BaseModel):
+    filename: Optional[str] = None
+    category: Optional[str] = None
+    contributor_id: Optional[int] = None
+
 class DocumentResponse(BaseModel):
     id: int
     project_id: int
@@ -126,6 +142,10 @@ class DocumentResponse(BaseModel):
     file_type: str
     file_size: int
     processing_status: str
+    category: str = "general"
+    contributor_id: Optional[int] = None
+    version: int = 1
+    preview_text: Optional[str] = None
     error_message: Optional[str] = None
     chunk_count: Optional[int] = 0
     created_at: datetime
@@ -155,6 +175,11 @@ class EvidenceResponse(BaseModel):
     page_number: Optional[int] = None
     verification_status: str  # VERIFIED, NEEDS_REVIEW, CONFLICTING, UNVERIFIED
     quality_label: str  # Direct Citation, Inferred, Conflicting, Insufficient Context
+    flagged: bool = False
+    flagged_reason: Optional[str] = None
+    verified_by: Optional[int] = None
+    verified_at: Optional[datetime] = None
+    verification_notes: Optional[str] = None
     created_at: datetime
 
     model_config = {"from_attributes": True}
@@ -162,6 +187,12 @@ class EvidenceResponse(BaseModel):
 class EvidenceVerifyRequest(BaseModel):
     verification_status: str
     quality_label: Optional[str] = None
+    verification_notes: Optional[str] = None
+    claim_text: Optional[str] = None
+    source_snippet: Optional[str] = None
+
+class EvidenceFlagRequest(BaseModel):
+    reason: str
 
 # --- TASKS ---
 class TaskBase(BaseModel):
@@ -391,7 +422,8 @@ class HandoverUpdate(BaseModel):
     status: Optional[str] = None
 
 class ReviewCreate(BaseModel):
-    action: str  # approved, rejected
+    action: Optional[str] = None  # approved, rejected, changes_requested, reopened
+    comments: Optional[str] = None
     comments: Optional[str] = None
 
 class ReviewResponse(BaseModel):
@@ -427,7 +459,23 @@ class HandoverResponse(BaseModel):
 # --- ANALYTICS & DASHBOARD ---
 class DashboardStats(BaseModel):
     total_projects: int
+    active_projects: int = 0
+    connected_repos: int = 0
+    contributors: int = 0
     documents_processed: int
+    synced_commits: int = 0
+    extracted_apis: int = 0
+    identified_components: int = 0
+    confirmed_bugs: int = 0
+    potential_risks: int = 0
+    active_blockers: int = 0
+    knowledge_gaps: int = 0
+    pending_handovers: int = 0
+    completed_handovers: int = 0
+    handover_readiness_pct: float = 0.0
+    evidence_coverage_pct: float = 0.0
+    readiness_formula: str = ""
+    coverage_formula: str = ""
     completed_tasks: int
     pending_tasks: int
     in_progress_tasks: int
@@ -440,6 +488,11 @@ class DashboardStats(BaseModel):
     activity_timeline: List[Dict[str, Any]] = []
     task_completion_distribution: List[Dict[str, Any]] = []
     risk_severity_distribution: List[Dict[str, Any]] = []
+    recent_synchronizations: List[Dict[str, Any]] = []
+    upcoming_handovers: List[Dict[str, Any]] = []
+    high_priority_risks: List[Dict[str, Any]] = []
+    contributor_concentration: List[Dict[str, Any]] = []
+    recent_architecture_changes: List[Dict[str, Any]] = []
 
 # --- EMPLOYEE KNOWLEDGE PASSPORT & CODE INTELLIGENCE SCHEMAS ---
 
@@ -937,11 +990,33 @@ class ConflictItemResponse(BaseModel):
     source_b: str
     conflict_type: str
     resolution_status: str
+    assigned_to_user_id: Optional[int] = None
+    assigned_to_name: Optional[str] = None
     resolved_by: Optional[str] = None
     resolution_notes: Optional[str] = None
+    dismissal_reason: Optional[str] = None
     created_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+class SearchResultItem(BaseModel):
+    entity_type: str  # project, contributor, file, api, function, component, document, decision, issue, debt, evidence, task
+    entity_id: str
+    project_id: int
+    project_name: str
+    title: str
+    subtitle: Optional[str] = None
+    snippet: Optional[str] = None
+    route: str
+    badge: Optional[str] = None
+
+
+class GlobalSearchResponse(BaseModel):
+    query: str
+    total: int
+    categories: Dict[str, List[SearchResultItem]] = {}
+    results: List[SearchResultItem] = []
 
 class SourceConnectionResponse(BaseModel):
     id: int

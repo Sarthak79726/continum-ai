@@ -139,6 +139,15 @@ const GraphStudioInner: React.FC<KnowledgeGraphCanvasProps> = ({
   }, [initialContributorId]);
 
   useEffect(() => {
+    setSearchQuery('');
+    setNodeTypeFilter('all');
+    setSeverityFilter('all');
+    setConfidenceFilter('all');
+    setCollapsedComponents(new Set());
+    setContributorFilter(initialContributorId ? String(initialContributorId) : 'all');
+  }, [projectId]);
+
+  useEffect(() => {
     if (!projectId) return;
     const contribParam = contributorFilter !== 'all' ? Number(contributorFilter) : null;
     loadGraph(projectId, activeView, contribParam);
@@ -492,7 +501,10 @@ const GraphStudioInner: React.FC<KnowledgeGraphCanvasProps> = ({
                 <button
                   type="button"
                   onClick={() => setSearchQuery('')}
-                  className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                  aria-label="Clear node search"
+                  className={`absolute right-1.5 top-1/2 -translate-y-1/2 ${
+                    isDark ? 'text-slate-400 hover:text-white' : 'text-slate-500 hover:text-slate-900'
+                  }`}
                 >
                   <X className="w-3 h-3" />
                 </button>
@@ -624,12 +636,12 @@ const GraphStudioInner: React.FC<KnowledgeGraphCanvasProps> = ({
           ) : rfNodes.length === 0 ? (
             <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center max-w-md mx-auto space-y-2">
               <AlertCircle className="w-8 h-8 text-amber-400" />
-              <div className="text-sm font-semibold">
+              <div className={`text-sm font-semibold ${isDark ? 'text-white' : 'text-slate-900'}`}>
                 {activeView === 'database' && coverage.database_notice
                   ? 'No Database Layer Detected'
                   : 'No matching entities in this graph view'}
               </div>
-              <p className="text-xs text-slate-400">
+              <p className={`text-xs ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
                 {activeView === 'database' && coverage.database_notice
                   ? coverage.database_notice
                   : 'Connect a repository, run Reconstruct AI, or reset your active filters to inspect nodes.'}

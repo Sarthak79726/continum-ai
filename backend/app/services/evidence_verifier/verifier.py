@@ -6,6 +6,20 @@ class EvidenceVerifier:
     def __init__(self, db: Session, project_id: int):
         self.db = db
         self.project_id = project_id
+        self._doc_map: Optional[Dict[str, int]] = None
+        self._chunks_by_doc: Optional[Dict[int, List[DocumentChunk]]] = None
+
+    def _ensure_cache(self) -> None:
+        if self._doc_map is None:
+            docs = self.db.query(Document).filter(Document.project_id == self.project_id).all()
+            self._doc_map = {d.filename: d.id for d in docs}
+            self._first_doc_id = docs[0].id if docs else None
+        if self._chunks_by_doc is None:
+            chunks = self.db.query(DocumentChunk).filter(DocumentChunk.project_id == self.project_id).all()
+            grouped: Dict[int, List[DocumentChunk]] = {}
+            for c in chunks:
+                grouped.setdefault(c.document_id, []).append(c)
+            self._chunks_by_doc = grouped
 
     def create_evidence_record(
         self,
@@ -20,38 +34,30 @@ class EvidenceVerifier:
     ) -> Evidence:
         """
         Records an inspected evidence passport item with grounded snippet link.
-        Strictly guarantees that unsupported claims are never marked VERIFIED.
+        Strictly guarantees that unsupported or unmapped claims are never marked VERIFIED.
         """
-        # Resolve document ID if document_name is given
+        self._ensure_cache()
         doc_id = None
+        document_matched = True
         if document_name:
-            doc = self.db.query(Document).filter(
-                Document.project_id == self.project_id,
-                Document.filename == document_name
-            ).first()
-            if doc:
-                doc_id = doc.id
+            doc_id = self._doc_map.get(document_name)
+            if not doc_id:
+                document_matched = False
 
         if not doc_id:
-            first_doc = self.db.query(Document).filter(Document.project_id == self.project_id).first()
-            if first_doc:
-                doc_id = first_doc.id
+            doc_id = self._first_doc_id
 
         if not doc_id:
             raise ValueError(f"Cannot link evidence for project {self.project_id}: No source documents exist.")
 
-        # Grounding verification: Check if snippet exists in project document chunks
         snippet_clean = source_snippet.strip() if source_snippet else ""
         is_grounded = False
-        
+
         if snippet_clean and len(snippet_clean) >= 10:
-            # Check if a 25-char key phrase exists in any chunk
             search_prefix = snippet_clean[:35].lower()
-            candidate_chunks = self.db.query(DocumentChunk).filter(
-                DocumentChunk.project_id == self.project_id
-            ).all()
+            candidate_chunks = self._chunks_by_doc.get(doc_id, []) if document_matched else []
             for c in candidate_chunks:
-                if search_prefix in c.extracted_text.lower():
+                if search_prefix in (c.extracted_text or "").lower():
                     is_grounded = True
                     if not chunk_id:
                         chunk_id = c.id
@@ -59,18 +65,19 @@ class EvidenceVerifier:
                         page_number = c.page_number
                     break
 
-        # Verification Status Determination
         status_val = verification_status
         label_val = quality_label
 
-        if not snippet_clean or snippet_clean.lower() in ["unknown", "none", "not specified", "unverified"]:
+        if not document_matched:
+            status_val = VerificationStatus.UNVERIFIED.value
+            label_val = "Unmapped Source Reference"
+        elif not snippet_clean or snippet_clean.lower() in ["unknown", "none", "not specified", "unverified"]:
             status_val = VerificationStatus.UNVERIFIED.value
             label_val = "Insufficient Context"
         elif "conflicting" in snippet_clean.lower() or "disagree" in snippet_clean.lower() or "discrepancy" in snippet_clean.lower():
             status_val = VerificationStatus.CONFLICTING.value
             label_val = "Conflicting Evidence"
         elif not is_grounded:
-            # Rule: NEVER mark unsupported claim as VERIFIED
             if status_val == VerificationStatus.VERIFIED.value:
                 status_val = VerificationStatus.NEEDS_REVIEW.value
                 label_val = "Inferred (Pending Human Verification)"
@@ -78,8 +85,7 @@ class EvidenceVerifier:
                 status_val = VerificationStatus.UNVERIFIED.value
                 label_val = "Ungrounded Citation"
         else:
-            # Genuinely grounded in document text
-            if status_val == "NEEDS_REVIEW" and ("verified" in snippet_clean.lower() or "completed" in claim_text.lower()):
+            if status_val == "NEEDS_REVIEW" and "verified" in snippet_clean.lower():
                 status_val = VerificationStatus.VERIFIED.value
                 label_val = "Direct Grounded Citation"
 

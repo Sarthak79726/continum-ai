@@ -1,0 +1,550 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import React from 'react';
+import { render, screen, waitFor, within, fireEvent } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { QueryClientProvider } from '@tanstack/react-query';
+import { queryClient } from '../lib/queryClient';
+import { AuthContext } from '../context/AuthContext';
+import { ProjectContext, ProjectProvider } from '../context/ProjectContext';
+import { Layout } from '../components/layout/Layout';
+import { DashboardPage } from '../pages/DashboardPage';
+import { ProjectsPage } from '../pages/ProjectsPage';
+import { IncomingWorkspacePage } from '../pages/IncomingWorkspacePage';
+import { AskProjectAIPage } from '../pages/AskProjectAIPage';
+import { EmployeePassportPage } from '../pages/EmployeePassportPage';
+import { SettingsPage } from '../pages/SettingsPage';
+import { LoginPage } from '../pages/LoginPage';
+import * as apiModule from '../services/api';
+
+const mockUser = {
+  id: 1,
+  name: 'Jordan PM',
+  email: 'pm@continuum.ai',
+  role: 'PROJECT_MANAGER' as const,
+  is_active: true,
+  created_at: '2026-01-01T00:00:00Z',
+};
+
+const mockProject = {
+  id: 42,
+  name: 'Smart-Review-Analyzer',
+  description: 'ML & FastAPI microservice handover',
+  status: 'active',
+  owner_id: 1,
+  owner_name: 'Jordan PM',
+  is_demo: false,
+  document_count: 3,
+  task_count: 4,
+  risk_count: 1,
+  created_at: '2026-01-01T00:00:00Z',
+  updated_at: '2026-01-02T00:00:00Z',
+};
+
+function renderWithProviders(
+  ui: React.ReactElement,
+  { initialRoute = '/', user = mockUser }: { initialRoute?: string; user?: typeof mockUser | null } = {}
+) {
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <AuthContext.Provider
+        value={{
+          user,
+          token: user ? 'fake-jwt' : null,
+          isAuthenticated: !!user,
+          isLoading: false,
+          login: vi.fn(),
+          register: vi.fn(),
+          loginDemo: vi.fn(),
+          logout: vi.fn(),
+        }}
+      >
+        <ProjectContext.Provider
+          value={{
+            projects: [mockProject],
+            selectedProjectId: mockProject.id,
+            selectedProject: mockProject,
+            setSelectedProjectId: vi.fn(),
+            loadingProjects: false,
+            projectsError: null,
+            refreshProjects: vi.fn().mockResolvedValue([mockProject]),
+          }}
+        >
+          <MemoryRouter initialEntries={[initialRoute]}>{ui}</MemoryRouter>
+        </ProjectContext.Provider>
+      </AuthContext.Provider>
+    </QueryClientProvider>
+  );
+}
+
+describe('Continuum AI Platform Upgrade Integration Tests', () => {
+  beforeEach(() => {
+    queryClient.clear();
+    queryClient.setDefaultOptions({ queries: { retry: false } });
+    vi.restoreAllMocks();
+    vi.spyOn(apiModule.jobApi, 'list').mockResolvedValue([]);
+    vi.spyOn(apiModule.searchApi, 'search').mockResolvedValue({
+      query: 'Smart',
+      total: 1,
+      categories: {
+        projects: [
+          {
+            entity_type: 'project',
+            entity_id: '42',
+            project_id: 42,
+            project_name: 'Smart-Review-Analyzer',
+            title: 'Smart-Review-Analyzer',
+            subtitle: 'Active workspace',
+            route: '/projects/42',
+          },
+        ],
+      },
+      results: [],
+    });
+  });
+
+  it('switches sidebar routes rapidly (<200ms) and deduplicates TanStack Query fetches across visits', async () => {
+    const user = userEvent.setup();
+    const getStatsSpy = vi.spyOn(apiModule.analyticsApi, 'getStats').mockResolvedValue({
+      total_projects: 1,
+      active_projects: 1,
+      documents_processed: 3,
+      pending_reviews: 1,
+      identified_risks: 1,
+      verified_evidence: 4,
+      total_evidence: 5,
+      connected_repos: 1,
+      contributors: 3,
+      synced_commits: 19,
+      extracted_apis: 2,
+      identified_components: 2,
+      confirmed_bugs: 1,
+      potential_risks: 1,
+      active_blockers: 0,
+      knowledge_gaps: 1,
+      pending_handovers: 1,
+      completed_handovers: 0,
+      handover_readiness_pct: 82,
+      handover_readiness_formula: 'Checklist + Evidence',
+      knowledge_coverage_pct: 80,
+      knowledge_coverage_formula: '4 verified / 5 total',
+      task_completion_distribution: [{ name: 'Completed', value: 2, color: '#10b981' }],
+      risk_severity_distribution: [{ severity: 'high', count: 1 }],
+      recent_syncs: [],
+      active_handover_list: [],
+      recent_risks: [],
+      contributor_concentration: [],
+      recent_architecture_changes: [],
+      activity_timeline: [],
+      verification_breakdown: { verified: 4, needs_review: 1 },
+    } as any);
+    const listProjectsSpy = vi.spyOn(apiModule.projectApi, 'list').mockResolvedValue([mockProject]);
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AuthContext.Provider
+          value={{
+            user: mockUser,
+            token: 'fake-jwt',
+            isAuthenticated: true,
+            isLoading: false,
+            login: vi.fn(),
+            register: vi.fn(),
+            loginDemo: vi.fn(),
+            logout: vi.fn(),
+          }}
+        >
+          <MemoryRouter initialEntries={['/']}>
+            <ProjectProvider>
+              <Routes>
+                <Route element={<Layout />}>
+                  <Route path="/" element={<DashboardPage />} />
+                  <Route path="/projects" element={<ProjectsPage />} />
+                </Route>
+              </Routes>
+            </ProjectProvider>
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </QueryClientProvider>
+    );
+
+    await waitFor(() => expect(screen.getByText(/82%/)).toBeInTheDocument());
+
+    const t0 = performance.now();
+    fireEvent.click(screen.getByRole('link', { name: /Projects/i }));
+    await waitFor(() => expect(screen.getByRole('heading', { name: /Project Workspaces/i })).toBeInTheDocument(), { interval: 5 });
+    const navElapsedMs = performance.now() - t0;
+    expect(navElapsedMs).toBeLessThan(600);
+
+    // Returning to Dashboard uses warm cache without duplicate analytics request
+    const t1 = performance.now();
+    fireEvent.click(screen.getByRole('link', { name: /Dashboard/i }));
+    await waitFor(() => expect(screen.getByText(/82%/)).toBeInTheDocument(), { interval: 5 });
+    const cachedNavMs = performance.now() - t1;
+    expect(cachedNavMs).toBeLessThan(200);
+    expect(getStatsSpy).toHaveBeenCalledTimes(1);
+    expect(listProjectsSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('distinguishes loading skeletons from API error state and supports Retry on Dashboard', async () => {
+    const user = userEvent.setup();
+    const statsSpy = vi
+      .spyOn(apiModule.analyticsApi, 'getStats')
+      .mockRejectedValueOnce(new Error('Network timeout'))
+      .mockResolvedValueOnce({
+        total_projects: 1,
+        active_projects: 1,
+        documents_processed: 3,
+        pending_reviews: 0,
+        identified_risks: 0,
+        total_evidence: 5,
+        verified_evidence: 5,
+        handover_readiness_pct: 100,
+        knowledge_coverage_pct: 100,
+        task_completion_distribution: [],
+        risk_severity_distribution: [],
+        recent_syncs: [],
+        active_handover_list: [],
+        recent_risks: [],
+        contributor_concentration: [],
+        recent_architecture_changes: [],
+        activity_timeline: [],
+        verification_breakdown: {},
+      } as any);
+
+    renderWithProviders(<DashboardPage />);
+
+    await waitFor(() => expect(screen.getByText(/Unable to load Mission Control telemetry/i)).toBeInTheDocument());
+    await user.click(screen.getByRole('button', { name: /Retry Load/i }));
+    await waitFor(() => expect(screen.getByText(/100%/)).toBeInTheDocument());
+    expect(statsSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('updates Incoming Workspace readiness immediately after toggling a continuation checklist item', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(apiModule.employeeApi, 'listHandovers').mockResolvedValue([
+      {
+        id: 10,
+        project_id: 42,
+        departing_employee_id: 101,
+        successor_employee_id: 102,
+        departing_employee_name: 'Alice Departing',
+        successor_employee_name: 'Bob Successor',
+        status: 'HANDOVER_INITIATED',
+        commits_count: 15,
+        bugs_count: 1,
+        knowledge_gaps_count: 1,
+      },
+    ]);
+
+    const getWsSpy = vi
+      .spyOn(apiModule.employeeApi, 'getIncomingWorkspace')
+      .mockResolvedValueOnce({
+        handover: {
+          id: 10,
+          project_id: 42,
+          departing_employee_id: 101,
+          successor_employee_id: 102,
+          departing_employee_name: 'Alice Departing',
+          successor_employee_name: 'Bob Successor',
+          status: 'HANDOVER_INITIATED',
+          commits_count: 15,
+          bugs_count: 1,
+          knowledge_gaps_count: 1,
+        },
+        passport: {
+          employee: {
+            id: 101,
+            project_id: 42,
+            user_id: null,
+            employee_id_code: 'EMP-1',
+            name: 'Alice Departing',
+            role_title: 'Backend Engineer',
+            department: 'Eng',
+            responsibilities: ['FastAPI'],
+            handover_status: 'HANDOVER_INITIATED',
+            successor_id: 102,
+            successor_name: 'Bob Successor',
+            contribution_summary: 'Built APIs',
+            created_at: '2026-01-01T00:00:00Z',
+          },
+          successor: null,
+          timeline: [],
+          commits: [],
+          pull_requests: [],
+          api_endpoints: [],
+          schema_records: [],
+          bugs_and_debt: [],
+          blockers: [],
+          knowledge_gaps: [],
+          tasks: [],
+          decisions: [],
+          continuation_plan: [
+            {
+              id: 501,
+              project_id: 42,
+              departing_employee_id: 101,
+              successor_id: 102,
+              phase: 'DAY_1',
+              title: 'Verify env credentials',
+              description: 'Confirm .env keys',
+              priority: 'critical',
+              is_completed: false,
+              completed_at: null,
+              notes: null,
+              relevant_files: ['.env.example'],
+              evidence_snippet: null,
+              created_at: '2026-01-01T00:00:00Z',
+            },
+          ],
+        },
+        approved_reports: [],
+        readiness: {
+          tasks_completed: 0,
+          tasks_total: 1,
+          task_completion_pct: 0,
+          has_acknowledged: false,
+          has_approved_handover: false,
+          bugs_count: 0,
+          knowledge_gaps_count: 0,
+          overall_readiness_pct: 0,
+          calculation_formula: 'Task completion weighted',
+        },
+      })
+      .mockResolvedValueOnce({
+        handover: {
+          id: 10,
+          project_id: 42,
+          departing_employee_id: 101,
+          successor_employee_id: 102,
+          departing_employee_name: 'Alice Departing',
+          successor_employee_name: 'Bob Successor',
+          status: 'HANDOVER_INITIATED',
+          commits_count: 15,
+          bugs_count: 1,
+          knowledge_gaps_count: 1,
+        },
+        passport: {
+          employee: {
+            id: 101,
+            project_id: 42,
+            user_id: null,
+            employee_id_code: 'EMP-1',
+            name: 'Alice Departing',
+            role_title: 'Backend Engineer',
+            department: 'Eng',
+            responsibilities: ['FastAPI'],
+            handover_status: 'HANDOVER_INITIATED',
+            successor_id: 102,
+            successor_name: 'Bob Successor',
+            contribution_summary: 'Built APIs',
+            created_at: '2026-01-01T00:00:00Z',
+          },
+          successor: null,
+          timeline: [],
+          commits: [],
+          pull_requests: [],
+          api_endpoints: [],
+          schema_records: [],
+          bugs_and_debt: [],
+          blockers: [],
+          knowledge_gaps: [],
+          tasks: [],
+          decisions: [],
+          continuation_plan: [
+            {
+              id: 501,
+              project_id: 42,
+              departing_employee_id: 101,
+              successor_id: 102,
+              phase: 'DAY_1',
+              title: 'Verify env credentials',
+              description: 'Confirm .env keys',
+              priority: 'critical',
+              is_completed: true,
+              completed_at: '2026-01-02T00:00:00Z',
+              notes: null,
+              relevant_files: ['.env.example'],
+              evidence_snippet: null,
+              created_at: '2026-01-01T00:00:00Z',
+            },
+          ],
+        },
+        approved_reports: [],
+        readiness: {
+          tasks_completed: 1,
+          tasks_total: 1,
+          task_completion_pct: 100,
+          has_acknowledged: false,
+          has_approved_handover: false,
+          bugs_count: 0,
+          knowledge_gaps_count: 0,
+          overall_readiness_pct: 60,
+          calculation_formula: 'Updated',
+        },
+      });
+
+    const toggleSpy = vi.spyOn(apiModule.employeeApi, 'toggleAction').mockResolvedValue({
+      id: 501,
+      project_id: 42,
+      departing_employee_id: 101,
+      successor_id: 102,
+      phase: 'DAY_1',
+      title: 'Verify env credentials',
+      description: 'Confirm .env keys',
+      priority: 'critical',
+      is_completed: true,
+      completed_at: '2026-01-02T00:00:00Z',
+      notes: null,
+      relevant_files: [],
+      evidence_snippet: null,
+      created_at: '2026-01-01T00:00:00Z',
+    });
+
+    renderWithProviders(<IncomingWorkspacePage />);
+
+    await waitFor(() => expect(screen.getByText(/Verify env credentials/)).toBeInTheDocument());
+    await user.click(screen.getByRole('button', { name: /Mark "Verify env credentials" complete/i }));
+
+    await waitFor(() => expect(toggleSpy).toHaveBeenCalledWith(501));
+    await waitFor(() => expect(screen.getByText(/60%/)).toBeInTheDocument());
+    expect(getWsSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('loads persisted threads and clickable citations in AskProjectAIPage', async () => {
+    vi.spyOn(apiModule.employeeApi, 'listByProject').mockResolvedValue([]);
+    vi.spyOn(apiModule.askAiApi, 'listConversations').mockResolvedValue([
+      {
+        id: 77,
+        project_id: 42,
+        title: 'Auth architecture question',
+        messages: [
+          {
+            id: 1,
+            role: 'assistant',
+            content: 'Auth uses JWT via FastAPI dependencies.',
+            confidence: 'HIGH',
+            citations: [{ source_type: 'document', title: 'architecture.md', reference: 'Chunk 1' }],
+            follow_ups: [],
+          },
+        ],
+      },
+    ]);
+
+    renderWithProviders(<AskProjectAIPage />);
+
+    await waitFor(() => expect(screen.getByText(/Auth uses JWT via FastAPI dependencies/i)).toBeInTheDocument());
+    const citLink = screen.getByRole('link', { name: /architecture\.md/i });
+    expect(citLink).toHaveAttribute('href', '/documents?projectId=42');
+  });
+
+  it('filters Tech Debt cleanly on EmployeePassportPage and preserves Settings API key when left blank', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(apiModule.employeeApi, 'listByProject').mockResolvedValue([
+      {
+        id: 101,
+        project_id: 42,
+        user_id: null,
+        employee_id_code: 'EMP-101',
+        name: 'Sarthak Dev',
+        role_title: 'Lead Developer',
+        department: 'Engineering',
+        responsibilities: ['Backend'],
+        handover_status: 'ACTIVE',
+        successor_id: null,
+        successor_name: null,
+        contribution_summary: 'Built Smart-Review-Analyzer',
+        created_at: '2026-01-01T00:00:00Z',
+      },
+    ]);
+    vi.spyOn(apiModule.employeeApi, 'getPassport').mockResolvedValue({
+      employee: {
+        id: 101,
+        project_id: 42,
+        user_id: null,
+        employee_id_code: 'EMP-101',
+        name: 'Sarthak Dev',
+        role_title: 'Lead Developer',
+        department: 'Engineering',
+        responsibilities: ['Backend'],
+        handover_status: 'ACTIVE',
+        successor_id: null,
+        successor_name: null,
+        contribution_summary: 'Built Smart-Review-Analyzer',
+        created_at: '2026-01-01T00:00:00Z',
+      },
+      successor: null,
+      timeline: [],
+      commits: [],
+      pull_requests: [],
+      api_endpoints: [],
+      schema_records: [],
+      bugs_and_debt: [
+        {
+          id: 9,
+          project_id: 42,
+          employee_id: 101,
+          issue_code: 'DEBT-9',
+          title: 'Legacy parser complexity',
+          description: 'Refactor parser helpers',
+          classification: 'TECH_DEBT' as any,
+          severity: 'medium',
+          priority: 'medium',
+          affected_module: 'app.py',
+          file_path: 'app.py',
+          line_number: 40,
+          evidence_snippet: null,
+          investigation_performed: null,
+          fixes_attempted: null,
+          why_unresolved: null,
+          recommended_next_action: 'Split module',
+          confidence_level: 'HIGH',
+          created_at: '2026-01-01T00:00:00Z',
+        },
+      ],
+      blockers: [],
+      knowledge_gaps: [],
+      tasks: [],
+      decisions: [],
+      continuation_plan: [],
+    });
+
+    const { unmount } = renderWithProviders(<EmployeePassportPage />);
+    await waitFor(() => expect(screen.getByText(/Built Smart-Review-Analyzer/)).toBeInTheDocument());
+    await user.click(screen.getByRole('button', { name: /Bugs & Debt/i }));
+    await waitFor(() => expect(screen.getByText(/Legacy parser complexity/)).toBeInTheDocument());
+    unmount();
+
+    vi.spyOn(apiModule.settingsApi, 'getStatus').mockResolvedValue({
+      ai_engine: { provider: 'gemini', model: 'gemini-2.0-flash', is_api_key_configured: true },
+      storage: { database: 'PostgreSQL', vector_store: 'ChromaDB' },
+    });
+    const updSpy = vi.spyOn(apiModule.settingsApi, 'update').mockResolvedValue({ status: 'ok' });
+
+    renderWithProviders(<SettingsPage />);
+    await waitFor(() => expect(screen.getByText(/API Key Stored Securely/i)).toBeInTheDocument());
+    await user.click(screen.getByRole('button', { name: /Save AI Configuration/i }));
+    await waitFor(() => expect(updSpy).toHaveBeenCalled());
+    // Ensure ai_api_key was NOT sent as blank string overwriting existing key
+    expect(updSpy.mock.calls[0][0]).not.toHaveProperty('ai_api_key');
+  });
+
+  it('excludes ADMIN role from public self-signup and validates password >= 8 chars on LoginPage', async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true }));
+
+    renderWithProviders(<LoginPage />, { user: null });
+    await user.click(screen.getByRole('button', { name: /Create Account/i }));
+
+    const roleSelect = screen.getByLabelText(/Workspace Role/i);
+    expect(within(roleSelect).queryByText(/System Administrator/i)).toBeNull();
+
+    await user.type(screen.getByLabelText(/Full Name/i), 'New Engineer');
+    await user.type(screen.getByLabelText(/Work Email/i), 'neweng@company.com');
+    const pwdInput = document.getElementById('auth-password') as HTMLInputElement;
+    await user.type(pwdInput, 'short');
+    await user.click(screen.getByRole('button', { name: /Create Continuum Account/i }));
+
+    expect(pwdInput).toHaveAttribute('minLength', '8');
+  });
+});

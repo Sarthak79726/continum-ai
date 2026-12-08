@@ -393,6 +393,46 @@ def get_employee_passport(
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
 
+from app.services.job_runner import create_job, submit_background_job
+
+
+@router.post("/{employee_id}/reconstruct/async")
+def reconstruct_employee_knowledge_async(
+    employee_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Queue asynchronous background reconstruction for an Employee Passport."""
+    emp = db.query(EmployeeProfile).filter(EmployeeProfile.id == employee_id).first()
+    if not emp:
+        raise HTTPException(status_code=404, detail="Employee not found")
+    check_project_access(
+        emp.project_id,
+        current_user,
+        db,
+        allowed_roles=[UserRole.ADMIN.value, UserRole.PROJECT_MANAGER.value, UserRole.TEAM_MEMBER.value],
+    )
+    job = create_job(
+        db,
+        job_type="reconstruct_employee",
+        user_id=current_user.id,
+        project_id=emp.project_id,
+        target_id=employee_id,
+        current_step=f"Queued knowledge reconstruction for {emp.name}",
+    )
+    emp_name = emp.name
+    proj_id = emp.project_id
+
+    def _worker(job_db: Session, progress_cb):
+        progress_cb(25, f"Collecting commits, PRs, AST APIs & evidence for {emp_name}...")
+        passport_service.reconstruct_employee_knowledge(employee_id, job_db)
+        progress_cb(90, "Rebuilding Knowledge Graph and continuity plan...")
+        return {"status": "completed", "employee_id": employee_id, "project_id": proj_id, "message": f"Reconstructed passport for {emp_name}"}
+
+    submit_background_job(job_id=job.id, worker_fn=_worker)
+    return {"status": "queued", "job_id": job.id, "employee_id": employee_id, "message": f"Reconstruction queued for {emp_name}."}
+
+
 @router.post("/{employee_id}/reconstruct", response_model=EmployeePassportResponse)
 def reconstruct_employee_knowledge(
     employee_id: int,
@@ -471,46 +511,6 @@ def initiate_employee_handover(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-@router.post("/handovers/{handover_id}/transition", response_model=EmployeeHandoverResponse)
-def transition_employee_handover(
-    handover_id: int,
-    req: HandoverTransitionRequest,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    """Manager/admin lifecycle transition (submit_review, approve, request_changes, reopen, cancel)."""
-    handover = db.query(EmployeeHandover).filter(EmployeeHandover.id == handover_id).first()
-    if not handover:
-        raise HTTPException(status_code=404, detail="Handover not found")
-
-    check_project_access(
-        handover.project_id,
-        current_user,
-        db,
-        allowed_roles=[UserRole.ADMIN.value, UserRole.PROJECT_MANAGER.value],
-    )
-    try:
-        res = passport_service.transition_handover(
-            handover_id=handover_id,
-            project_id=handover.project_id,
-            action=req.action,
-            comments=req.comments,
-            db=db,
-            actor_user=current_user,
-        )
-        db.add(
-            AuditLog(
-                user_id=current_user.id,
-                project_id=handover.project_id,
-                action="HANDOVER_TRANSITION",
-                details=f"Handover #{handover_id} transitioned via '{req.action}' by {current_user.name}.",
-            )
-        )
-        db.commit()
-        return res
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
 @router.post("/{employee_id}/handover/acknowledge")
 def acknowledge_employee_handover(
     employee_id: int,
@@ -536,46 +536,6 @@ def acknowledge_employee_handover(
         return res
     except PermissionError as pe:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(pe))
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
-@router.post("/handovers/{handover_id}/transition", response_model=EmployeeHandoverResponse)
-def transition_employee_handover(
-    handover_id: int,
-    req: HandoverTransitionRequest,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    """Manager/admin lifecycle transition (submit_review, approve, request_changes, reopen, cancel)."""
-    handover = db.query(EmployeeHandover).filter(EmployeeHandover.id == handover_id).first()
-    if not handover:
-        raise HTTPException(status_code=404, detail="Handover not found")
-
-    check_project_access(
-        handover.project_id,
-        current_user,
-        db,
-        allowed_roles=[UserRole.ADMIN.value, UserRole.PROJECT_MANAGER.value],
-    )
-    try:
-        res = passport_service.transition_handover(
-            handover_id=handover_id,
-            project_id=handover.project_id,
-            action=req.action,
-            comments=req.comments,
-            db=db,
-            actor_user=current_user,
-        )
-        db.add(
-            AuditLog(
-                user_id=current_user.id,
-                project_id=handover.project_id,
-                action="HANDOVER_TRANSITION",
-                details=f"Handover #{handover_id} transitioned via '{req.action}' by {current_user.name}.",
-            )
-        )
-        db.commit()
-        return res
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -609,11 +569,130 @@ def toggle_continuation_action(
     if not act:
         raise HTTPException(status_code=404, detail="Action item not found")
 
-    check_project_access(act.project_id, current_user, db)
+    check_project_access(
+        act.project_id,
+        current_user,
+        db,
+        allowed_roles=[UserRole.ADMIN.value, UserRole.PROJECT_MANAGER.value, UserRole.TEAM_MEMBER.value, UserRole.INCOMING_MEMBER.value],
+    )
 
     act.is_completed = not act.is_completed
     act.completed_at = datetime.now(timezone.utc) if act.is_completed else None
+    db.add(
+        AuditLog(
+            user_id=current_user.id,
+            project_id=act.project_id,
+            action="CONTINUATION_TASK_TOGGLED",
+            details=f"Toggled continuation task #{act.id} ('{act.title[:100]}') -> {'completed' if act.is_completed else 'pending'}.",
+        )
+    )
     db.commit()
     db.refresh(act)
     return act
+
+
+@router.put("/actions/{action_id}", response_model=ContinuationActionItemResponse)
+def update_continuation_action(
+    action_id: int,
+    payload: Dict[str, Any],
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Update notes, priority, title, or description on a continuation checklist item."""
+    act = db.query(ContinuationActionItem).filter(ContinuationActionItem.id == action_id).first()
+    if not act:
+        raise HTTPException(status_code=404, detail="Action item not found")
+    check_project_access(act.project_id, current_user, db)
+
+    if "notes" in payload:
+        act.notes = (payload.get("notes") or "").strip() or None
+    if payload.get("title"):
+        act.title = str(payload["title"]).strip()[:255]
+    if "description" in payload:
+        act.description = (payload.get("description") or "").strip() or None
+    if payload.get("priority"):
+        act.priority = str(payload["priority"]).strip().lower()[:40]
+
+    db.commit()
+    db.refresh(act)
+    return act
+
+
+@router.get("/actions/{action_id}/comments")
+def list_continuation_action_comments(
+    action_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    from app.models.all_models import ContinuationTaskComment
+    act = db.query(ContinuationActionItem).filter(ContinuationActionItem.id == action_id).first()
+    if not act:
+        raise HTTPException(status_code=404, detail="Action item not found")
+    check_project_access(act.project_id, current_user, db)
+    rows = (
+        db.query(ContinuationTaskComment)
+        .filter(ContinuationTaskComment.action_id == action_id)
+        .order_by(ContinuationTaskComment.created_at.asc())
+        .all()
+    )
+    return [
+        {"id": r.id, "action_id": r.action_id, "author_name": r.author_name, "comment": r.comment, "created_at": r.created_at}
+        for r in rows
+    ]
+
+
+@router.post("/actions/{action_id}/comments", status_code=status.HTTP_201_CREATED)
+def add_continuation_action_comment(
+    action_id: int,
+    payload: Dict[str, Any],
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    from app.models.all_models import ContinuationTaskComment
+    act = db.query(ContinuationActionItem).filter(ContinuationActionItem.id == action_id).first()
+    if not act:
+        raise HTTPException(status_code=404, detail="Action item not found")
+    check_project_access(act.project_id, current_user, db)
+    text = str(payload.get("comment") or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Comment cannot be empty.")
+    row = ContinuationTaskComment(
+        action_id=action_id,
+        project_id=act.project_id,
+        author_id=current_user.id,
+        author_name=current_user.name,
+        comment=text,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return {"id": row.id, "action_id": row.action_id, "author_name": row.author_name, "comment": row.comment, "created_at": row.created_at}
+
+
+@router.get("/handovers/{handover_id}/snapshot")
+def get_handover_snapshot(
+    handover_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    from app.models.all_models import HandoverSnapshot
+    handover = db.query(EmployeeHandover).filter(EmployeeHandover.id == handover_id).first()
+    if not handover:
+        raise HTTPException(status_code=404, detail="Handover not found")
+    check_project_access(handover.project_id, current_user, db)
+    snap = (
+        db.query(HandoverSnapshot)
+        .filter(HandoverSnapshot.handover_id == handover_id)
+        .order_by(HandoverSnapshot.id.desc())
+        .first()
+    )
+    if not snap:
+        raise HTTPException(status_code=404, detail="No snapshot captured for this handover yet.")
+    return {
+        "id": snap.id,
+        "handover_id": snap.handover_id,
+        "snapshot_reason": snap.snapshot_reason,
+        "created_at": snap.created_at,
+        "snapshot": snap.snapshot_json,
+    }
 

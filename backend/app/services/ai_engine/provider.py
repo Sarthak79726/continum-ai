@@ -374,26 +374,26 @@ class DeterministicLocalExtractor(BaseLLMProvider):
                             "verification_status": "NEEDS_REVIEW"
                         })
 
-                # Identify Decisions
+                # Identify Decisions (grounded in actual document line without fabricated boilerplate)
                 if any(k in lower_line for k in ["decided", "decision:", "chose", "selected", "architecture decision", "agreed to use"]):
                     decisions.append({
                         "title": line.split(":")[0].strip() if ":" in line else "Architecture Decision",
                         "description": line,
-                        "reasoning": "Selected to ensure scalability, ease of migration, and operational simplicity.",
+                        "reasoning": f"Documented in {doc_name} (AI-extracted rationale pending reviewer verification).",
                         "date_decided": "Recorded in meeting notes" if "meeting" in doc_name.lower() else "Unknown",
                         "source_document": doc_name,
                         "evidence_snippet": line
                     })
 
-                # Identify Risks & Blockers
+                # Identify Risks & Blockers (grounded without Smart Campus payment boilerplate)
                 if any(k in lower_line for k in ["risk", "blocker", "vulnerability", "bottleneck", "awaited credentials", "missing key", "failure point"]):
                     severity = "critical" if any(k in lower_line for k in ["critical", "blocking", "halt", "urgent"]) else ("high" if "high" in lower_line else "medium")
                     risks.append({
                         "title": line.split(":")[0].strip() if ":" in line else "Project Operational Risk",
                         "description": line,
                         "severity": severity,
-                        "potential_impact": "Could delay deployment or prevent production payment processing.",
-                        "suggested_resolution": "Escalate to team lead and obtain necessary credentials or environment access immediately.",
+                        "potential_impact": f"Flagged in {doc_name}: requires maintainer verification of runtime impact.",
+                        "suggested_resolution": f"Inspect referenced evidence in {doc_name} and assign owner for remediation.",
                         "source_document": doc_name,
                         "evidence_snippet": line
                     })

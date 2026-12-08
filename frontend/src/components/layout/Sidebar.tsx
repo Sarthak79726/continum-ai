@@ -20,7 +20,8 @@ import {
   ShieldAlert,
   X,
 } from 'lucide-react';
-import { demoApi } from '../../services/api';
+import { demoApi, analyticsApi, employeeApi, documentApi, sourceApi, conflictApi, evidenceApi, handoverApi, reviewApi, taskApi } from '../../services/api';
+import { queryClient, queryKeys, invalidateProjectScope, prefetchRouteModule } from '../../lib/queryClient';
 import { useAuth } from '../../context/AuthContext';
 import { useProject } from '../../context/ProjectContext';
 
@@ -32,11 +33,31 @@ interface SidebarProps {
 export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onClose }) => {
   const navigate = useNavigate();
   const { user } = useAuth();
-  const { refreshProjects, setSelectedProjectId } = useProject();
+  const { selectedProjectId, selectedProject, refreshProjects, setSelectedProjectId } = useProject();
   const [loadingDemo, setLoadingDemo] = useState(false);
+  const [purgingDemo, setPurgingDemo] = useState(false);
   const [demoNotice, setDemoNotice] = useState<{ text: string; isError?: boolean } | null>(null);
 
   const isIncoming = user?.role === 'INCOMING_MEMBER';
+
+  const handlePrefetch = (path: string) => {
+    prefetchRouteModule(path);
+    const pid = selectedProjectId;
+    if (path === '/') {
+      void queryClient.prefetchQuery({ queryKey: queryKeys.dashboard(null), queryFn: () => analyticsApi.getStats() });
+    } else if (path === '/reviews') {
+      void queryClient.prefetchQuery({ queryKey: queryKeys.reviews(null), queryFn: () => reviewApi.listReviews() });
+    } else if (pid) {
+      if (path === '/employees') void queryClient.prefetchQuery({ queryKey: queryKeys.employees(pid), queryFn: () => employeeApi.listByProject(pid) });
+      else if (path === '/documents') void queryClient.prefetchQuery({ queryKey: queryKeys.documents(pid), queryFn: () => documentApi.list(pid) });
+      else if (path === '/sources') void queryClient.prefetchQuery({ queryKey: queryKeys.sources(pid), queryFn: () => sourceApi.listByProject(pid) });
+      else if (path === '/conflicts') void queryClient.prefetchQuery({ queryKey: queryKeys.conflicts(pid), queryFn: () => conflictApi.listByProject(pid) });
+      else if (path === '/evidence') void queryClient.prefetchQuery({ queryKey: queryKeys.evidence(pid), queryFn: () => evidenceApi.list(pid) });
+      else if (path === '/tasks') void queryClient.prefetchQuery({ queryKey: queryKeys.tasks(pid), queryFn: () => taskApi.list(pid) });
+      else if (path === '/handovers') void queryClient.prefetchQuery({ queryKey: queryKeys.reports(pid), queryFn: () => handoverApi.list(pid) });
+      else if (path === '/incoming-workspace') void queryClient.prefetchQuery({ queryKey: queryKeys.incomingWorkspace(pid, null), queryFn: () => employeeApi.getIncomingWorkspace(pid) });
+    }
+  };
 
   const primaryNavItems = [
     { label: 'Dashboard', path: '/', icon: LayoutDashboard },
@@ -68,6 +89,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onClose }) => {
       setDemoNotice(null);
       const res = await demoApi.loadDemo();
       await refreshProjects();
+      invalidateProjectScope(res.project_id);
       setSelectedProjectId(res.project_id);
       setDemoNotice({ text: 'Demo loaded' });
       setTimeout(() => setDemoNotice(null), 3500);
@@ -84,11 +106,18 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onClose }) => {
   };
 
   const handlePurgeDemo = async () => {
+    if (purgingDemo) return;
     if (!window.confirm('Remove synthetic demonstration project from your workspace?')) return;
     try {
+      setPurgingDemo(true);
       setDemoNotice(null);
+      const wasDemoActive = Boolean(selectedProject?.is_demo);
       await demoApi.purgeDemo();
-      await refreshProjects();
+      const updated = await refreshProjects();
+      invalidateProjectScope(selectedProjectId);
+      if (wasDemoActive) {
+        setSelectedProjectId(updated[0]?.id ?? null);
+      }
       setDemoNotice({ text: 'Demo removed' });
       setTimeout(() => setDemoNotice(null), 3500);
       navigate('/projects');
@@ -98,6 +127,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onClose }) => {
         text: err?.response?.data?.detail || 'Remove failed',
         isError: true,
       });
+    } finally {
+      setPurgingDemo(false);
     }
   };
 
@@ -150,6 +181,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onClose }) => {
                   to={item.path}
                   end={item.path === '/'}
                   onClick={onClose}
+                  onMouseEnter={() => handlePrefetch(item.path)}
+                  onFocus={() => handlePrefetch(item.path)}
                   className={({ isActive }) =>
                     `flex items-center gap-3 px-3 py-2 rounded-lg text-xs font-medium transition-all ${
                       isActive
@@ -177,6 +210,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onClose }) => {
                   key={item.path}
                   to={item.path}
                   onClick={onClose}
+                  onMouseEnter={() => handlePrefetch(item.path)}
+                  onFocus={() => handlePrefetch(item.path)}
                   className={({ isActive }) =>
                     `flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition-all ${
                       isActive
@@ -203,13 +238,17 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onClose }) => {
             <div className="px-3 pb-1.5 text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
               Reports & Access
             </div>
-            {reportNavItems.map((item) => {
+            {reportNavItems
+              .filter((item) => !(isIncoming && item.path === '/team'))
+              .map((item) => {
               const Icon = item.icon;
               return (
                 <NavLink
                   key={item.path}
                   to={item.path}
                   onClick={onClose}
+                  onMouseEnter={() => handlePrefetch(item.path)}
+                  onFocus={() => handlePrefetch(item.path)}
                   className={({ isActive }) =>
                     `flex items-center gap-3 px-3 py-2 rounded-lg text-xs font-medium transition-all ${
                       isActive
@@ -252,8 +291,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onClose }) => {
                 <button
                   type="button"
                   onClick={handleLoadDemo}
-                  disabled={loadingDemo}
-                  className="flex-1 py-1 px-2 bg-teal-600 hover:bg-teal-500 text-white rounded text-[11px] font-medium transition-colors flex items-center justify-center gap-1 shadow-xs disabled:opacity-50"
+                  disabled={loadingDemo || purgingDemo}
+                  className="flex-1 py-1 px-2 bg-teal-700 hover:bg-teal-600 text-white rounded text-[11px] font-medium transition-colors flex items-center justify-center gap-1 shadow-xs disabled:opacity-50"
                 >
                   <Sparkles className="w-3 h-3" />
                   {loadingDemo ? 'Loading...' : 'Load Demo'}
@@ -261,9 +300,10 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onClose }) => {
                 <button
                   type="button"
                   onClick={handlePurgeDemo}
+                  disabled={loadingDemo || purgingDemo}
                   title="Purge Demo Data"
                   aria-label="Purge Demo Data"
-                  className="p-1 text-slate-400 hover:text-rose-400 rounded hover:bg-slate-700/50 transition-colors"
+                  className="p-1 text-slate-400 hover:text-rose-400 rounded hover:bg-slate-700/50 transition-colors disabled:opacity-50"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                 </button>

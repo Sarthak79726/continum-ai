@@ -151,9 +151,9 @@ def check_project_access(
         )
     
     # Global admin has full access across all projects, EXCEPT shared demo accounts
-    # which must never read or modify private projects owned by other real users.
+    # which must never read or modify projects they do not own or hold membership in.
     if user.role == UserRole.ADMIN.value:
-        if is_demo_account(user) and project.owner_id != user.id and not project.is_demo:
+        if is_demo_account(user) and project.owner_id != user.id:
             membership = db.query(ProjectMembership).filter(
                 ProjectMembership.project_id == project_id,
                 ProjectMembership.user_id == user.id
@@ -163,13 +163,13 @@ def check_project_access(
                     user_id=user.id,
                     project_id=project_id,
                     action="ACCESS_DENIED_DEMO_ISOLATION",
-                    details="Demo account attempted access to a non-demo private project."
+                    details="Demo account attempted access to another user's project."
                 )
                 db.add(audit)
                 db.commit()
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Access denied: Demo accounts cannot access private user projects."
+                    detail="Access denied: Demo accounts cannot access other users' projects."
                 )
         return project
 

@@ -1,8 +1,11 @@
 import React, { Suspense, lazy } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import { QueryClientProvider } from '@tanstack/react-query';
+import { queryClient } from './lib/queryClient';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ProjectProvider } from './context/ProjectContext';
-import { Layout, PageLoadingFallback } from './components/layout/Layout';
+import { Layout } from './components/layout/Layout';
+import { PageSkeletonFallback } from './components/common/Skeleton';
 
 // Lazy-loaded Pages for Route-Level Code Splitting
 const LoginPage = lazy(() => import('./pages/LoginPage').then(m => ({ default: m.LoginPage })));
@@ -23,16 +26,14 @@ const AskProjectAIPage = lazy(() => import('./pages/AskProjectAIPage').then(m =>
 const SourceIntegrationsPage = lazy(() => import('./pages/SourceIntegrationsPage').then(m => ({ default: m.SourceIntegrationsPage })));
 const ConflictsPage = lazy(() => import('./pages/ConflictsPage').then(m => ({ default: m.ConflictsPage })));
 
-// Protected Route Wrapper
+// Protected Route Wrapper (light shell, non-blocking when cached session exists)
 const ProtectedRoute: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { isAuthenticated, isLoading } = useAuth();
 
   if (isLoading) {
     return (
-      <div className="min-h-screen bg-slate-950 flex items-center justify-center">
-        <div className="text-xs text-teal-400 font-mono animate-pulse">
-          Authenticating session...
-        </div>
+      <div className="min-h-screen bg-slate-50 p-6 md:p-10 max-w-7xl mx-auto">
+        <PageSkeletonFallback />
       </div>
     );
   }
@@ -40,14 +41,33 @@ const ProtectedRoute: React.FC<{ children: React.ReactNode }> = ({ children }) =
   return isAuthenticated ? <>{children}</> : <Navigate to="/login" replace />;
 };
 
+const RoleRoute: React.FC<{ deniedRoles?: string[]; fallbackTo?: string; children: React.ReactNode }> = ({
+  deniedRoles = [],
+  fallbackTo = '/incoming-workspace',
+  children,
+}) => {
+  const { user } = useAuth();
+  if (user && deniedRoles.includes(user.role)) {
+    return <Navigate to={fallbackTo} replace />;
+  }
+  return <>{children}</>;
+};
+
 export const App: React.FC = () => {
   return (
-    <AuthProvider>
-      <BrowserRouter>
-        <ProjectProvider>
-          <Suspense fallback={<PageLoadingFallback />}>
+    <QueryClientProvider client={queryClient}>
+      <AuthProvider>
+        <BrowserRouter>
+          <ProjectProvider>
             <Routes>
-              <Route path="/login" element={<LoginPage />} />
+              <Route
+                path="/login"
+                element={
+                  <Suspense fallback={<div className="min-h-screen bg-slate-950" />}>
+                    <LoginPage />
+                  </Suspense>
+                }
+              />
 
               <Route
                 path="/"
@@ -69,18 +89,26 @@ export const App: React.FC = () => {
                 <Route path="graph" element={<KnowledgeGraphPage />} />
                 <Route path="evidence" element={<EvidencePassportPage />} />
                 <Route path="tasks" element={<ContinuityBlueprintPage />} />
+                <Route path="blueprint" element={<ContinuityBlueprintPage />} />
                 <Route path="handovers" element={<HandoverReportsPage />} />
                 <Route path="reviews" element={<ReviewCentrePage />} />
-                <Route path="team" element={<TeamPage />} />
+                <Route
+                  path="team"
+                  element={
+                    <RoleRoute deniedRoles={['INCOMING_MEMBER']}>
+                      <TeamPage />
+                    </RoleRoute>
+                  }
+                />
                 <Route path="settings" element={<SettingsPage />} />
               </Route>
 
               <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>
-          </Suspense>
-        </ProjectProvider>
-      </BrowserRouter>
-    </AuthProvider>
+          </ProjectProvider>
+        </BrowserRouter>
+      </AuthProvider>
+    </QueryClientProvider>
   );
 };
 

@@ -1,5 +1,5 @@
 import re
-from typing import List
+from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
@@ -8,7 +8,7 @@ from app.database.session import get_db
 from app.core.dependencies import get_current_user, check_project_access
 from app.models.all_models import (
     AuditLog, User, UserRole, ConflictItem, SourceConnection, Document, DocumentChunk,
-    Task, PullRequestRecord, APIEndpointRecord
+    Task, PullRequestRecord, APIEndpointRecord, ProjectMembership, Project
 )
 from app.schemas.all_schemas import ConflictItemResponse
 
@@ -16,6 +16,22 @@ router = APIRouter(prefix="/conflicts", tags=["Conflict & Uncertainty Intelligen
 
 class ConflictResolveRequest(BaseModel):
     resolution_notes: str
+
+
+class ConflictAssignRequest(BaseModel):
+    assigned_to_user_id: Optional[int] = None
+
+
+class ConflictDismissRequest(BaseModel):
+    reason: str
+
+
+class ConflictUpdateRequest(BaseModel):
+    title: Optional[str] = None
+    statement_a: Optional[str] = None
+    statement_b: Optional[str] = None
+    resolution_notes: Optional[str] = None
+    resolution_status: Optional[str] = None
 
 @router.get("/project/{project_id}", response_model=List[ConflictItemResponse])
 def list_project_conflicts(
@@ -101,13 +117,13 @@ def scan_project_conflicts(
                     resolution_status="open",
                 ))
 
-    # 3. Documented /api/... routes not observed in AST routes (when AST endpoints exist)
+    # 3. Documented /api/... routes not observed in AST routes (across md/txt/pdf/docx docs)
     if actual_paths:
         chunks = db.query(DocumentChunk).filter(DocumentChunk.project_id == project_id).all()
         doc_map = {d.id: d.filename for d in db.query(Document).filter(Document.project_id == project_id).all()}
         for ch in chunks:
             fname = doc_map.get(ch.document_id, "")
-            if not fname.lower().endswith(".md"):
+            if not fname.lower().endswith((".md", ".txt", ".pdf", ".docx")):
                 continue
             for doc_route in re.findall(r"(?:GET|POST|PUT|DELETE|PATCH)\s+(/api/[A-Za-z0-9_/{}-]+)", ch.extracted_text or ""):
                 norm_doc = re.sub(r"\{[^}]+\}", "{}", doc_route)
@@ -187,12 +203,139 @@ def reopen_conflict(
     )
     conflict.resolution_status = "open"
     conflict.resolved_by = None
+    conflict.resolution_notes = None
+    conflict.dismissal_reason = None
     db.add(
         AuditLog(
             user_id=current_user.id,
             project_id=conflict.project_id,
             action="CONFLICT_REOPENED",
             details=f"Reopened conflict '{conflict.title[:120]}'.",
+        )
+    )
+    db.commit()
+    db.refresh(conflict)
+    return conflict
+
+
+@router.post("/{conflict_id}/assign", response_model=ConflictItemResponse)
+def assign_conflict_reviewer(
+    conflict_id: int,
+    req: ConflictAssignRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    conflict = db.query(ConflictItem).filter(ConflictItem.id == conflict_id).first()
+    if not conflict:
+        raise HTTPException(status_code=404, detail="Conflict record not found")
+    project = check_project_access(
+        conflict.project_id,
+        current_user,
+        db,
+        allowed_roles=[UserRole.ADMIN.value, UserRole.PROJECT_MANAGER.value, UserRole.TEAM_MEMBER.value],
+    )
+    if req.assigned_to_user_id is None:
+        conflict.assigned_to_user_id = None
+        conflict.assigned_to_name = None
+        if conflict.resolution_status == "investigating":
+            conflict.resolution_status = "open"
+    else:
+        assignee = db.query(User).filter(User.id == req.assigned_to_user_id).first()
+        if not assignee:
+            raise HTTPException(status_code=404, detail="Assigned user not found")
+        if assignee.id != project.owner_id:
+            mem = db.query(ProjectMembership).filter(
+                ProjectMembership.project_id == project.id,
+                ProjectMembership.user_id == assignee.id,
+            ).first()
+            if not mem and assignee.role != UserRole.ADMIN.value:
+                raise HTTPException(status_code=400, detail="Assigned user is not a member of this project.")
+        conflict.assigned_to_user_id = assignee.id
+        conflict.assigned_to_name = assignee.name
+        if conflict.resolution_status == "open":
+            conflict.resolution_status = "investigating"
+
+    db.add(
+        AuditLog(
+            user_id=current_user.id,
+            project_id=conflict.project_id,
+            action="CONFLICT_ASSIGNED",
+            details=f"Assigned conflict '{conflict.title[:100]}' to {conflict.assigned_to_name or 'Unassigned'}.",
+        )
+    )
+    db.commit()
+    db.refresh(conflict)
+    return conflict
+
+
+@router.post("/{conflict_id}/dismiss", response_model=ConflictItemResponse)
+def dismiss_conflict(
+    conflict_id: int,
+    req: ConflictDismissRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    conflict = db.query(ConflictItem).filter(ConflictItem.id == conflict_id).first()
+    if not conflict:
+        raise HTTPException(status_code=404, detail="Conflict record not found")
+    check_project_access(
+        conflict.project_id,
+        current_user,
+        db,
+        allowed_roles=[UserRole.ADMIN.value, UserRole.PROJECT_MANAGER.value],
+    )
+    reason = (req.reason or "").strip()
+    if not reason:
+        raise HTTPException(status_code=400, detail="Dismissal justification reason cannot be empty.")
+    conflict.resolution_status = "dismissed"
+    conflict.resolved_by = current_user.name
+    conflict.dismissal_reason = reason
+    conflict.resolution_notes = f"Dismissed: {reason}"
+    db.add(
+        AuditLog(
+            user_id=current_user.id,
+            project_id=conflict.project_id,
+            action="CONFLICT_DISMISSED",
+            details=f"Dismissed conflict '{conflict.title[:100]}': {reason[:160]}",
+        )
+    )
+    db.commit()
+    db.refresh(conflict)
+    return conflict
+
+
+@router.put("/{conflict_id}", response_model=ConflictItemResponse)
+def update_conflict_record(
+    conflict_id: int,
+    req: ConflictUpdateRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    conflict = db.query(ConflictItem).filter(ConflictItem.id == conflict_id).first()
+    if not conflict:
+        raise HTTPException(status_code=404, detail="Conflict record not found")
+    check_project_access(
+        conflict.project_id,
+        current_user,
+        db,
+        allowed_roles=[UserRole.ADMIN.value, UserRole.PROJECT_MANAGER.value],
+    )
+    if req.title is not None and req.title.strip():
+        conflict.title = req.title.strip()[:255]
+    if req.statement_a is not None and req.statement_a.strip():
+        conflict.statement_a = req.statement_a.strip()
+    if req.statement_b is not None and req.statement_b.strip():
+        conflict.statement_b = req.statement_b.strip()
+    if req.resolution_notes is not None:
+        conflict.resolution_notes = req.resolution_notes.strip() or None
+    if req.resolution_status in ("open", "investigating", "resolved", "dismissed"):
+        conflict.resolution_status = req.resolution_status
+    db.add(
+        AuditLog(
+            user_id=current_user.id,
+            project_id=conflict.project_id,
+            action="CONFLICT_UPDATED",
+            details=f"Updated conflict record '{conflict.title[:100]}'.",
         )
     )
     db.commit()

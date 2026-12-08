@@ -70,7 +70,7 @@ class KnowledgeExtractor:
                         )
                     )
 
-        # 5. Clear old extracted records safely (respecting FK constraints)
+        # 5. Clear old extracted records safely (respecting FK constraints & avoiding Evidence duplication)
         ev_ids = [
             eid for (eid,) in self.db.query(Evidence.id).filter(Evidence.project_id == self.project.id).all()
         ]
@@ -78,6 +78,12 @@ class KnowledgeExtractor:
             self.db.query(Task).filter(Task.project_id == self.project.id).update(
                 {"evidence_id": None}, synchronize_session=False
             )
+            # Remove unflagged auto-extracted evidence prior to fresh reconstruction; preserve human-flagged or manually verified items
+            self.db.query(Evidence).filter(
+                Evidence.project_id == self.project.id,
+                Evidence.flagged == False,
+                Evidence.verified_by.is_(None),
+            ).delete(synchronize_session=False)
             self.db.query(Evidence).filter(Evidence.project_id == self.project.id).update(
                 {"knowledge_id": None}, synchronize_session=False
             )
@@ -171,10 +177,10 @@ class KnowledgeExtractor:
             db_task = Task(
                 project_id=self.project.id,
                 title=rec.split(". ")[-1] if ". " in rec else rec,
-                description="Continuity Blueprint Recommended Action for incoming team member",
+                description="Continuity Blueprint Recommended Action derived from reconstructed project records",
                 status="pending",
-                priority="critical" if "credential" in rec.lower() or "1." in rec else "high",
-                owner="Incoming Engineer",
+                priority="high" if any(k in rec.lower() for k in ["blocker", "critical", "urgent", "1."]) else "medium",
+                owner="Unassigned",
                 source_reference="Continuum AI Continuity Blueprint",
                 is_recommendation=True
             )

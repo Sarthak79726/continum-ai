@@ -1,13 +1,14 @@
-from typing import List, Dict, Any
-from fastapi import APIRouter, Depends, HTTPException, status, Response
+import json
+from typing import List, Dict, Any, Optional
+from fastapi import APIRouter, Depends, HTTPException, status, Response, Body
 from fastapi.responses import StreamingResponse
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.database.session import get_db
 from app.core.dependencies import get_current_user, check_project_access, get_effective_project_role
 from app.models.all_models import (
     HandoverReport, Review, Project, User, UserRole, ReportStatus, AuditLog,
-    EmployeeProfile, EmployeeHandover,
+    EmployeeProfile, EmployeeHandover, HandoverReviewComment,
 )
 from app.schemas.all_schemas import (
     HandoverCreate, HandoverUpdate, HandoverResponse, ReviewCreate, ReviewResponse
@@ -320,6 +321,12 @@ def approve_handover_report(
     )
 
     report.status = ReportStatus.APPROVED.value
+    if isinstance(report.report_content, dict):
+        rc = dict(report.report_content)
+        meta = dict(rc.get("metadata") or {})
+        meta["status"] = "approved"
+        rc["metadata"] = meta
+        report.report_content = rc
 
     review = Review(
         report_id=report.id,
@@ -386,6 +393,12 @@ def reject_handover_report(
     )
 
     report.status = ReportStatus.REJECTED.value
+    if isinstance(report.report_content, dict):
+        rc = dict(report.report_content)
+        meta = dict(rc.get("metadata") or {})
+        meta["status"] = "rejected"
+        rc["metadata"] = meta
+        report.report_content = rc
 
     review = Review(
         report_id=report.id,
@@ -548,6 +561,12 @@ def reopen_handover_report(
         allowed_roles=[UserRole.ADMIN.value, UserRole.PROJECT_MANAGER.value],
     )
     report.status = ReportStatus.PENDING_REVIEW.value
+    if isinstance(report.report_content, dict):
+        rc = dict(report.report_content)
+        meta = dict(rc.get("metadata") or {})
+        meta["status"] = "pending_review"
+        rc["metadata"] = meta
+        report.report_content = rc
     db.add(
         Review(
             report_id=report.id,
@@ -596,4 +615,139 @@ def reopen_handover_report(
         successor_id=report.successor_id,
         reviews=reviews_list,
     )
+
+
+@router.get("/handovers/{report_id}/json")
+def export_handover_json(
+    report_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Export the structured handover dossier as sanitized JSON."""
+    report = db.query(HandoverReport).filter(HandoverReport.id == report_id).first()
+    if not report:
+        raise HTTPException(status_code=404, detail="Handover report not found")
+    check_project_access(report.project_id, current_user, db)
+    eff_role = get_effective_project_role(report.project_id, current_user, db)
+    if eff_role == UserRole.INCOMING_MEMBER.value and report.status != ReportStatus.APPROVED.value:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Incoming team members can only export approved handover reports.",
+        )
+    payload = {
+        "id": report.id,
+        "project_id": report.project_id,
+        "title": report.title,
+        "status": report.status,
+        "version": report.version,
+        "view_mode": report.view_mode,
+        "departing_employee_id": report.departing_employee_id,
+        "successor_id": report.successor_id,
+        "report_content": report.report_content,
+    }
+    clean_filename = f"Continuum_Handover_{report.project_id}_v{report.version}.json"
+    return Response(
+        content=json.dumps(payload, indent=2, default=str),
+        media_type="application/json",
+        headers={"Content-Disposition": f"attachment; filename={clean_filename}"},
+    )
+
+
+@router.post("/handovers/{report_id}/request-changes", response_model=HandoverResponse)
+def request_changes_handover_report(
+    report_id: int,
+    rev_in: ReviewCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    report = db.query(HandoverReport).filter(HandoverReport.id == report_id).first()
+    if not report:
+        raise HTTPException(status_code=404, detail="Handover report not found")
+    project = check_project_access(
+        report.project_id,
+        current_user,
+        db,
+        allowed_roles=[UserRole.ADMIN.value, UserRole.PROJECT_MANAGER.value],
+    )
+    report.status = ReportStatus.REJECTED.value
+    comment_txt = (rev_in.comments or "").strip() or "Changes requested during peer review."
+    db.add(Review(report_id=report.id, reviewer_id=current_user.id, action="REVISION_REQUESTED", comments=comment_txt))
+    db.add(HandoverReviewComment(report_id=report.id, author_id=current_user.id, author_name=current_user.name, comment=comment_txt))
+    db.add(AuditLog(user_id=current_user.id, project_id=project.id, action="HANDOVER_CHANGES_REQUESTED", details=comment_txt[:200]))
+    db.commit()
+    db.refresh(report)
+    reviews_list = [
+        ReviewResponse(
+            id=rev.id,
+            report_id=rev.report_id,
+            reviewer_id=rev.reviewer_id,
+            reviewer_name=rev.reviewer.name if rev.reviewer else "Unknown",
+            action=rev.action,
+            comments=rev.comments,
+            created_at=rev.created_at,
+        )
+        for rev in report.reviews
+    ]
+    return HandoverResponse(
+        id=report.id,
+        project_id=report.project_id,
+        project_name=project.name,
+        created_by=report.created_by,
+        creator_name=report.creator.name if report.creator else "Unknown",
+        title=report.title,
+        report_content=report.report_content,
+        status=report.status,
+        version=report.version,
+        view_mode=report.view_mode,
+        created_at=report.created_at,
+        updated_at=report.updated_at,
+        departing_employee_id=report.departing_employee_id,
+        successor_id=report.successor_id,
+        reviews=reviews_list,
+    )
+
+
+@router.get("/handovers/{report_id}/comments")
+def list_handover_review_comments(
+    report_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    report = db.query(HandoverReport).filter(HandoverReport.id == report_id).first()
+    if not report:
+        raise HTTPException(status_code=404, detail="Handover report not found")
+    check_project_access(report.project_id, current_user, db)
+    rows = (
+        db.query(HandoverReviewComment)
+        .filter(HandoverReviewComment.report_id == report_id)
+        .order_by(HandoverReviewComment.created_at.asc())
+        .all()
+    )
+    return [{"id": r.id, "report_id": r.report_id, "author_name": r.author_name, "comment": r.comment, "created_at": r.created_at} for r in rows]
+
+
+@router.post("/handovers/{report_id}/comments", status_code=status.HTTP_201_CREATED)
+def add_handover_review_comment(
+    report_id: int,
+    payload: Dict[str, Any] = Body(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    report = db.query(HandoverReport).filter(HandoverReport.id == report_id).first()
+    if not report:
+        raise HTTPException(status_code=404, detail="Handover report not found")
+    check_project_access(report.project_id, current_user, db)
+    txt = str(payload.get("comment") or "").strip()
+    if not txt:
+        raise HTTPException(status_code=400, detail="Review comment cannot be empty.")
+    row = HandoverReviewComment(
+        report_id=report_id,
+        author_id=current_user.id,
+        author_name=current_user.name,
+        comment=txt,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return {"id": row.id, "report_id": row.report_id, "author_name": row.author_name, "comment": row.comment, "created_at": row.created_at}
 

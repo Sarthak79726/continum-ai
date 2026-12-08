@@ -55,6 +55,7 @@ class BugClassification(str, enum.Enum):
     CONFIRMED_UNRESOLVED = "CONFIRMED UNRESOLVED"
     POTENTIAL_BUG = "POTENTIAL BUG"
     NEEDS_INVESTIGATION = "NEEDS INVESTIGATION"
+    TECH_DEBT = "TECH_DEBT"
     RESOLVED = "RESOLVED"
     UNVERIFIED = "UNVERIFIED"
 
@@ -119,9 +120,10 @@ class Project(Base):
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String(150), nullable=False, index=True)
     description = Column(Text, nullable=True)
-    owner_id = Column(Integer, ForeignKey("users.id"), nullable=False)
-    status = Column(String(50), default="active", nullable=False)  # active, completed, archived
-    is_demo = Column(Boolean, default=False)
+    owner_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    status = Column(String(50), default="active", nullable=False, index=True)  # active, completed, archived
+    is_demo = Column(Boolean, default=False, index=True)
+    archived_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
     updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
 
@@ -152,6 +154,9 @@ class Project(Base):
     employee_handovers = relationship("EmployeeHandover", back_populates="project", cascade="all, delete-orphan")
     graph_nodes = relationship("KnowledgeGraphNode", back_populates="project", cascade="all, delete-orphan")
     graph_edges = relationship("KnowledgeGraphEdge", back_populates="project", cascade="all, delete-orphan")
+    background_jobs = relationship("BackgroundJob", back_populates="project", cascade="all, delete-orphan")
+    handover_snapshots = relationship("HandoverSnapshot", back_populates="project", cascade="all, delete-orphan")
+    ask_ai_conversations = relationship("AskAIConversation", back_populates="project", cascade="all, delete-orphan")
 
 class ProjectMembership(Base):
     __tablename__ = "project_memberships"
@@ -175,7 +180,11 @@ class Document(Base):
     file_type = Column(String(20), nullable=False)  # pdf, docx, txt, csv
     file_size = Column(Integer, default=0)
     storage_path = Column(String(500), nullable=False)
-    processing_status = Column(String(50), default=DocumentStatus.UPLOADED.value, nullable=False)
+    processing_status = Column(String(50), default=DocumentStatus.UPLOADED.value, nullable=False, index=True)
+    category = Column(String(80), default="general", nullable=False)
+    contributor_id = Column(Integer, ForeignKey("employee_profiles.id", ondelete="SET NULL"), nullable=True)
+    version = Column(Integer, default=1, nullable=False)
+    preview_text = Column(Text, nullable=True)
     error_message = Column(Text, nullable=True)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
@@ -223,8 +232,14 @@ class Evidence(Base):
     claim_text = Column(Text, nullable=False)
     source_snippet = Column(Text, nullable=False)
     page_number = Column(Integer, nullable=True)
-    verification_status = Column(String(50), default=VerificationStatus.NEEDS_REVIEW.value, nullable=False)
+    verification_status = Column(String(50), default=VerificationStatus.NEEDS_REVIEW.value, nullable=False, index=True)
     quality_label = Column(String(50), default="Direct Citation", nullable=False)  # Direct Citation, Inferred, Conflicting, Insufficient Context
+    flagged = Column(Boolean, default=False, nullable=False)
+    flagged_reason = Column(Text, nullable=True)
+    flagged_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    verified_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    verified_at = Column(DateTime, nullable=True)
+    verification_notes = Column(Text, nullable=True)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
     project = relationship("Project", back_populates="evidence_items")
@@ -237,9 +252,9 @@ class Task(Base):
     project_id = Column(Integer, ForeignKey("projects.id"), nullable=False, index=True)
     title = Column(String(255), nullable=False)
     description = Column(Text, nullable=True)
-    status = Column(String(50), default=TaskStatus.PENDING.value, nullable=False)
+    status = Column(String(50), default=TaskStatus.PENDING.value, nullable=False, index=True)
     priority = Column(String(50), default=PriorityLevel.MEDIUM.value, nullable=False)
-    owner = Column(String(100), default="Unassigned")
+    owner = Column(String(100), default="Unassigned", index=True)
     due_date = Column(String(50), nullable=True)
     source_reference = Column(String(255), nullable=True)
     evidence_id = Column(Integer, ForeignKey("evidence.id"), nullable=True)
@@ -299,12 +314,12 @@ class HandoverReport(Base):
     created_by = Column(Integer, ForeignKey("users.id"), nullable=False)
     title = Column(String(255), nullable=False)
     report_content = Column(JSON, nullable=False)
-    status = Column(String(50), default=ReportStatus.DRAFT.value, nullable=False)
+    status = Column(String(50), default=ReportStatus.DRAFT.value, nullable=False, index=True)
     version = Column(Integer, default=1, nullable=False)
     view_mode = Column(String(50), default="incoming_member_view")  # pm_view or incoming_member_view
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
     updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
-    departing_employee_id = Column(Integer, nullable=True)
+    departing_employee_id = Column(Integer, nullable=True, index=True)
     successor_id = Column(Integer, nullable=True)
     lifecycle_status = Column(String(50), default=HandoverLifecycleStatus.ACTIVE.value, nullable=False)
     acknowledged_at = Column(DateTime, nullable=True)
@@ -333,9 +348,9 @@ class AuditLog(Base):
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
     project_id = Column(Integer, ForeignKey("projects.id", ondelete="CASCADE"), nullable=True, index=True)
-    action = Column(String(100), nullable=False)
+    action = Column(String(100), nullable=False, index=True)
     details = Column(Text, nullable=True)
-    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), index=True)
 
     user = relationship("User")
     project = relationship("Project", back_populates="audit_logs")
@@ -593,9 +608,12 @@ class ConflictItem(Base):
     statement_b = Column(Text, nullable=False)
     source_b = Column(String(255), nullable=False)
     conflict_type = Column(String(50), default="status_mismatch")  # status_mismatch, code_doc_conflict, ownership_conflict, unmerged_pr_vs_done
-    resolution_status = Column(String(50), default="open")  # open, resolved
+    resolution_status = Column(String(50), default="open", index=True)  # open, investigating, resolved, dismissed
+    assigned_to_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    assigned_to_name = Column(String(100), nullable=True)
     resolved_by = Column(String(100), nullable=True)
     resolution_notes = Column(Text, nullable=True)
+    dismissal_reason = Column(Text, nullable=True)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
     project = relationship("Project", back_populates="conflicts")
@@ -610,7 +628,8 @@ class SourceConnection(Base):
     repository_url = Column(String(500), nullable=True)
     branch = Column(String(100), default="main")
     auth_token_preview = Column(String(50), nullable=True)
-    sync_status = Column(String(50), default="connected")  # connected, syncing, synced, failed, synthetic_demo
+    encrypted_token = Column(Text, nullable=True)
+    sync_status = Column(String(50), default="connected")  # connected, syncing, synced, partial, failed, synthetic_demo
     last_synced_at = Column(DateTime, nullable=True)
     metadata_json = Column(JSON, default=dict)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
@@ -657,5 +676,99 @@ class KnowledgeGraphEdge(Base):
     updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
 
     project = relationship("Project", back_populates="graph_edges")
+
+
+class BackgroundJob(Base):
+    __tablename__ = "background_jobs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id", ondelete="CASCADE"), nullable=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    job_type = Column(String(60), nullable=False, index=True)
+    target_id = Column(Integer, nullable=True)
+    status = Column(String(40), default="queued", nullable=False, index=True)  # queued, running, partial, completed, failed, cancelled
+    progress_pct = Column(Integer, default=0, nullable=False)
+    current_step = Column(String(200), default="Queued", nullable=False)
+    cancel_requested = Column(Boolean, default=False, nullable=False)
+    result_json = Column(JSON, default=dict)
+    error_message = Column(Text, nullable=True)
+    started_at = Column(DateTime, nullable=True)
+    completed_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), index=True)
+    updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
+
+    project = relationship("Project", back_populates="background_jobs")
+
+
+class HandoverSnapshot(Base):
+    __tablename__ = "handover_snapshots"
+
+    id = Column(Integer, primary_key=True, index=True)
+    handover_id = Column(Integer, ForeignKey("employee_handovers.id", ondelete="CASCADE"), nullable=False, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
+    departing_employee_id = Column(Integer, ForeignKey("employee_profiles.id", ondelete="CASCADE"), nullable=False)
+    successor_id = Column(Integer, ForeignKey("employee_profiles.id", ondelete="SET NULL"), nullable=True)
+    snapshot_reason = Column(String(80), default="handover_initiated", nullable=False)
+    snapshot_json = Column(JSON, nullable=False)
+    created_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+    project = relationship("Project", back_populates="handover_snapshots")
+
+
+class AskAIConversation(Base):
+    __tablename__ = "ask_ai_conversations"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    employee_id = Column(Integer, ForeignKey("employee_profiles.id", ondelete="SET NULL"), nullable=True)
+    title = Column(String(200), default="Project Knowledge Thread", nullable=False)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
+
+    project = relationship("Project", back_populates="ask_ai_conversations")
+    messages = relationship("AskAIMessage", back_populates="conversation", cascade="all, delete-orphan")
+
+
+class AskAIMessage(Base):
+    __tablename__ = "ask_ai_messages"
+
+    id = Column(Integer, primary_key=True, index=True)
+    conversation_id = Column(Integer, ForeignKey("ask_ai_conversations.id", ondelete="CASCADE"), nullable=False, index=True)
+    role = Column(String(30), nullable=False)  # user, assistant
+    content = Column(Text, nullable=False)
+    provider = Column(String(60), nullable=True)
+    confidence = Column(String(40), nullable=True)
+    evidence_citations = Column(JSON, default=list)
+    follow_ups = Column(JSON, default=list)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+    conversation = relationship("AskAIConversation", back_populates="messages")
+
+
+class HandoverReviewComment(Base):
+    __tablename__ = "handover_review_comments"
+
+    id = Column(Integer, primary_key=True, index=True)
+    report_id = Column(Integer, ForeignKey("handover_reports.id", ondelete="CASCADE"), nullable=False, index=True)
+    author_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    author_name = Column(String(120), nullable=False)
+    comment = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+    report = relationship("HandoverReport")
+
+
+class ContinuationTaskComment(Base):
+    __tablename__ = "continuation_task_comments"
+
+    id = Column(Integer, primary_key=True, index=True)
+    action_id = Column(Integer, ForeignKey("continuation_action_items.id", ondelete="CASCADE"), nullable=False, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
+    author_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    author_name = Column(String(120), nullable=False)
+    comment = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
 

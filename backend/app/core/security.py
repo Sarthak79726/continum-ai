@@ -2,6 +2,8 @@ import re
 import uuid
 import secrets
 import hashlib
+import hmac
+import base64
 import bcrypt
 import jwt
 from datetime import datetime, timedelta, timezone
@@ -127,3 +129,60 @@ def decode_access_token(token: str) -> Optional[Dict[str, Any]]:
 def decode_refresh_token(token: str) -> Optional[Dict[str, Any]]:
     """Decodes and verifies a refresh token."""
     return decode_token(token, expected_type="refresh")
+
+
+def _derive_secret_key(purpose: bytes) -> bytes:
+    """Derives a 32-byte key from JWT_SECRET_KEY using HMAC-SHA256."""
+    return hmac.new(
+        (settings.JWT_SECRET_KEY or "continuum-fallback").encode("utf-8"),
+        purpose,
+        hashlib.sha256,
+    ).digest()
+
+
+def encrypt_secret(plaintext: Optional[str]) -> Optional[str]:
+    """Authenticated symmetric encryption for server-side credentials (never serialized to clients)."""
+    if not plaintext:
+        return None
+    raw = plaintext.encode("utf-8")
+    nonce = secrets.token_bytes(16)
+    enc_key = _derive_secret_key(b"continuum-secret-enc")
+    mac_key = _derive_secret_key(b"continuum-secret-mac")
+    keystream = bytearray()
+    counter = 0
+    while len(keystream) < len(raw):
+        block = hashlib.sha256(enc_key + nonce + counter.to_bytes(4, "big")).digest()
+        keystream.extend(block)
+        counter += 1
+    ciphertext = bytes(b ^ keystream[i] for i, b in enumerate(raw))
+    tag = hmac.new(mac_key, nonce + ciphertext, hashlib.sha256).digest()
+    token = base64.urlsafe_b64encode(nonce + tag + ciphertext).decode("ascii")
+    return f"v1:{token}"
+
+
+def decrypt_secret(encrypted_value: Optional[str]) -> Optional[str]:
+    """Decrypts an authenticated encrypted secret created by encrypt_secret()."""
+    if not encrypted_value or not encrypted_value.startswith("v1:"):
+        return None
+    try:
+        blob = base64.urlsafe_b64decode(encrypted_value[3:].encode("ascii"))
+        if len(blob) < 48:
+            return None
+        nonce = blob[:16]
+        tag = blob[16:48]
+        ciphertext = blob[48:]
+        mac_key = _derive_secret_key(b"continuum-secret-mac")
+        expected_tag = hmac.new(mac_key, nonce + ciphertext, hashlib.sha256).digest()
+        if not hmac.compare_digest(tag, expected_tag):
+            return None
+        enc_key = _derive_secret_key(b"continuum-secret-enc")
+        keystream = bytearray()
+        counter = 0
+        while len(keystream) < len(ciphertext):
+            block = hashlib.sha256(enc_key + nonce + counter.to_bytes(4, "big")).digest()
+            keystream.extend(block)
+            counter += 1
+        plaintext = bytes(b ^ keystream[i] for i, b in enumerate(ciphertext))
+        return plaintext.decode("utf-8")
+    except Exception:
+        return None

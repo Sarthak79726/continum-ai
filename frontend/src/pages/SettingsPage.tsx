@@ -1,82 +1,92 @@
 import React, { useEffect, useState } from 'react';
 import { useAuth } from '../context/AuthContext';
 import {
-  Settings,
   Cpu,
   Database,
   Shield,
-  Key,
   LogOut,
-  Sparkles,
   Info,
-  Server,
   Save,
   CheckCircle2,
-  AlertCircle
+  AlertCircle,
+  Lock,
 } from 'lucide-react';
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { settingsApi } from '../services/api';
+import { queryKeys } from '../lib/queryClient';
 import { Badge } from '../components/common/Badge';
+import { SkeletonBlock } from '../components/common/Skeleton';
+
+const MODEL_PRESETS: Record<string, string[]> = {
+  demo: ['local-minilm-v2'],
+  gemini: ['gemini-2.0-flash', 'gemini-1.5-flash', 'gemini-1.5-pro'],
+  openai: ['gpt-4o-mini', 'gpt-4o', 'gpt-4.1-mini'],
+};
 
 export const SettingsPage: React.FC = () => {
   const { user, logout } = useAuth();
-  const [statusData, setStatusData] = useState<any>(null);
-  const [loading, setLoading] = useState(true);
+  const queryClient = useQueryClient();
 
-  // Editable configuration
   const [provider, setProvider] = useState('demo');
   const [apiKey, setApiKey] = useState('');
-  const [model, setModel] = useState('gemini-1.5-flash');
-  const [saving, setSaving] = useState(false);
+  const [model, setModel] = useState('local-minilm-v2');
   const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
 
+  const settingsQuery = useQuery({
+    queryKey: queryKeys.settings,
+    queryFn: () => settingsApi.getStatus(),
+    staleTime: 60_000,
+  });
+
   useEffect(() => {
-    loadSettings();
-  }, []);
+    const data = settingsQuery.data;
+    if (data?.ai_engine) {
+      setProvider(data.ai_engine.provider || 'demo');
+      setModel(data.ai_engine.model || 'local-minilm-v2');
+    }
+  }, [settingsQuery.data]);
 
-  const loadSettings = async () => {
-    try {
-      setLoading(true);
-      const data = await settingsApi.getStatus();
-      setStatusData(data);
-      if (data?.ai_engine) {
-        setProvider(data.ai_engine.provider || 'demo');
-        setModel(data.ai_engine.model || 'gemini-1.5-flash');
-      }
-    } catch (err) {
-      console.error(err);
-    } finally {
-      setLoading(false);
+  const handleProviderChange = (nextProvider: string) => {
+    setProvider(nextProvider);
+    const presets = MODEL_PRESETS[nextProvider];
+    if (presets && presets.length > 0 && !presets.includes(model)) {
+      setModel(presets[0]);
     }
   };
 
-  const handleSaveConfig = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSaving(true);
-    setSaveSuccess(null);
-    setSaveError(null);
-
-    try {
-      await settingsApi.update({
+  const updateMutation = useMutation({
+    mutationFn: () => {
+      const payload: { ai_provider?: string; ai_api_key?: string; ai_model?: string } = {
         ai_provider: provider,
-        ai_api_key: apiKey,
-        ai_model: model
-      });
-      setSaveSuccess('AI Engine settings updated successfully!');
-      await loadSettings();
-    } catch (err: any) {
-      setSaveError(err.response?.data?.detail || err.message || 'Failed to update settings.');
-    } finally {
-      setSaving(false);
-    }
-  };
+        ai_model: model.trim() || undefined,
+      };
+      // Only send ai_api_key if user typed a new key so existing saved credentials remain intact
+      if (apiKey.trim()) {
+        payload.ai_api_key = apiKey.trim();
+      }
+      return settingsApi.update(payload);
+    },
+    onSuccess: async () => {
+      setApiKey('');
+      setSaveError(null);
+      setSaveSuccess('AI Engine configuration saved successfully.');
+      await queryClient.invalidateQueries({ queryKey: queryKeys.settings });
+    },
+    onError: (err: any) => {
+      setSaveSuccess(null);
+      setSaveError(err?.response?.data?.detail || err?.message || 'Failed to update settings.');
+    },
+  });
+
+  const statusData = settingsQuery.data;
+  const canEditSettings = user?.role === 'ADMIN' || user?.role === 'PROJECT_MANAGER';
 
   return (
     <div className="space-y-6 max-w-4xl">
-      {/* Header */}
       <div>
         <h1 className="text-xl font-bold text-slate-900 tracking-tight">System Settings & Telemetry</h1>
-        <p className="text-xs text-slate-500 mt-0.5">
+        <p className="text-xs text-slate-600 mt-0.5">
           Workspace profile, configurable AI provider status, and vector database persistence.
         </p>
       </div>
@@ -107,10 +117,23 @@ export const SettingsPage: React.FC = () => {
 
       {/* AI Provider Telemetry & Switcher */}
       <div className="bg-white p-6 rounded-xl border border-slate-200 shadow-xs">
-        <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider mb-4 flex items-center gap-2">
-          <Cpu className="w-4 h-4 text-cyan-600" />
-          Configurable AI Provider Engine
-        </h3>
+        <div className="flex items-center justify-between mb-4">
+          <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider flex items-center gap-2">
+            <Cpu className="w-4 h-4 text-cyan-700" />
+            Configurable AI Provider Engine
+          </h3>
+          {statusData?.ai_engine?.is_api_key_configured && (
+            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
+              <Lock className="w-3 h-3" /> API Key Stored Securely
+            </span>
+          )}
+        </div>
+
+        {!canEditSettings && (
+          <div className="mb-4 p-3 bg-amber-50 border border-amber-200 text-amber-900 rounded-lg text-xs">
+            Provider settings are read-only for your role ({user?.role}). Contact a Project Manager or Admin to change inference providers.
+          </div>
+        )}
 
         {saveSuccess && (
           <div className="mb-4 p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-lg text-xs flex items-center gap-2">
@@ -126,14 +149,21 @@ export const SettingsPage: React.FC = () => {
           </div>
         )}
 
-        <form onSubmit={handleSaveConfig} className="space-y-4 mb-6">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            updateMutation.mutate();
+          }}
+          className="space-y-4 mb-6"
+        >
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div>
               <label className="block text-[11px] font-semibold text-slate-700 mb-1">AI Provider</label>
               <select
                 value={provider}
-                onChange={(e) => setProvider(e.target.value)}
-                className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-teal-500 font-medium"
+                disabled={!canEditSettings}
+                onChange={(e) => handleProviderChange(e.target.value)}
+                className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-teal-500 font-medium disabled:opacity-60"
               >
                 <option value="demo">Deterministic Local / SentenceTransformers (Offline)</option>
                 <option value="gemini">Google Gemini API (Live LLM)</option>
@@ -145,44 +175,58 @@ export const SettingsPage: React.FC = () => {
               <label className="block text-[11px] font-semibold text-slate-700 mb-1">Inference Model</label>
               <input
                 type="text"
+                list="model-presets"
+                disabled={!canEditSettings}
                 value={model}
                 onChange={(e) => setModel(e.target.value)}
-                placeholder="gemini-1.5-flash / gpt-4o-mini"
-                className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-teal-500 font-mono"
+                placeholder="gemini-2.0-flash / gpt-4o-mini"
+                className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-teal-500 font-mono disabled:opacity-60"
               />
+              <datalist id="model-presets">
+                {(MODEL_PRESETS[provider] || []).map((preset) => (
+                  <option key={preset} value={preset} />
+                ))}
+              </datalist>
             </div>
 
             <div>
-              <label className="block text-[11px] font-semibold text-slate-700 mb-1">API Key (Optional for Demo)</label>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                API Key {statusData?.ai_engine?.is_api_key_configured ? '(Leave blank to keep stored key)' : '(Optional)'}
+              </label>
               <input
                 type="password"
+                disabled={!canEditSettings}
                 value={apiKey}
                 onChange={(e) => setApiKey(e.target.value)}
-                placeholder={statusData?.ai_engine?.is_api_key_configured ? '••••••••••••••••' : 'Enter API Key (if live API)'}
-                className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-teal-500 font-mono"
+                placeholder={
+                  statusData?.ai_engine?.is_api_key_configured ? '•••••••••••• (configured)' : 'Enter new API Key'
+                }
+                className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-teal-500 font-mono disabled:opacity-60"
               />
             </div>
           </div>
 
-          <div className="flex justify-end">
-            <button
-              type="submit"
-              disabled={saving}
-              className="px-4 py-2 bg-teal-600 hover:bg-teal-500 text-white font-semibold rounded-lg text-xs flex items-center gap-1.5 transition-colors shadow-xs cursor-pointer"
-            >
-              <Save className="w-3.5 h-3.5" />
-              {saving ? 'Updating...' : 'Save AI Configuration'}
-            </button>
-          </div>
+          {canEditSettings && (
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={updateMutation.isPending}
+                className="px-4 py-2 bg-teal-700 hover:bg-teal-600 text-white font-semibold rounded-lg text-xs flex items-center gap-1.5 transition-colors shadow-xs disabled:opacity-50"
+              >
+                <Save className="w-3.5 h-3.5" />
+                {updateMutation.isPending ? 'Updating...' : 'Save AI Configuration'}
+              </button>
+            </div>
+          )}
         </form>
 
         <div className="p-3 bg-slate-50 rounded-lg border border-slate-200 text-[11px] text-slate-600 space-y-1">
           <div className="flex items-center gap-1 font-semibold text-slate-800">
             <Info className="w-3.5 h-3.5 text-teal-600" />
-            Zero-Cost Demonstration Guarantee
+            Zero-Cost Local Execution Supported
           </div>
           <p className="leading-relaxed">
-            Continuum AI does not require paid API keys to run or evaluate. If no external key is supplied, the high-precision Deterministic Local NLP Extractor and local SentenceTransformers model parse real document structures, extract grounded citations, and link the Evidence Passport natively.
+            When configured to local deterministic mode or without external keys, AST analysis and SentenceTransformers vector grounding run natively without external billing.
           </p>
         </div>
       </div>
@@ -193,45 +237,48 @@ export const SettingsPage: React.FC = () => {
           <Database className="w-4 h-4 text-indigo-600" />
           Database & Vector Storage
         </h3>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-          <div>
-            <span className="text-slate-500 text-[11px]">Relational Persistence</span>
-            <div className="font-semibold text-slate-800 font-mono mt-0.5">
-              {loading ? 'Loading telemetry...' : statusData?.storage?.database || 'Unavailable'}
+        {settingsQuery.isLoading ? (
+          <SkeletonBlock className="h-24 w-full" />
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+            <div>
+              <span className="text-slate-500 text-[11px]">Relational Persistence</span>
+              <div className="font-semibold text-slate-800 font-mono mt-0.5">
+                {statusData?.storage?.database || 'Restricted / Unavailable'}
+              </div>
+            </div>
+            <div>
+              <span className="text-slate-500 text-[11px]">Semantic Vector Store</span>
+              <div className="font-semibold text-slate-800 font-mono mt-0.5">
+                {statusData?.storage?.vector_store || 'Restricted / Unavailable'}
+              </div>
+            </div>
+            <div>
+              <span className="text-slate-500 text-[11px]">Vector Endpoint / Path</span>
+              <div className="font-mono text-slate-600 text-[11px] mt-0.5">
+                {statusData?.storage?.vector_dir || 'Restricted'}
+              </div>
+            </div>
+            <div>
+              <span className="text-slate-500 text-[11px]">Document Upload Directory</span>
+              <div className="font-mono text-slate-600 text-[11px] mt-0.5">
+                {statusData?.storage?.upload_dir || 'Restricted'}
+              </div>
             </div>
           </div>
-          <div>
-            <span className="text-slate-500 text-[11px]">Semantic Vector Store</span>
-            <div className="font-semibold text-slate-800 font-mono mt-0.5">
-              {loading ? 'Loading telemetry...' : statusData?.storage?.vector_store || 'Unavailable'}
-            </div>
-          </div>
-          <div>
-            <span className="text-slate-500 text-[11px]">Vector Endpoint / Path</span>
-            <div className="font-mono text-slate-600 text-[11px] mt-0.5">
-              {loading ? 'Loading...' : statusData?.storage?.vector_dir || 'Restricted / Unavailable'}
-            </div>
-          </div>
-          <div>
-            <span className="text-slate-500 text-[11px]">Document Upload Directory</span>
-            <div className="font-mono text-slate-600 text-[11px] mt-0.5">
-              {loading ? 'Loading...' : statusData?.storage?.upload_dir || 'Restricted / Unavailable'}
-            </div>
-          </div>
-        </div>
+        )}
       </div>
 
       {/* Security & Sign Out */}
       <div className="bg-white p-6 rounded-xl border border-slate-200 shadow-xs flex items-center justify-between">
         <div>
           <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wider">End Active Session</h4>
-          <p className="text-xs text-slate-500 mt-0.5">
-            Sign out of Continuum AI workspace on this workstation.
-          </p>
+          <p className="text-xs text-slate-600 mt-0.5">Sign out and clear local workspace caches on this browser.</p>
         </div>
         <button
+          type="button"
           onClick={logout}
-          className="px-4 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+          className="px-4 py-2 bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-200 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors"
         >
           <LogOut className="w-3.5 h-3.5" />
           Sign Out

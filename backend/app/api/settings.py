@@ -48,8 +48,8 @@ def get_system_settings_status(
         },
         "storage": {
             "vector_store": vector_label,
-            "vector_dir": (settings.QDRANT_URL if is_qdrant else settings.CHROMA_PERSIST_DIRECTORY) if current_user.role == "ADMIN" else "[RESTRICTED]",
-            "upload_dir": settings.UPLOAD_DIRECTORY if current_user.role == "ADMIN" else "[RESTRICTED]",
+            "vector_dir": (settings.QDRANT_URL if is_qdrant else settings.CHROMA_PERSIST_DIRECTORY) if (current_user.role == "ADMIN" and not is_demo_account(current_user)) else "[RESTRICTED]",
+            "upload_dir": settings.UPLOAD_DIRECTORY if (current_user.role == "ADMIN" and not is_demo_account(current_user)) else "[RESTRICTED]",
             "database": db_label
         },
         "app_info": {

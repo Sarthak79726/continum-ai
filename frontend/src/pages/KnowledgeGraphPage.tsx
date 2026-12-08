@@ -14,7 +14,7 @@ export const KnowledgeGraphPage: React.FC = () => {
   const contribParam = searchParams.get('contributorId');
   const initialContributorId = contribParam ? Number(contribParam) : null;
   const urlProjectId = searchParams.get('projectId');
-  const effectiveProjectId = urlProjectId ? Number(urlProjectId) : selectedProjectId;
+  const effectiveProjectId = selectedProjectId ?? (urlProjectId ? Number(urlProjectId) : null);
   const activeProject = projects.find((p) => p.id === effectiveProjectId);
 
   return (
@@ -63,7 +63,7 @@ export const KnowledgeGraphPage: React.FC = () => {
           projectName={activeProject?.name}
           initialView={initialView}
           initialContributorId={initialContributorId}
-          heightClassName="h-[740px]"
+          heightClassName="h-[calc(100vh-220px)] min-h-[560px]"
         />
       ) : (
         <EmptyState

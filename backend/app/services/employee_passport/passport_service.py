@@ -4,12 +4,13 @@ import logging
 import re
 from sqlalchemy.orm import Session
 
+from app.core.dependencies import is_demo_account, get_effective_project_role
 from app.models.all_models import (
     EmployeeProfile, EmployeeHandover, CommitRecord, PullRequestRecord,
     APIEndpointRecord, DatabaseSchemaRecord, BugDebtItem,
     BlockerItem, KnowledgeGapItem, WorkTimelineEvent,
     ContinuationActionItem, ConflictItem, Task, Decision,
-    Dependency, Risk, DocumentChunk, HandoverReport, HandoverLifecycleStatus,
+    Dependency, Risk, DocumentChunk, HandoverReport, HandoverLifecycleStatus, HandoverSnapshot,
     ReportStatus, BugClassification, PriorityLevel, VerificationStatus, Project,
     SourceConnection, User, UserRole, ProjectMembership, Review
 )
@@ -955,7 +956,7 @@ class EmployeePassportService:
         # Strictly compile the DEPARTING employee's knowledge passport
         passport = self.get_full_passport(handover.departing_employee_id, db)
 
-        # Scope approved formal handover reports to departing employee (or general project reports)
+        # Scope approved formal handover reports to departing employee (or project-wide fallback)
         project = db.query(Project).filter(Project.id == project_id).first()
         reports = (
             db.query(HandoverReport)
@@ -968,6 +969,9 @@ class EmployeePassportService:
             .order_by(HandoverReport.version.desc())
             .all()
         )
+        scoped_approved_reports = [
+            r for r in reports if r.departing_employee_id == handover.departing_employee_id
+        ]
         approved_reports = [
             HandoverResponse(
                 id=r.id,
@@ -1000,11 +1004,18 @@ class EmployeePassportService:
             for r in reports
         ]
 
+        latest_snapshot = (
+            db.query(HandoverSnapshot)
+            .filter(HandoverSnapshot.handover_id == handover.id)
+            .order_by(HandoverSnapshot.id.desc())
+            .first()
+        )
+
         tasks_total = len(passport.get("continuation_plan") or [])
         tasks_completed = len([a for a in (passport.get("continuation_plan") or []) if getattr(a, "is_completed", False)])
         task_pct = round((tasks_completed / tasks_total) * 100) if tasks_total > 0 else 0
         has_ack = bool(handover.acknowledged_at)
-        has_approved = len(approved_reports) > 0 or handover.status in (
+        has_approved = len(scoped_approved_reports) > 0 or handover.status in (
             HandoverLifecycleStatus.APPROVED.value,
             HandoverLifecycleStatus.COMPLETED.value,
         )
@@ -1016,6 +1027,11 @@ class EmployeePassportService:
             "handover": self._serialize_handover(handover, db),
             "passport": passport,
             "approved_reports": approved_reports,
+            "snapshot": {
+                "id": latest_snapshot.id,
+                "snapshot_reason": latest_snapshot.snapshot_reason,
+                "created_at": latest_snapshot.created_at.isoformat() if latest_snapshot.created_at else None,
+            } if latest_snapshot else None,
             "readiness": {
                 "tasks_completed": tasks_completed,
                 "tasks_total": tasks_total,
@@ -1110,6 +1126,52 @@ class EmployeePassportService:
         # Reconstruct departing employee's passport (preserving HANDOVER_INITIATED state and enriching onboarding plan)
         passport_payload = self.reconstruct_employee_knowledge(departing_id, db)
         handover.evidence_reviewed_at = datetime.now(timezone.utc)
+
+        # Persist immutable handover snapshot
+        try:
+            snap_emp = passport_payload.get("employee")
+            snapshot_body = {
+                "departing_employee": {
+                    "id": snap_emp.id,
+                    "name": snap_emp.name,
+                    "role_title": snap_emp.role_title,
+                    "responsibilities": snap_emp.responsibilities,
+                    "contribution_summary": snap_emp.contribution_summary,
+                } if snap_emp else {},
+                "commits_count": len(passport_payload.get("commits") or []),
+                "prs_count": len(passport_payload.get("pull_requests") or []),
+                "apis": [
+                    {"method": a.method, "path": a.endpoint_path, "module": a.backend_module, "description": a.description}
+                    for a in (passport_payload.get("api_endpoints") or [])
+                ],
+                "schemas": [
+                    {"model": s.model_name, "table": s.table_name}
+                    for s in (passport_payload.get("schema_records") or [])
+                ],
+                "bugs_and_debt": [
+                    {"code": b.issue_code, "title": b.title, "classification": b.classification, "severity": b.severity}
+                    for b in (passport_payload.get("bugs_and_debt") or [])
+                ],
+                "knowledge_gaps": [
+                    {"title": g.title, "category": g.category, "severity": g.severity}
+                    for g in (passport_payload.get("knowledge_gaps") or [])
+                ],
+                "captured_at": datetime.now(timezone.utc).isoformat(),
+            }
+            db.add(
+                HandoverSnapshot(
+                    handover_id=handover.id,
+                    project_id=project_id,
+                    departing_employee_id=departing_id,
+                    successor_id=successor_id,
+                    snapshot_reason="handover_initiated",
+                    snapshot_json=snapshot_body,
+                    created_by=initiated_by_user_id,
+                )
+            )
+        except Exception as snap_err:
+            logger.warning("HandoverSnapshot creation notice: %s", type(snap_err).__name__)
+
         db.commit()
         try:
             from app.services.graph_builder import graph_builder
@@ -1164,19 +1226,18 @@ class EmployeePassportService:
         if not handover and emp.handover_status == HandoverLifecycleStatus.ACTIVE.value and not emp.assigned_successor_id:
             raise ValueError("Cannot acknowledge handover before handover has been initiated")
 
-        # Verify explicit authorization when an actor user is present
+        # Verify explicit project-scoped authorization when an actor user is present
         if actor_user is not None:
             project = db.query(Project).filter(Project.id == emp.project_id).first()
+            eff_role = get_effective_project_role(emp.project_id, actor_user, db)
+            is_demo_mismatch = bool(is_demo_account(actor_user) and project and not project.is_demo and project.owner_id != actor_user.id)
+            if is_demo_mismatch:
+                raise PermissionError("Demo account cannot acknowledge private user handovers.")
             is_privileged = bool(
-                actor_user.role in (UserRole.ADMIN.value, UserRole.PROJECT_MANAGER.value)
+                (eff_role in (UserRole.ADMIN.value, UserRole.PROJECT_MANAGER.value))
                 or (project and project.owner_id == actor_user.id)
             )
             if not is_privileged:
-                membership = db.query(ProjectMembership).filter(
-                    ProjectMembership.project_id == emp.project_id,
-                    ProjectMembership.user_id == actor_user.id,
-                ).first()
-                eff_role = (membership.role if membership else actor_user.role)
                 succ_id = handover.successor_employee_id if handover else emp.assigned_successor_id
                 succ = (
                     db.query(EmployeeProfile).filter(
@@ -1316,6 +1377,8 @@ class EmployeePassportService:
         }
         if act_norm not in target_map:
             raise ValueError(f"Unsupported transition action '{action}'. Allowed: {sorted(target_map.keys())}")
+        if handover.status == HandoverLifecycleStatus.COMPLETED.value and act_norm != "reopen":
+            raise ValueError("Completed handovers can only be transitioned via 'reopen'.")
 
         new_status = target_map[act_norm]
         now_dt = datetime.now(timezone.utc)
@@ -1324,7 +1387,7 @@ class EmployeePassportService:
             handover.evidence_reviewed_at = now_dt
 
         emp = db.query(EmployeeProfile).filter(EmployeeProfile.id == handover.departing_employee_id).first()
-        if emp and emp.handover_status != HandoverLifecycleStatus.COMPLETED.value:
+        if emp and emp.handover_status != HandoverLifecycleStatus.COMPLETED.value and new_status != "CANCELLED":
             emp.handover_status = new_status
 
         actor_name = actor_user.name if actor_user else "Project Manager"

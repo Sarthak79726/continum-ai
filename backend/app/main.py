@@ -35,6 +35,9 @@ from app.api.employees import router as employees_router
 from app.api.sources import router as sources_router
 from app.api.conflicts import router as conflicts_router
 from app.api.ask_ai import router as ask_ai_router
+from app.api.jobs import router as jobs_router
+from app.api.search import router as search_router
+from app.services.job_runner import recover_stale_jobs_on_startup
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("continuum.startup")
@@ -130,7 +133,8 @@ async def lifespan(app: FastAPI):
         _startup_state["schema"] = f"error:{type(exc).__name__}"
         logger.error(f"[Startup 2/4] Database schema verification error: {type(exc).__name__}")
 
-    logger.info("[Startup 3/4] Ensuring demo evaluator account (non-blocking)...")
+    logger.info("[Startup 3/4] Ensuring demo evaluator account & cleaning stale jobs...")
+    recover_stale_jobs_on_startup()
     ensure_demo_admin_user()
 
     logger.info("[Startup 4/4] Scheduling background demo dataset bootstrap...")
@@ -259,6 +263,8 @@ app.include_router(employees_router, prefix=settings.API_V1_STR)
 app.include_router(sources_router, prefix=settings.API_V1_STR)
 app.include_router(conflicts_router, prefix=settings.API_V1_STR)
 app.include_router(ask_ai_router, prefix=settings.API_V1_STR)
+app.include_router(jobs_router, prefix=settings.API_V1_STR)
+app.include_router(search_router, prefix=settings.API_V1_STR)
 
 
 @app.get("/api/health/live")
@@ -348,8 +354,8 @@ if os.path.exists(frontend_dist):
     async def serve_spa(full_path: str):
         if full_path.startswith("api"):
             return JSONResponse(status_code=404, content={"detail": "API endpoint not found"})
-        target_file = os.path.join(frontend_dist, full_path)
-        if os.path.isfile(target_file):
+        target_file = os.path.abspath(os.path.join(frontend_dist, full_path))
+        if os.path.commonpath([frontend_dist, target_file]) == frontend_dist and os.path.isfile(target_file):
             return FileResponse(target_file)
         return FileResponse(os.path.join(frontend_dist, "index.html"))
 else:

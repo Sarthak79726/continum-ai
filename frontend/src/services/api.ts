@@ -6,9 +6,6 @@ import {
   DocumentChunk,
   EvidenceItem,
   TaskItem,
-  DecisionItem,
-  RiskItem,
-  DependencyItem,
   HandoverReport,
   KnowledgeGraphData,
   DashboardStats,
@@ -21,7 +18,9 @@ import {
   ContinuationActionItem,
   SourceConnection,
   ConflictItem,
-  AskAIResponse
+  AskAIResponse,
+  BackgroundJobItem,
+  GlobalSearchResponse,
 } from '../types';
 
 const rawApiBase = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim();
@@ -46,15 +45,20 @@ api.interceptors.request.use((config) => {
   return config;
 });
 
-// Response interceptor for token expiry handling
+let onUnauthorizedCallback: (() => void) | null = null;
+export function setOnUnauthorizedHandler(cb: (() => void) | null): void {
+  onUnauthorizedCallback = cb;
+}
+
+// Response interceptor for SPA token expiry handling (no hard browser reload)
 api.interceptors.response.use(
   (response) => response,
   (error) => {
     if (error.response?.status === 401) {
       localStorage.removeItem('continuum_token');
       localStorage.removeItem('continuum_user');
-      if (window.location.pathname !== '/login') {
-        window.location.href = '/login';
+      if (onUnauthorizedCallback) {
+        onUnauthorizedCallback();
       }
     }
     return Promise.reject(error);
@@ -68,30 +72,53 @@ export const authApi = {
     api.post<AuthResponse>('/auth/register', data).then((res) => res.data),
   getCurrentUser: () =>
     api.get<User>('/auth/me').then((res) => res.data),
+  logout: () =>
+    api.post('/auth/logout').then((res) => res.data).catch(() => null),
 };
 
 export const projectApi = {
   list: () => api.get<Project[]>('/projects').then((res) => res.data),
   get: (id: number) => api.get<Project>(`/projects/${id}`).then((res) => res.data),
-  create: (data: { name: string; description?: string; status?: string }) =>
-    api.post<Project>('/projects', data).then((res) => res.data),
+  getOverview: (id: number) => api.get<any>(`/projects/${id}/overview`).then((res) => res.data),
+  create: (data: {
+    name: string;
+    description?: string;
+    status?: string;
+    github_repo_url?: string;
+    github_branch?: string;
+    github_token?: string;
+    auto_sync?: boolean;
+  }) => api.post<Project>('/projects', data).then((res) => res.data),
   update: (id: number, data: Partial<Project>) =>
     api.put<Project>(`/projects/${id}`, data).then((res) => res.data),
+  archive: (id: number) => api.post<Project>(`/projects/${id}/archive`).then((res) => res.data),
+  unarchive: (id: number) => api.post<Project>(`/projects/${id}/unarchive`).then((res) => res.data),
   delete: (id: number) => api.delete(`/projects/${id}`).then((res) => res.data),
   getAuditLogs: (projectId: number) =>
     api.get<any[]>(`/projects/${projectId}/audit-logs`).then((res) => res.data),
 };
 
 export const documentApi = {
-  list: (projectId: number) =>
-    api.get<ProjectDocument[]>(`/projects/${projectId}/documents`).then((res) => res.data),
+  list: (projectId: number, params?: { q?: string; category?: string; status_filter?: string }) =>
+    api.get<ProjectDocument[]>(`/projects/${projectId}/documents`, { params }).then((res) => res.data),
   get: (id: number) =>
     api.get<ProjectDocument>(`/documents/${id}`).then((res) => res.data),
+  preview: (id: number) =>
+    api.get<{ id: number; filename: string; file_type: string; category: string; processing_status: string; error_message: string | null; preview_text: string; total_chunks: number }>(`/documents/${id}/preview`).then((res) => res.data),
+  updateMetadata: (id: number, data: { filename?: string; category?: string; contributor_id?: number }) =>
+    api.put<ProjectDocument>(`/documents/${id}`, data).then((res) => res.data),
+  reindex: (id: number) =>
+    api.post<ProjectDocument>(`/documents/${id}/reindex`).then((res) => res.data),
   getChunks: (id: number) =>
     api.get<DocumentChunk[]>(`/documents/${id}/chunks`).then((res) => res.data),
-  upload: (projectId: number, formData: FormData) =>
+  upload: (projectId: number, formData: FormData, onProgress?: (pct: number) => void) =>
     api.post<ProjectDocument[]>(`/projects/${projectId}/documents`, formData, {
       headers: { 'Content-Type': 'multipart/form-data' },
+      onUploadProgress: (evt) => {
+        if (onProgress && evt.total) {
+          onProgress(Math.round((evt.loaded / evt.total) * 100));
+        }
+      },
     }).then((res) => res.data),
   download: (id: number) =>
     api.get(`/documents/${id}/download`, { responseType: 'blob' }).then((res) => res.data),
@@ -100,19 +127,27 @@ export const documentApi = {
 };
 
 export const aiApi = {
-  analyseProject: (projectId: number) =>
-    api.post<{ status: string; message: string; analysis: any }>(`/projects/${projectId}/analyse`).then((res) => res.data),
+  analyseProject: (projectId: number, asyncJob = false) =>
+    api.post<{ status: string; message: string; job_id?: number; analysis?: any }>(`/projects/${projectId}/analyse`, null, {
+      params: asyncJob ? { async_job: true } : undefined,
+    }).then((res) => res.data),
   getKnowledge: (projectId: number) =>
     api.get<{ project_id: number; categories: Record<string, any> }>(`/projects/${projectId}/knowledge`).then((res) => res.data),
 };
 
 export const evidenceApi = {
-  list: (projectId: number) =>
-    api.get<EvidenceItem[]>(`/projects/${projectId}/evidence`).then((res) => res.data),
+  list: (projectId: number, params?: { status_filter?: string; flagged_only?: boolean }) =>
+    api.get<EvidenceItem[]>(`/projects/${projectId}/evidence`, { params }).then((res) => res.data),
   verifyProject: (projectId: number) =>
     api.post<{ status: string; total_checked: number; verified: number; stale_or_needs_review: number }>(`/projects/${projectId}/evidence/verify`).then((res) => res.data),
-  updateStatus: (evidenceId: number, data: { verification_status: string; quality_label?: string }) =>
-    api.put<EvidenceItem>(`/evidence/${evidenceId}`, data).then((res) => res.data),
+  updateStatus: (
+    evidenceId: number,
+    data: { verification_status: string; quality_label?: string; verification_notes?: string; claim_text?: string; source_snippet?: string }
+  ) => api.put<EvidenceItem>(`/evidence/${evidenceId}`, data).then((res) => res.data),
+  reverify: (evidenceId: number) =>
+    api.post<EvidenceItem>(`/evidence/${evidenceId}/reverify`).then((res) => res.data),
+  flag: (evidenceId: number, reason: string) =>
+    api.post<EvidenceItem>(`/evidence/${evidenceId}/flag`, { reason }).then((res) => res.data),
 };
 
 export const taskApi = {
@@ -169,15 +204,30 @@ export const handoverApi = {
     api.post<HandoverReport>(`/handovers/${reportId}/reject`, { action: 'rejected', comments }).then((res) => res.data),
   reopen: (reportId: number, comments?: string) =>
     api.post<HandoverReport>(`/handovers/${reportId}/reopen`, { action: 'reopen', comments }).then((res) => res.data),
+  requestChanges: (reportId: number, comments: string) =>
+    api.post<HandoverReport>(`/handovers/${reportId}/request-changes`, { action: 'changes_requested', comments }).then((res) => res.data),
+  listComments: (reportId: number) =>
+    api.get<any[]>(`/handovers/${reportId}/comments`).then((res) => res.data),
+  addComment: (reportId: number, comment: string) =>
+    api.post<any>(`/handovers/${reportId}/comments`, { comment }).then((res) => res.data),
   downloadPdf: (reportId: number) =>
     api.get(`/handovers/${reportId}/pdf`, { responseType: 'blob' }).then((res) => res.data),
   downloadMarkdown: (reportId: number) =>
     api.get(`/handovers/${reportId}/markdown`, { responseType: 'blob' }).then((res) => res.data),
+  downloadJson: (reportId: number) =>
+    api.get(`/handovers/${reportId}/json`, { responseType: 'blob' }).then((res) => res.data),
 };
 
 export const reviewApi = {
-  listReviews: () =>
-    api.get<{ pending: HandoverReport[]; approved: HandoverReport[]; rejected: HandoverReport[]; total_reviews: number }>('/reviews').then((res) => res.data),
+  listReviews: (projectId?: number | null) =>
+    api.get<{
+      pending: HandoverReport[];
+      approved: HandoverReport[];
+      rejected: HandoverReport[];
+      flagged_evidence?: EvidenceItem[];
+      open_conflicts?: ConflictItem[];
+      total_reviews: number;
+    }>('/reviews', { params: projectId ? { project_id: projectId } : undefined }).then((res) => res.data),
 };
 
 export const teamApi = {
@@ -185,15 +235,19 @@ export const teamApi = {
     api.get<ProjectMember[]>(`/projects/${projectId}/members`).then((res) => res.data),
   addMember: (projectId: number, data: { email: string; role: string }) =>
     api.post<ProjectMember>(`/projects/${projectId}/members`, data).then((res) => res.data),
+  inviteMember: (projectId: number, data: { name: string; email: string; password?: string; role: string; role_title?: string; create_employee_profile?: boolean }) =>
+    api.post<{ member: ProjectMember; employee_profile_id: number | null; created_user: boolean }>(`/projects/${projectId}/members/invite`, data).then((res) => res.data),
   updateRole: (projectId: number, userId: number, role: string) =>
-    api.put<ProjectMember>(`/projects/${projectId}/members/${userId}`, null, { params: { role } }).then((res) => res.data),
+    api.put<ProjectMember>(`/projects/${projectId}/members/${userId}`, { role }).then((res) => res.data),
   removeMember: (projectId: number, userId: number) =>
     api.delete(`/projects/${projectId}/members/${userId}`).then((res) => res.data),
+  getAudit: (projectId: number) =>
+    api.get<any[]>(`/projects/${projectId}/members/audit`).then((res) => res.data),
 };
 
 export const analyticsApi = {
-  getStats: () =>
-    api.get<DashboardStats>('/analytics').then((res) => res.data),
+  getStats: (projectId?: number | null) =>
+    api.get<DashboardStats>('/analytics', { params: projectId ? { project_id: projectId } : undefined }).then((res) => res.data),
 };
 
 export const demoApi = {
@@ -215,14 +269,16 @@ export const employeeApi = {
     api.get<EmployeeProfile[]>(`/employees/project/${projectId}`).then((res) => res.data),
   get: (id: number) =>
     api.get<EmployeeProfile>(`/employees/${id}`).then((res) => res.data),
-  create: (projectId: number, data: Partial<EmployeeProfile>) =>
+  create: (projectId: number, data: Partial<EmployeeProfile> & { email?: string; project_role?: string }) =>
     api.post<EmployeeProfile>(`/employees/project/${projectId}`, data).then((res) => res.data),
-  update: (id: number, data: Partial<EmployeeProfile>) =>
+  update: (id: number, data: Partial<EmployeeProfile> & { email?: string }) =>
     api.put<EmployeeProfile>(`/employees/${id}`, data).then((res) => res.data),
   getPassport: (id: number, signal?: AbortSignal) =>
     api.get<EmployeePassportData>(`/employees/${id}/passport`, { signal }).then((res) => res.data),
   reconstruct: (id: number) =>
     api.post<EmployeePassportData>(`/employees/${id}/reconstruct`).then((res) => res.data),
+  reconstructAsync: (id: number) =>
+    api.post<{ status: string; job_id: number; employee_id: number; message: string }>(`/employees/${id}/reconstruct/async`).then((res) => res.data),
   initiateHandover: (id: number, data: { departing_employee_id?: number; successor_id?: number; notes?: string }) =>
     api.post<{ status: string; message: string; data: any }>(`/employees/${id}/handover/initiate`, data).then((res) => res.data),
   listHandovers: (projectId: number, signal?: AbortSignal) =>
@@ -234,6 +290,8 @@ export const employeeApi = {
         signal,
       })
       .then((res) => res.data),
+  getSnapshot: (handoverId: number) =>
+    api.get<any>(`/employees/handovers/${handoverId}/snapshot`).then((res) => res.data),
   acknowledgeHandover: (id: number, data: { handover_id?: number; comments?: string }) =>
     api.post<{ status: string; message: string; acknowledged_at: string; acknowledged_by: string; handover_id?: number }>(`/employees/${id}/handover/acknowledge`, data).then((res) => res.data),
   completeHandover: (handoverId: number, comments?: string) =>
@@ -246,6 +304,12 @@ export const employeeApi = {
     api.get<ContinuationActionItem[]>(`/employees/${id}/actions`).then((res) => res.data),
   toggleAction: (actionId: number) =>
     api.put<ContinuationActionItem>(`/employees/actions/${actionId}/toggle`).then((res) => res.data),
+  updateAction: (actionId: number, data: { notes?: string; title?: string; description?: string; priority?: string }) =>
+    api.put<ContinuationActionItem>(`/employees/actions/${actionId}`, data).then((res) => res.data),
+  listActionComments: (actionId: number) =>
+    api.get<any[]>(`/employees/actions/${actionId}/comments`).then((res) => res.data),
+  addActionComment: (actionId: number, comment: string) =>
+    api.post<any>(`/employees/actions/${actionId}/comments`, { comment }).then((res) => res.data),
 };
 
 export const sourceApi = {
@@ -253,19 +317,28 @@ export const sourceApi = {
     api.get<SourceConnection[]>(`/sources/project/${projectId}`).then((res) => res.data),
   connectGitHub: (
     projectId: number,
-    data: { owner?: string; repo?: string; repo_url?: string; branch?: string; token?: string }
+    data: { owner?: string; repo?: string; repo_url?: string; branch?: string; token?: string },
+    asyncJob = false
   ) =>
-    api.post<any>(`/sources/project/${projectId}/github/connect`, data).then((res) => res.data),
-  syncGitHub: (projectId: number, data?: { branch?: string; token?: string; source_id?: number }) =>
-    api.post<any>(`/sources/project/${projectId}/github/sync`, data || {}).then((res) => res.data),
-  syncById: (sourceId: number, data?: { branch?: string; token?: string }) =>
-    api.post<any>(`/sources/${sourceId}/sync`, data || {}).then((res) => res.data),
+    api.post<any>(`/sources/project/${projectId}/github/connect`, data, {
+      params: asyncJob ? { async_job: true } : undefined,
+    }).then((res) => res.data),
+  syncGitHub: (projectId: number, data?: { branch?: string; token?: string; source_id?: number }, asyncJob = false) =>
+    api.post<any>(`/sources/project/${projectId}/github/sync`, data || {}, {
+      params: asyncJob ? { async_job: true } : undefined,
+    }).then((res) => res.data),
+  syncById: (sourceId: number, data?: { branch?: string; token?: string }, asyncJob = false) =>
+    api.post<any>(`/sources/${sourceId}/sync`, data || {}, {
+      params: asyncJob ? { async_job: true } : undefined,
+    }).then((res) => res.data),
   updateBranch: (sourceId: number, branch: string) =>
     api.put<{ status: string; source_id: number; branch: string }>(`/sources/${sourceId}/branch`, { branch }).then((res) => res.data),
+  updateToken: (sourceId: number, token: string | null) =>
+    api.put<{ status: string; source_id: number; auth_token_preview: string | null }>(`/sources/${sourceId}/token`, { token }).then((res) => res.data),
   disconnect: (sourceId: number) =>
     api.delete<{ status: string; message: string }>(`/sources/${sourceId}`).then((res) => res.data),
-  getInventory: (projectId: number) =>
-    api.get<any>(`/sources/project/${projectId}/inventory`).then((res) => res.data),
+  getInventory: (projectId: number, sourceId?: number) =>
+    api.get<any>(`/sources/project/${projectId}/inventory`, { params: sourceId ? { source_id: sourceId } : undefined }).then((res) => res.data),
 };
 
 export const conflictApi = {
@@ -277,11 +350,44 @@ export const conflictApi = {
     api.post<ConflictItem>(`/conflicts/${conflictId}/resolve`, data).then((res) => res.data),
   reopen: (conflictId: number) =>
     api.post<ConflictItem>(`/conflicts/${conflictId}/reopen`).then((res) => res.data),
+  assign: (conflictId: number, assignedToUserId: number | null) =>
+    api.post<ConflictItem>(`/conflicts/${conflictId}/assign`, { assigned_to_user_id: assignedToUserId }).then((res) => res.data),
+  dismiss: (conflictId: number, reason: string) =>
+    api.post<ConflictItem>(`/conflicts/${conflictId}/dismiss`, { reason }).then((res) => res.data),
+  update: (conflictId: number, data: { title?: string; statement_a?: string; statement_b?: string; resolution_notes?: string }) =>
+    api.put<ConflictItem>(`/conflicts/${conflictId}`, data).then((res) => res.data),
 };
 
 export const askAiApi = {
-  ask: (data: { project_id: number; question: string; employee_id?: number; role_scope?: string }) =>
-    api.post<AskAIResponse>('/ai/ask', data).then((res) => res.data),
+  ask: (
+    data: { project_id: number; question: string; employee_id?: number; role_scope?: string },
+    options?: { conversationId?: number; signal?: AbortSignal }
+  ) =>
+    api.post<AskAIResponse>('/ai/ask', data, {
+      params: options?.conversationId ? { conversation_id: options.conversationId } : undefined,
+      signal: options?.signal,
+    }).then((res) => res.data),
+  listConversations: (projectId: number) =>
+    api.get<any[]>(`/ai/conversations/${projectId}`).then((res) => res.data),
+  deleteConversation: (conversationId: number) =>
+    api.delete(`/ai/conversations/${conversationId}`).then((res) => res.data),
+};
+
+export const jobApi = {
+  list: (projectId?: number | null) =>
+    api.get<BackgroundJobItem[]>('/jobs', { params: projectId ? { project_id: projectId } : undefined }).then((res) => res.data),
+  get: (jobId: number) =>
+    api.get<BackgroundJobItem>(`/jobs/${jobId}`).then((res) => res.data),
+  cancel: (jobId: number) =>
+    api.post<BackgroundJobItem>(`/jobs/${jobId}/cancel`).then((res) => res.data),
+};
+
+export const searchApi = {
+  search: (q: string, projectId?: number | null, signal?: AbortSignal) =>
+    api.get<GlobalSearchResponse>('/search', {
+      params: { q, ...(projectId ? { project_id: projectId } : {}) },
+      signal,
+    }).then((res) => res.data),
 };
 
 export default api;

@@ -10,7 +10,7 @@ from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
 from reportlab.lib.styles import getSampleStyleSheet
 
 from app.models.all_models import (
-    Project, Document, DocumentChunk, ExtractedKnowledge,
+    Project, ProjectMembership, Document, DocumentChunk, ExtractedKnowledge,
     Task, Decision, Risk, Dependency, Evidence, User, UserRole,
     VerificationStatus, TaskStatus, PriorityLevel, EmployeeProfile,
     HandoverLifecycleStatus, APIEndpointRecord
@@ -149,7 +149,19 @@ def load_sample_dataset(db: Session, user: User) -> Project:
         db.commit()
         db.refresh(demo_project)
 
-    # Create Document records and chunks
+    # Ensure owner membership exists
+    existing_mem = db.query(ProjectMembership).filter(
+        ProjectMembership.project_id == demo_project.id,
+        ProjectMembership.user_id == user.id,
+    ).first()
+    if not existing_mem:
+        db.add(ProjectMembership(project_id=demo_project.id, user_id=user.id, role=UserRole.PROJECT_MANAGER.value))
+        db.commit()
+
+    # Create Document records and chunks only if not already seeded on this demo project
+    existing_filenames = {
+        d.filename for d in db.query(Document).filter(Document.project_id == demo_project.id).all()
+    }
     sample_files = [
         ("project_overview.pdf", "pdf"),
         ("meeting_notes.txt", "txt"),
@@ -162,11 +174,15 @@ def load_sample_dataset(db: Session, user: User) -> Project:
     all_chunks_to_index = []
 
     for filename, file_type in sample_files:
+        if filename in existing_filenames:
+            continue
         path = os.path.join(SAMPLE_DOCS_DIR, filename)
         if not os.path.exists(path):
             continue
 
         file_size = os.path.getsize(path)
+        chunks_data = process_document_file(path, file_type)
+        preview = "\n\n".join(c["text"] for c in chunks_data[:2])[:4000] if chunks_data else None
         doc_record = Document(
             project_id=demo_project.id,
             uploaded_by=user.id,
@@ -174,13 +190,15 @@ def load_sample_dataset(db: Session, user: User) -> Project:
             file_type=file_type,
             file_size=file_size,
             storage_path=path,
-            processing_status="processed"
+            processing_status="processed",
+            category="documentation" if file_type in ("pdf", "docx") else "operations",
+            preview_text=preview,
         )
         db.add(doc_record)
         db.commit()
         db.refresh(doc_record)
 
-        chunks_data = process_document_file(path, file_type)
+        chunk_records = []
         for c in chunks_data:
             chunk_record = DocumentChunk(
                 document_id=doc_record.id,
@@ -192,9 +210,11 @@ def load_sample_dataset(db: Session, user: User) -> Project:
                 token_count=c.get("token_count", 0)
             )
             db.add(chunk_record)
-            db.commit()
-            db.refresh(chunk_record)
+            chunk_records.append(chunk_record)
+        db.commit()
 
+        for chunk_record in chunk_records:
+            db.refresh(chunk_record)
             all_chunks_to_index.append({
                 "id": str(chunk_record.id),
                 "text": chunk_record.extracted_text,
