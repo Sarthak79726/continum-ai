@@ -28,7 +28,6 @@ import {
   taskApi,
   handoverApi,
   evidenceApi,
-  graphApi
 } from '../services/api';
 import {
   Project,
@@ -36,12 +35,12 @@ import {
   TaskItem,
   EvidenceItem,
   HandoverReport,
-  KnowledgeGraphData,
   DocumentChunk
 } from '../types';
 import { Badge } from '../components/common/Badge';
 import { Modal } from '../components/common/Modal';
 import { EmptyState } from '../components/common/EmptyState';
+import { KnowledgeGraphCanvas } from '../components/graph/KnowledgeGraphCanvas';
 
 export const ProjectDetailPage: React.FC = () => {
   const { id } = useParams<{ id: string }>();
@@ -58,7 +57,6 @@ export const ProjectDetailPage: React.FC = () => {
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [evidenceList, setEvidenceList] = useState<EvidenceItem[]>([]);
   const [handovers, setHandovers] = useState<HandoverReport[]>([]);
-  const [graphData, setGraphData] = useState<KnowledgeGraphData | null>(null);
   const [knowledgeData, setKnowledgeData] = useState<any>(null);
 
   // Status & Loaders
@@ -93,14 +91,13 @@ export const ProjectDetailPage: React.FC = () => {
   const loadProjectData = async () => {
     try {
       setLoading(true);
-      const [proj, docs, tList, evList, hList, kObj, gData] = await Promise.all([
+      const [proj, docs, tList, evList, hList, kObj] = await Promise.all([
         projectApi.get(projectId),
         documentApi.list(projectId),
         taskApi.list(projectId),
         evidenceApi.list(projectId),
         handoverApi.list(projectId),
         aiApi.getKnowledge(projectId).catch(() => ({ categories: {} })),
-        graphApi.getGraph(projectId).catch(() => ({ nodes: [], edges: [] })),
       ]);
 
       setProject(proj);
@@ -109,7 +106,6 @@ export const ProjectDetailPage: React.FC = () => {
       setEvidenceList(evList);
       setHandovers(hList);
       setKnowledgeData(kObj.categories);
-      setGraphData(gData);
     } catch (err) {
       console.error(err);
     } finally {
@@ -785,97 +781,27 @@ export const ProjectDetailPage: React.FC = () => {
           <div className="flex items-center justify-between">
             <div>
               <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
-                Interactive Relationship Graph
+                Interactive Knowledge Graph 2.0
               </h3>
               <p className="text-[11px] text-slate-500">
-                Extracted node topology: People, components, tasks, decisions & blockers
+                Architecture-first topology: Components, AST-extracted APIs, contributors, technical debt & handover impact
               </p>
             </div>
             <button
-              onClick={() => navigate('/graph')}
+              onClick={() => navigate(`/graph?projectId=${projectId}`)}
               className="text-xs text-teal-600 hover:text-teal-700 font-semibold flex items-center gap-1"
             >
               Open Fullscreen Studio <ArrowRight className="w-3.5 h-3.5" />
             </button>
           </div>
 
-          <div className="h-[460px] bg-slate-950 rounded-lg border border-slate-800 p-4 relative overflow-hidden flex flex-col justify-between">
-            <div className="text-xs text-teal-400 font-mono flex items-center justify-between">
-              <span>Nodes: {graphData?.nodes?.length || 0} | Edges: {graphData?.edges?.length || 0}</span>
-              <span className="text-[10px] text-slate-400">Live Topological View</span>
-            </div>
-
-            {/* Visual SVG topology layout */}
-            <div className="flex-1 flex items-center justify-center">
-              <svg className="w-full h-full" viewBox="0 0 1000 500">
-                {/* Render Edges */}
-                {graphData?.edges.map((e, idx) => {
-                  const sNode = graphData.nodes.find((n) => n.id === e.source);
-                  const tNode = graphData.nodes.find((n) => n.id === e.target);
-                  if (!sNode || !tNode) return null;
-                  return (
-                    <g key={idx}>
-                      <line
-                        x1={sNode.position.x}
-                        y1={sNode.position.y}
-                        x2={tNode.position.x}
-                        y2={tNode.position.y}
-                        stroke={e.style?.stroke || '#334155'}
-                        strokeWidth={1.5}
-                        strokeDasharray={e.animated ? '4 4' : undefined}
-                      />
-                    </g>
-                  );
-                })}
-
-                {/* Render Nodes */}
-                {graphData?.nodes.map((n) => {
-                  const isRoot = n.type === 'project';
-                  const isPerson = n.type === 'person';
-                  const isRisk = n.type === 'risk';
-                  const isComp = n.type === 'component';
-
-                  let fill = '#1e293b';
-                  let stroke = '#475569';
-                  if (isRoot) { fill = '#0d9488'; stroke = '#2dd4bf'; }
-                  else if (isPerson) { fill = '#0284c7'; stroke = '#38bdf8'; }
-                  else if (isRisk) { fill = '#e11d48'; stroke = '#fb7185'; }
-                  else if (isComp) { fill = '#4f46e5'; stroke = '#818cf8'; }
-
-                  return (
-                    <g key={n.id} className="cursor-pointer">
-                      <circle
-                        cx={n.position.x}
-                        cy={n.position.y}
-                        r={isRoot ? 28 : 20}
-                        fill={fill}
-                        stroke={stroke}
-                        strokeWidth={2}
-                      />
-                      <text
-                        x={n.position.x}
-                        y={n.position.y + 30}
-                        textAnchor="middle"
-                        fill="#cbd5e1"
-                        fontSize={10}
-                        fontWeight="600"
-                      >
-                        {n.data.label.length > 22 ? n.data.label.slice(0, 20) + '...' : n.data.label}
-                      </text>
-                    </g>
-                  );
-                })}
-              </svg>
-            </div>
-
-            <div className="flex items-center justify-center gap-4 text-[10px] text-slate-400 border-t border-slate-800 pt-2">
-              <span className="flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-teal-500" /> Project Root</span>
-              <span className="flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-sky-500" /> Key Contributor</span>
-              <span className="flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-indigo-500" /> Components</span>
-              <span className="flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-rose-500" /> Risks / Blockers</span>
-              <span className="flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-slate-500" /> Tasks</span>
-            </div>
-          </div>
+          <KnowledgeGraphCanvas
+            projectId={projectId}
+            projectName={project?.name}
+            compact
+            heightClassName="h-[520px]"
+            onOpenFullStudio={() => navigate(`/graph?projectId=${projectId}`)}
+          />
         </div>
       )}
 

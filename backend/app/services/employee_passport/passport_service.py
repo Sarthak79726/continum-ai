@@ -106,6 +106,12 @@ class EmployeePassportService:
             employee.last_activity_date = now_str
 
             db.flush()
+            try:
+                from app.services.graph_builder import graph_builder
+                graph_builder.rebuild_project_graph(project_id, db)
+                db.flush()
+            except Exception as graph_err:
+                logger.warning("Knowledge Graph rebuild notice during reconstruct: %s", type(graph_err).__name__)
             passport_payload = self.get_full_passport(employee_id, db)
             # Validate output against Pydantic response schema BEFORE committing
             EmployeePassportResponse.model_validate(passport_payload)
@@ -206,18 +212,25 @@ class EmployeePassportService:
 
         # 2. Traceable API endpoints observed in fetched repository AST analysis
         repo_endpoints = code_inventory.get("endpoints") or []
+        active_git_contributors = [
+            e for e in all_employees
+            if db.query(CommitRecord).filter(
+                CommitRecord.project_id == project_id,
+                CommitRecord.employee_id == e.id,
+            ).count() > 0
+        ]
         if repo_endpoints and db.query(APIEndpointRecord).filter(
             APIEndpointRecord.project_id == project_id,
             APIEndpointRecord.employee_id == employee.id,
         ).count() == 0:
-            for ep in repo_endpoints[:25]:
+            for ep in repo_endpoints[:80]:
                 mod_path = ep.get("backend_module") or ""
                 handler_name = (ep.get("handler") or "").lower()
                 verified_owner = (
                     mod_path in seen_files
                     or (handler_name and any(handler_name in (c.message or "").lower() for c in emp_commits))
                 )
-                single_or_top_owner = len(all_employees) <= 2 and len(emp_commits) > 0
+                single_or_top_owner = len(active_git_contributors) <= 2 and len(emp_commits) > 0
                 if not verified_owner and not single_or_top_owner:
                     continue
                 attribution_note = "[VERIFIED AST + commit attribution]" if verified_owner else "[AI-INFERRED repository attribution]"
@@ -233,6 +246,7 @@ class EmployeePassportService:
                     response_structure=ep.get("response_structure") or {},
                     auth_required=bool(ep.get("auth_required", False)),
                     permissions_required="Authenticated (Depends)" if ep.get("auth_required") else "Public / Unspecified",
+                    database_tables=ep.get("database_tables") or [],
                     test_coverage_status=(ep.get("test_coverage_status") or "MISSING_TESTS")[:50],
                     implementation_status=(ep.get("implementation_status") or "COMPLETED")[:50],
                     source_reference=(ep.get("source_reference") or mod_path)[:255],
@@ -399,7 +413,7 @@ class EmployeePassportService:
                                 f"[VERIFIED repo/AST scan] Contributor modified `{fpath}`, and no direct module test import or matching test file was detected"
                                 + (" (general test suite exists in repo)." if has_any_test_in_repo else ".")
                             ),
-                            classification=BugClassification.POTENTIAL_BUG.value,
+                            classification=BugClassification.NEEDS_INVESTIGATION.value,
                             severity=PriorityLevel.LOW.value if has_any_test_in_repo else PriorityLevel.MEDIUM.value,
                             priority="medium",
                             affected_module=(_infer_modules_from_files([fpath]) or ["Codebase"])[0],
@@ -407,7 +421,7 @@ class EmployeePassportService:
                             evidence_snippet=f"Touched in contributor commits; coverage status: {ast_cov or 'UNVERIFIED'} ({len(tree_paths)} files scanned).",
                             why_unresolved="Direct automated test coverage for this file could not be confirmed statically.",
                             recommended_next_action=f"Verify or add automated tests covering functions/routes in {fpath}.",
-                            confidence_level="MEDIUM",
+                            confidence_level="LOW" if has_any_test_in_repo else "MEDIUM",
                         ))
 
         # 6. Grounded blockers ONLY from genuinely blocked tasks / open unmerged PRs
@@ -1097,6 +1111,12 @@ class EmployeePassportService:
         passport_payload = self.reconstruct_employee_knowledge(departing_id, db)
         handover.evidence_reviewed_at = datetime.now(timezone.utc)
         db.commit()
+        try:
+            from app.services.graph_builder import graph_builder
+            graph_builder.rebuild_project_graph(project_id, db)
+            db.commit()
+        except Exception as graph_err:
+            logger.warning("Knowledge Graph rebuild notice after completion: %s", type(graph_err).__name__)
         db.refresh(handover)
 
         passport_payload["handover"] = self._serialize_handover(handover, db)
@@ -1198,6 +1218,12 @@ class EmployeePassportService:
         )
         db.add(event)
         db.commit()
+        try:
+            from app.services.graph_builder import graph_builder
+            graph_builder.rebuild_project_graph(emp.project_id, db)
+            db.commit()
+        except Exception as graph_err:
+            logger.warning("Knowledge Graph rebuild notice after ack: %s", type(graph_err).__name__)
 
         return {
             "status": "success",
@@ -1253,6 +1279,12 @@ class EmployeePassportService:
             )
         )
         db.commit()
+        try:
+            from app.services.graph_builder import graph_builder
+            graph_builder.rebuild_project_graph(project_id, db)
+            db.commit()
+        except Exception as graph_err:
+            logger.warning("Knowledge Graph rebuild notice after completion: %s", type(graph_err).__name__)
         db.refresh(handover)
         return self._serialize_handover(handover, db)
 
@@ -1309,6 +1341,12 @@ class EmployeePassportService:
             )
         )
         db.commit()
+        try:
+            from app.services.graph_builder import graph_builder
+            graph_builder.rebuild_project_graph(project_id, db)
+            db.commit()
+        except Exception as graph_err:
+            logger.warning("Knowledge Graph rebuild notice after completion: %s", type(graph_err).__name__)
         db.refresh(handover)
         return self._serialize_handover(handover, db)
 

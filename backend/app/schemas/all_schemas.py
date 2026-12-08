@@ -333,31 +333,49 @@ class ProjectAnalysisPayload(BaseModel):
 # --- KNOWLEDGE GRAPH ---
 class GraphNodeData(BaseModel):
     label: str
-    type: str  # project, person, task, decision, risk, component, document
+    type: str
     status: Optional[str] = None
     priority: Optional[str] = None
     severity: Optional[str] = None
     evidence: Optional[str] = None
     source_document: Optional[str] = None
     details: Optional[str] = None
+    confidence: str = "VERIFIED"  # VERIFIED, AI-INFERRED, NEEDS INVESTIGATION, UNKNOWN
+    evidence_refs: List[str] = []
+    source_url: Optional[str] = None
+    parent_key: Optional[str] = None
+    group_key: Optional[str] = None
+    collapsible: bool = False
+    metadata: Dict[str, Any] = {}
+    metrics: Dict[str, Any] = {}
 
 class GraphNode(BaseModel):
     id: str
     type: str
     data: GraphNodeData
     position: Dict[str, float]
+    parent_id: Optional[str] = None
 
 class GraphEdge(BaseModel):
     id: str
     source: str
     target: str
     label: Optional[str] = None
+    relationship_type: Optional[str] = None
+    confidence: str = "VERIFIED"
+    evidence: Optional[str] = None
     animated: Optional[bool] = False
     style: Optional[Dict[str, Any]] = None
+    metadata: Optional[Dict[str, Any]] = None
 
 class KnowledgeGraphResponse(BaseModel):
     nodes: List[GraphNode]
     edges: List[GraphEdge]
+    view: str = "overview"
+    available_views: List[str] = []
+    summary: Dict[str, Any] = {}
+    coverage: Dict[str, Any] = {}
+    filters: Dict[str, Any] = {}
 
 # --- HANDOVER REPORT & REVIEW ---
 class HandoverCreate(BaseModel):

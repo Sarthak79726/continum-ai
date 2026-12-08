@@ -144,9 +144,27 @@ export interface HandoverReport {
   reviews: ReviewItem[];
 }
 
+export type GraphViewMode =
+  | 'overview'
+  | 'architecture'
+  | 'contributors'
+  | 'apis'
+  | 'database'
+  | 'risks'
+  | 'handover'
+  | 'timeline'
+  | 'all';
+
+export type ConfidenceClassification =
+  | 'VERIFIED'
+  | 'AI-INFERRED'
+  | 'NEEDS INVESTIGATION'
+  | 'UNKNOWN';
+
 export interface GraphNode {
   id: string;
   type: string;
+  parent_id?: string | null;
   data: {
     label: string;
     type: string;
@@ -154,7 +172,16 @@ export interface GraphNode {
     priority?: string;
     severity?: string;
     evidence?: string;
+    source_document?: string;
     details?: string;
+    confidence?: ConfidenceClassification | string;
+    evidence_refs?: string[];
+    source_url?: string | null;
+    parent_key?: string | null;
+    group_key?: string | null;
+    collapsible?: boolean;
+    metadata?: Record<string, any>;
+    metrics?: Record<string, any>;
   };
   position: { x: number; y: number };
 }
@@ -164,13 +191,75 @@ export interface GraphEdge {
   source: string;
   target: string;
   label?: string;
+  relationship_type?: string;
+  confidence?: string;
+  evidence?: string | null;
   animated?: boolean;
   style?: Record<string, any>;
+  metadata?: Record<string, any>;
 }
 
 export interface KnowledgeGraphData {
   nodes: GraphNode[];
   edges: GraphEdge[];
+  view?: GraphViewMode | string;
+  available_views?: string[];
+  summary?: {
+    total_nodes?: number;
+    visible_nodes?: number;
+    visible_edges?: number;
+    components?: number;
+    contributors?: number;
+    api_endpoints?: number;
+    database_tables?: number;
+    has_database?: boolean;
+    risks_and_debt?: number;
+    commits_represented?: number;
+  };
+  coverage?: {
+    sources_connected?: number;
+    files_discovered?: number;
+    files_analyzed?: number;
+    commits_synced?: number;
+    limitations?: string[];
+    database_notice?: string | null;
+  };
+  filters?: {
+    contributors?: { id: number; name: string; role_title?: string }[];
+    node_types?: string[];
+  };
+}
+
+export interface GraphNodeInspectionNeighbor {
+  edge_id: string;
+  relationship: string;
+  label: string;
+  confidence: string;
+  evidence?: string | null;
+  node: {
+    id: string;
+    type: string;
+    label: string;
+    confidence?: string;
+    status?: string;
+    severity?: string;
+    source_url?: string | null;
+  };
+}
+
+export interface GraphNodeInspection {
+  id: string;
+  type: string;
+  label: string;
+  description: string;
+  confidence: string;
+  status?: string | null;
+  severity?: string | null;
+  source_url?: string | null;
+  evidence_refs: string[];
+  metadata: Record<string, any>;
+  incoming: GraphNodeInspectionNeighbor[];
+  outgoing: GraphNodeInspectionNeighbor[];
 }
 
 export interface DashboardStats {

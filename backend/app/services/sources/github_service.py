@@ -6,6 +6,7 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote, urlparse
 
+import time
 import httpx
 from sqlalchemy.orm import Session
 
@@ -193,7 +194,7 @@ def _select_candidate_files_for_indexing(tree_blobs: List[Dict[str, Any]]) -> Tu
         if not path or size <= 0 or size > max_bytes:
             continue
         if (
-            low.endswith(".md")
+            low.endswith((".md", ".yml", ".yaml"))
             or base in (
                 "requirements.txt", "package.json", "pyproject.toml",
                 "vercel.json", "dockerfile", "dockerfile.backend",
@@ -211,7 +212,7 @@ def _select_candidate_files_for_indexing(tree_blobs: List[Dict[str, Any]]) -> Tu
             else:
                 other_code_paths.append(path)
 
-    return doc_paths[:10], [*priority_code_paths, *other_code_paths][:25]
+    return doc_paths[:15], [*priority_code_paths, *other_code_paths][:40]
 
 
 def extract_static_code_signals(files_content: Dict[str, str], tree_paths: List[str]) -> Dict[str, Any]:
@@ -235,6 +236,10 @@ def extract_static_code_signals(files_content: Dict[str, str], tree_paths: List[
             "response_structure": ep.get("response_structure") or {},
             "auth_required": bool(ep.get("auth_required", False)),
             "dependencies": ep.get("dependencies") or [],
+            "called_functions": ep.get("called_functions") or [],
+            "reads_tables": ep.get("reads_tables") or [],
+            "writes_tables": ep.get("writes_tables") or [],
+            "database_tables": ep.get("database_tables") or [],
             "test_coverage_status": ep.get("test_coverage_status", "MISSING_TESTS"),
             "implementation_status": ep.get("implementation_status", "COMPLETED"),
             "source_reference": (
@@ -291,8 +296,9 @@ def extract_static_code_signals(files_content: Dict[str, str], tree_paths: List[
     return {
         "endpoints": endpoints,
         "schemas": schemas,
+        "db_engines": ast_result.get("db_engines", []),
         "decisions": decisions[:10],
-        "dependencies": dependencies[:40],
+        "dependencies": dependencies[:60],
         "migration_files": migration_files[:20],
         "functions": ast_result.get("functions", []),
         "classes": ast_result.get("classes", []),
@@ -307,6 +313,12 @@ def extract_static_code_signals(files_content: Dict[str, str], tree_paths: List[
         "analyzed_languages": ast_result.get("analyzed_languages", []),
         "unsupported_files_count": ast_result.get("unsupported_files_count", 0),
         "architecture_layers": ast_result.get("architecture_layers", []),
+        "components": ast_result.get("components", []),
+        "module_dependencies": ast_result.get("module_dependencies", []),
+        "ml_models": ast_result.get("ml_models", []),
+        "datasets": ast_result.get("datasets", []),
+        "deployments": ast_result.get("deployments", []),
+        "file_summaries": ast_result.get("file_summaries", []),
     }
 
 
@@ -358,12 +370,28 @@ class GitHubService:
             )
 
     def _get_json(self, client: httpx.Client, url: str, context: str) -> Tuple[Any, httpx.Response]:
-        try:
-            res = client.get(url, headers=self.headers)
-        except httpx.RequestError as exc:
-            raise GitHubSyncError(f"Network error connecting to GitHub while {context}: {type(exc).__name__}", status_code=502) from exc
-        self._raise_for_github_status(res, context)
-        return res.json(), res
+        last_exc: Optional[Exception] = None
+        for attempt in range(2):
+            try:
+                res = client.get(url, headers=self.headers)
+            except httpx.RequestError as exc:
+                last_exc = exc
+                if attempt == 0:
+                    time.sleep(0.35)
+                    continue
+                raise GitHubSyncError(
+                    f"Network error connecting to GitHub while {context}: {type(exc).__name__}",
+                    status_code=502,
+                ) from exc
+            if res.status_code in (500, 502, 503, 504) and attempt == 0:
+                time.sleep(0.35)
+                continue
+            self._raise_for_github_status(res, context)
+            return res.json(), res
+        raise GitHubSyncError(
+            f"Network error connecting to GitHub while {context}: {type(last_exc).__name__ if last_exc else 'RequestError'}",
+            status_code=502,
+        )
 
     def _get_paginated(
         self,
@@ -1426,6 +1454,11 @@ class GitHubService:
             "last_error": None,
             "code_inventory": code_inventory,
         }
+        try:
+            from app.services.graph_builder import graph_builder
+            graph_builder.rebuild_project_graph(project_id, db)
+        except Exception as graph_err:
+            logger.warning("Knowledge Graph rebuild notice after sync: %s", type(graph_err).__name__)
         db.commit()
 
         return {
@@ -1586,6 +1619,11 @@ class GitHubService:
             "contributors_discovered": len(employee_mapping),
             "issues_synced": 0,
         }
+        try:
+            from app.services.graph_builder import graph_builder
+            graph_builder.rebuild_project_graph(project_id, db)
+        except Exception as graph_err:
+            logger.warning("Knowledge Graph rebuild notice after demo sync: %s", type(graph_err).__name__)
         db.commit()
         return {
             "status": "success",

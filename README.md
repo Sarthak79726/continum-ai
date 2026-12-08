@@ -122,9 +122,9 @@ Continuum AI includes 17 application pages (`/login`, `/`, `/projects`, `/projec
    - Drag-and-drop multi-file upload for PDF, DOCX, TXT, and CSV with OCR support for scanned documents.
    - Real-time ingestion status tracking (`uploaded`, `processing`, `processed`, `failed`).
    - Native document streaming download (`GET /api/documents/:id/download`) and text chunk inspection drawer.
-6. **Dynamic Knowledge Graph (`/graph`)**:
-   - Native interactive SVG relationship canvas synthesizing live database records (Project Members, Technical Components, Tasks, Decisions, Risks, and Dependencies).
-   - Zero hardcoded fallback nodes. Includes interactive zoom, pan, category filtering, and node inspector drawer.
+6. **Knowledge Graph 2.0 (`/graph` & Project Tab)**:
+   - Interactive `@xyflow/react` + `@dagrejs/dagre` hierarchical architecture visualization (`Project → Component → Module → API / Database / Technical Assets`) with collapsible component groups and dynamically detected architecture categories.
+   - Supports 8 focused views (`Project Overview`, `Architecture`, `Contributor Ownership`, `API Dependency`, `Database Schema`, `Risk & Technical Debt`, `Handover Impact`, `Timeline`), upstream/downstream dependency tracing, light/dark modes, PNG/SVG/JSON export, strict evidence classification (`VERIFIED`, `AI-INFERRED`, `NEEDS INVESTIGATION`, `UNKNOWN`), and a contextual Node Inspector Drawer.
 7. **Evidence Passport (`/evidence`)**:
    - **Epistemic Grounding Guard:** Every AI-extracted claim displays its source document, page number, and direct quote citation.
    - Grounding validation rules: claims lacking source verification are flagged as `UNVERIFIED` / `Insufficient Context`.
@@ -194,7 +194,7 @@ Optimized Rolldown Production Build:
 - **Vite Warning:** **100% eliminated** without modifying `chunkSizeWarningLimit`.
 - **Build Speed:** Production build compiles in **894 ms**.
 - **Deferred Recharts:** Heavy Recharts and D3 dependencies are completely isolated in `recharts-vendor.js` and only downloaded when visiting the Dashboard.
-- **Unused Packages Purged:** Removed unused `@xyflow/react`, `clsx`, and `tailwind-merge` dependencies.
+- **Interactive Knowledge Graph 2.0 Engine:** Powered by lazy-loaded `@xyflow/react` + `@dagrejs/dagre` hierarchical layout (isolated from the initial app shell so core page load remains fast).
 
 ---
 
@@ -229,7 +229,11 @@ Continuum AI exposes 18 REST API routers with full OpenAPI documentation at `/do
 ### Documents, Analysis, Evidence, Conflicts, Graph & Ask AI
 - `GET|POST /api/projects/{id}/documents`, `GET|DELETE /api/documents/{id}`, `GET /api/documents/{id}/download`, `/chunks`.
 - `POST /api/projects/{id}/analyse` — Trigger project AI reconstruction & conflict capture.
-- `GET /api/projects/{id}/knowledge`, `GET /api/projects/{id}/graph`, `GET /api/analytics`.
+- `GET /api/projects/{id}/knowledge` — Retrieved reconstructed project knowledge summary.
+- `GET /api/projects/{id}/graph` — Query Knowledge Graph 2.0 (`view`, `search`, `node_types`, `contributor_id`, `severity`, `confidence`, `expanded_groups`).
+- `POST /api/projects/{id}/graph/rebuild` — Recompute persisted `knowledge_graph_nodes` and `knowledge_graph_edges` from AST, GitHub, and Reconstruct AI records.
+- `GET /api/projects/{id}/graph/nodes/{node_key}` — Retrieve inspection details, evidence references, upstream/downstream neighbors, and GitHub links for a node.
+- `GET /api/analytics` — Workspace-wide continuity metrics.
 - `GET /api/projects/{id}/evidence`, `POST /api/projects/{id}/evidence/verify`, `PUT /api/evidence/{id}`.
 - `GET /api/conflicts/project/{id}`, `POST /api/conflicts/project/{id}/scan`, `POST /api/conflicts/{id}/resolve`, `POST /api/conflicts/{id}/reopen`.
 - `GET|POST|PUT|DELETE /api/projects/{id}/tasks` / `/api/tasks/{id}`, `POST /api/ai/ask`.
@@ -330,7 +334,7 @@ Continuum AI includes an out-of-the-box synthetic dataset representing a realist
 3. **Load Demo Data:** Click **"Load Demo"** in the sidebar to ingest all 4 source files, generate dense vectors, and execute AI reconstruction.
 4. **Inspect Documents:** Navigate to `Documents` to view the 4 files. Click the download icon to verify file streaming, or the eye icon to inspect text chunks.
 5. **Inspect Evidence Passport:** Navigate to `Evidence Passport`. Observe how each claim (e.g. *"Payment integration is incomplete"*) is grounded in the exact source quote (*"Payment gateway sandbox credentials are still awaited"*).
-6. **Explore Knowledge Graph:** Navigate to `Knowledge Graph`. Observe the dynamic SVG topology showing Rahul connected to Authentication, the Payment API dependency on Gateway Credentials, and critical blockers in red.
+6. **Explore Knowledge Graph 2.0:** Navigate to `Knowledge Graph`. Inspect the interactive `@xyflow/react` + Dagre topology across 8 views (`Overview`, `Architecture`, `Contributors`, `APIs`, `Database`, `Risks`, `Handover`, `Timeline`), expand/collapse components, trace upstream/downstream dependencies, and inspect GitHub-linked evidence in the details drawer.
 7. **Continuity Blueprint:** Navigate to `Continuity Blueprint`. Review the prioritized 30-60-90 day continuation plan for Rahul's successor.
 8. **Generate Handover Dossier:** Navigate to `Handover Reports`. View the 14-section report, toggle between *Incoming Member View* and *PM Audit View*, and click **Export PDF** to download the professional ReportLab document.
 9. **Review Centre Sign-off:** Navigate to `Review Centre`. Approve the dossier with governance remarks.
@@ -405,7 +409,8 @@ continuum-ai/
 │   │   │   ├── embeddings/         # HuggingFace all-MiniLM-L6-v2 dense semantic vectors
 │   │   │   ├── vector_store/       # ChromaDB persistent collection manager
 │   │   │   ├── retrieval/          # ProjectRetriever ranking and context formatting
-│   │   │   ├── code_analysis/      # Python AST, JS/TS & SQL static intelligence analyzer
+│   │   │   ├── code_analysis/      # Python AST, JS/TS, SQL DDL & deployment static analyzer
+│   │   │   ├── graph_builder.py    # Knowledge Graph 2.0 persistence, views & inspection builder
 │   │   │   ├── ai_engine/          # Gemini, OpenAI, Groq, Anthropic, Ollama & Local NLP
 │   │   │   ├── knowledge_extractor/# Project & employee-scoped reconstruction + conflict capture
 │   │   │   ├── evidence_verifier/  # Strict evidence grounding & staleness verification
@@ -426,6 +431,7 @@ continuum-ai/
         ├── context/                # AuthContext & ProjectContext (persisted active project)
         ├── components/
         │   ├── common/             # Badge, Modal, EmptyState
+        │   ├── graph/              # KnowledgeGraphCanvas, CustomGraphNode, NodeInspectorDrawer, graphLayout
         │   └── layout/             # Navbar, responsive mobile Sidebar, Shell Layout
         └── pages/                  # 17 Lazy-loaded Pages (Passports, Incoming Workspace, Conflicts, etc.)
 ```

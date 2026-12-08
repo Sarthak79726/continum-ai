@@ -20,12 +20,16 @@ _JS_EXPORT_FN_RE = re.compile(
 )
 _JS_ENV_RE = re.compile(r"\b(?:process\.env|import\.meta\.env)\.([A-Z][A-Z0-9_]{1,64})\b")
 _JS_TEST_RE = re.compile(r"\b(?:it|test)\(\s*['\"`]([^'\"`]+)['\"`]", re.MULTILINE)
-_SQL_CREATE_TABLE_RE = re.compile(
-    r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`\"]?(?P<table>[A-Za-z_][A-Za-z0-9_\.]*)[`\"]?\s*\((?P<body>[\s\S]*?)\)\s*;",
+_SQL_CREATE_TABLE_HEADER_RE = re.compile(
+    r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`\"]?(?P<table>[A-Za-z_][A-Za-z0-9_\.]*)[`\"]?\s*\(",
     re.IGNORECASE,
 )
 _SQL_FK_RE = re.compile(
     r"FOREIGN\s+KEY\s*\([`\"]?(?P<src>[A-Za-z_][A-Za-z0-9_]*)[`\"]?\)\s*REFERENCES\s+[`\"]?(?P<tbl>[A-Za-z_][A-Za-z0-9_]*)[`\"]?\s*\([`\"]?(?P<col>[A-Za-z_][A-Za-z0-9_]*)[`\"]?\)",
+    re.IGNORECASE,
+)
+_SQL_TABLE_OP_RE = re.compile(
+    r"\b(?:(?P<read>SELECT\s+[\s\S]{1,160}?\s+FROM)|(?P<write>INSERT\s+INTO|UPDATE|DELETE\s+FROM|CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?|ALTER\s+TABLE))\s+[`\"]?(?P<table>[A-Za-z_][A-Za-z0-9_]*)[`\"]?",
     re.IGNORECASE,
 )
 
@@ -89,6 +93,7 @@ def _extract_python_ast(file_path: str, content: str) -> Dict[str, Any]:
     out: Dict[str, Any] = {
         "parsed": False,
         "imports": [],
+        "import_details": [],
         "functions": [],
         "classes": [],
         "routes": [],
@@ -103,6 +108,9 @@ def _extract_python_ast(file_path: str, content: str) -> Dict[str, Any]:
         "test_symbols": [],
         "test_paths": [],
         "test_count": 0,
+        "ml_artifacts_referenced": [],
+        "datasets_referenced": [],
+        "db_engines": [],
     }
 
     for lineno, line in enumerate(content.splitlines(), start=1):
@@ -166,9 +174,13 @@ def _extract_python_ast(file_path: str, content: str) -> Dict[str, Any]:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 out["imports"].append(alias.name)
+                out["import_details"].append({"module": alias.name, "names": [], "level": 0})
         elif isinstance(node, ast.ImportFrom):
-            if node.module:
-                out["imports"].append(node.module)
+            mod_name = node.module or ""
+            names = [a.name for a in node.names if a.name]
+            if mod_name:
+                out["imports"].append(mod_name)
+            out["import_details"].append({"module": mod_name, "names": names, "level": node.level or 0})
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             _process_python_function(node, file_path, router_prefixes, out, class_name=None)
         elif isinstance(node, ast.ClassDef):
@@ -235,8 +247,34 @@ def _extract_python_ast(file_path: str, content: str) -> Dict[str, Any]:
                 if k and k not in out["env_vars"]:
                     out["env_vars"].append(k)
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            if "create table" in node.value.lower():
+            val_low = node.value.lower()
+            if "create table" in val_low:
                 out["models"].extend(_extract_sql_schemas(file_path, node.value))
+            if any(ext in val_low for ext in (".pkl", ".joblib", ".pt", ".pth", ".onnx", ".h5", ".safetensors")):
+                m_art = re.search(r"([A-Za-z0-9_./\\-]+\.(?:pkl|joblib|pt|pth|onnx|h5|safetensors))", node.value, re.I)
+                if m_art and m_art.group(1) not in out["ml_artifacts_referenced"]:
+                    out["ml_artifacts_referenced"].append(m_art.group(1))
+            if any(ext in val_low for ext in (".csv", ".parquet", ".jsonl")):
+                m_ds = re.search(r"([A-Za-z0-9_./\\-]+\.(?:csv|parquet|jsonl))", node.value, re.I)
+                if m_ds and m_ds.group(1) not in out["datasets_referenced"]:
+                    out["datasets_referenced"].append(m_ds.group(1))
+        elif isinstance(node, ast.JoinedStr):
+            joined_static = "".join(
+                str(v.value) for v in node.values if isinstance(v, ast.Constant) and isinstance(v.value, str)
+            )
+            if "create table" in joined_static.lower():
+                out["models"].extend(_extract_sql_schemas(file_path, joined_static))
+
+    # Detect database connection libraries statically
+    imp_low = {m.lower() for m in out["imports"]}
+    if "sqlite3" in imp_low or "sqlite" in content.lower():
+        out["db_engines"].append("SQLite")
+    if any(k in imp_low for k in ("sqlalchemy", "sqlmodel", "databases", "psycopg2", "asyncpg")):
+        out["db_engines"].append("SQLAlchemy / Relational SQL")
+    if "pymongo" in imp_low or "motor" in imp_low:
+        out["db_engines"].append("MongoDB")
+    if "redis" in imp_low:
+        out["db_engines"].append("Redis")
 
     return out
 
@@ -305,8 +343,11 @@ def _process_python_function(
 
     response_model = _unparse_safe(fn.returns)
 
-    # Error HTTP codes raised
+    # Error HTTP codes raised, called functions, and referenced DB tables inside function body
     error_codes: List[int] = []
+    called_functions: List[str] = []
+    read_tables: List[str] = []
+    write_tables: List[str] = []
     for sub in ast.walk(fn):
         if isinstance(sub, ast.Raise) and isinstance(sub.exc, ast.Call):
             if "HTTPException" in _unparse_safe(sub.exc.func):
@@ -314,6 +355,30 @@ def _process_python_function(
                     if kw.arg == "status_code" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, int):
                         if kw.value.value not in error_codes:
                             error_codes.append(kw.value.value)
+        elif isinstance(sub, ast.Call):
+            callee = _unparse_safe(sub.func)
+            short_callee = callee.split(".")[-1] if callee else ""
+            if short_callee and short_callee not in called_functions and len(called_functions) < 25:
+                if short_callee not in ("print", "len", "str", "int", "float", "dict", "list", "set", "tuple", "isinstance", "getattr", "setattr", "get", "append", "extend", "strip", "lower", "upper", "split", "join", "format", "dumps", "loads", "HTTPException", "Depends", "Query", "Body", "File", "Form"):
+                    called_functions.append(short_callee)
+            # Detect SQLAlchemy db.query(Model)
+            if callee.endswith(".query") and sub.args:
+                tbl_arg = _unparse_safe(sub.args[0])
+                if tbl_arg and tbl_arg not in read_tables:
+                    read_tables.append(tbl_arg)
+            elif callee.endswith(".add") and sub.args and isinstance(sub.args[0], ast.Call):
+                add_cls = _unparse_safe(sub.args[0].func)
+                if add_cls and add_cls not in write_tables:
+                    write_tables.append(add_cls)
+        elif isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+            for sm in _SQL_TABLE_OP_RE.finditer(sub.value):
+                tname = sm.group("table")
+                if not tname:
+                    continue
+                if sm.group("read") and tname not in read_tables:
+                    read_tables.append(tname)
+                if sm.group("write") and tname not in write_tables:
+                    write_tables.append(tname)
 
     docstring = ast.get_docstring(fn) or ""
 
@@ -324,6 +389,7 @@ def _process_python_function(
         "is_async": isinstance(fn, ast.AsyncFunctionDef),
         "is_stub": is_stub,
         "params": [p["name"] for p in params],
+        "called_functions": called_functions[:12],
     })
 
     # Inspect decorators for FastAPI / Flask routes
@@ -376,6 +442,10 @@ def _process_python_function(
                 "response_structure": {"model": dec_resp or "JSONResponse", "errors": error_codes},
                 "auth_required": auth_required,
                 "dependencies": deps,
+                "called_functions": called_functions[:12],
+                "reads_tables": read_tables[:8],
+                "writes_tables": write_tables[:8],
+                "database_tables": list(dict.fromkeys([*read_tables, *write_tables]))[:10],
                 "implementation_status": "PARTIALLY_IMPLEMENTED" if is_stub else "COMPLETED",
                 "description": docstring.splitlines()[0][:240] if docstring else f"{full_name} handler in {file_path}:{fn.lineno}",
             })
@@ -552,9 +622,26 @@ def _extract_js_ts_signals(file_path: str, content: str) -> Dict[str, Any]:
 
 def _extract_sql_schemas(file_path: str, content: str) -> List[Dict[str, Any]]:
     schemas: List[Dict[str, Any]] = []
-    for m in _SQL_CREATE_TABLE_RE.finditer(content):
+    seen_tables: Set[str] = set()
+    for m in _SQL_CREATE_TABLE_HEADER_RE.finditer(content):
         table = m.group("table").split(".")[-1]
-        body = m.group("body") or ""
+        if table.lower() in seen_tables:
+            continue
+        start_paren = m.end() - 1
+        depth = 0
+        end_paren = -1
+        for pos in range(start_paren, len(content)):
+            ch = content[pos]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    end_paren = pos
+                    break
+        if end_paren <= start_paren:
+            continue
+        body = content[start_paren + 1: end_paren]
         line_no = content[: m.start()].count("\n") + 1
         columns: List[Dict[str, Any]] = []
         fks: List[Dict[str, Any]] = []
@@ -581,6 +668,7 @@ def _extract_sql_schemas(file_path: str, content: str) -> List[Dict[str, Any]]:
                 if ref_m:
                     fks.append(_norm_fk(cname, ref_m.group(1), ref_m.group(2)))
 
+        seen_tables.add(table.lower())
         schemas.append({
             "model_name": "".join(p.capitalize() for p in re.split(r"[^A-Za-z0-9]+", table) if p) or table,
             "table_name": table,
@@ -634,6 +722,133 @@ def _parse_dependencies_from_manifests(files_by_path: Dict[str, str]) -> Dict[st
     }
 
 
+def _resolve_internal_python_import(source_file: str, mod_name: str, level: int, tree_paths_set: Set[str], stem_map: Dict[str, List[str]]) -> Optional[str]:
+    """Resolves a Python import statement to a repository source path if internal."""
+    if not mod_name and level == 0:
+        return None
+    parts = [p for p in mod_name.split(".") if p]
+    if level > 0:
+        src_dir_parts = source_file.replace("\\", "/").split("/")[:-1]
+        up = max(0, len(src_dir_parts) - (level - 1))
+        base_parts = src_dir_parts[:up] + parts
+        cand = "/".join(base_parts)
+        for suffix in (".py", "/__init__.py"):
+            if f"{cand}{suffix}" in tree_paths_set:
+                return f"{cand}{suffix}"
+
+    dotted_path = "/".join(parts)
+    if dotted_path:
+        for prefix in ("", "backend/", "src/", "app/"):
+            for suffix in (".py", "/__init__.py"):
+                candidate = f"{prefix}{dotted_path}{suffix}"
+                if candidate in tree_paths_set:
+                    return candidate
+        leaf = parts[-1].lower()
+        cands = stem_map.get(leaf) or []
+        if len(cands) == 1:
+            return cands[0]
+        # Prefer top-level matching module if multiple
+        for c in cands:
+            if c.lower() == f"{leaf}.py":
+                return c
+    return None
+
+
+def _extract_deployment_configs(files_by_path: Dict[str, str], tree_paths: List[str]) -> List[Dict[str, Any]]:
+    """Extracts cloud deployment and CI/CD architecture targets without fabricating entries."""
+    deployments: List[Dict[str, Any]] = []
+    for path in tree_paths:
+        low = path.replace("\\", "/").lower()
+        base = low.rsplit("/", 1)[-1]
+        content = files_by_path.get(path, "")
+        if base == "vercel.json":
+            targets: List[str] = []
+            framework = None
+            try:
+                parsed = json.loads(content) if content else {}
+                framework = parsed.get("framework")
+                for rw in parsed.get("rewrites") or []:
+                    dest = rw.get("destination")
+                    if dest:
+                        targets.append(str(dest).split("?")[0].lstrip("/"))
+                for rt in parsed.get("routes") or []:
+                    dest = rt.get("dest")
+                    if dest:
+                        targets.append(str(dest).split("?")[0].lstrip("/"))
+            except Exception:
+                pass
+            deployments.append({
+                "id": f"deploy:{path}",
+                "name": "Vercel Deployment",
+                "platform": "Vercel",
+                "file_path": path,
+                "framework": framework or "Serverless / SPA",
+                "entry_targets": list(dict.fromkeys(targets))[:8],
+                "details": f"Configured via {path}" + (f" (framework: {framework})" if framework else ""),
+            })
+        elif base in ("render.yaml", "railway.json"):
+            platform = "Render" if base == "render.yaml" else "Railway"
+            deployments.append({
+                "id": f"deploy:{path}",
+                "name": f"{platform} Service Config",
+                "platform": platform,
+                "file_path": path,
+                "framework": "Docker / Web Service",
+                "entry_targets": [],
+                "details": f"Cloud service manifest in {path}",
+            })
+        elif base.startswith("dockerfile"):
+            exposed = re.findall(r"^\s*EXPOSE\s+(\d+)", content or "", re.MULTILINE | re.I)
+            base_img = re.search(r"^\s*FROM\s+([^\s]+)", content or "", re.MULTILINE | re.I)
+            deployments.append({
+                "id": f"deploy:{path}",
+                "name": f"Docker Container ({base})",
+                "platform": "Docker",
+                "file_path": path,
+                "framework": base_img.group(1) if base_img else "Container",
+                "entry_targets": [f"port:{p}" for p in exposed],
+                "details": f"Container definition in {path}" + (f" (base: {base_img.group(1)})" if base_img else ""),
+            })
+        elif ".github/workflows/" in low and low.endswith((".yml", ".yaml")):
+            deployments.append({
+                "id": f"deploy:{path}",
+                "name": f"GitHub Actions ({base})",
+                "platform": "GitHub Actions",
+                "file_path": path,
+                "framework": "CI/CD Workflow",
+                "entry_targets": [],
+                "details": f"Automated workflow in {path}",
+            })
+    return deployments
+
+
+def _classify_file_component(path: str, file_funcs: List[Dict[str, Any]], file_routes: List[Dict[str, Any]], file_models: List[Dict[str, Any]], file_imports: List[str]) -> Tuple[str, str, str]:
+    """Classifies a source/config file into a real architectural component tuple (comp_key, label, category_summary)."""
+    low = path.replace("\\", "/").lower()
+    base = low.rsplit("/", 1)[-1]
+    imp_joined = " ".join(file_imports).lower()
+
+    if _is_test_file(path):
+        return ("testing", "Automated Test Suite", "Unit & integration test suites validating application behavior.")
+    if base in ("vercel.json", "render.yaml", "railway.json") or base.startswith("dockerfile") or ".github/workflows/" in low or low == "api/index.py":
+        return ("deployment", "Deployment Infrastructure", "Cloud hosting configuration, serverless adapters, containers, and CI/CD pipelines.")
+    if any(k in low for k in ("auth", "security", "jwt", "session", "permission", "rbac")):
+        return ("auth", "Authentication & Security", "Identity, session management, JWT validation, and access control.")
+    if any(k in low for k in ("nlp", "sentiment", "tokenizer")) or any(k in imp_joined for k in ("vadersentiment", "textblob", "nltk", "spacy")):
+        return ("nlp_engine", "NLP Engine", "Natural language processing, sentiment scoring, and text tokenization pipeline.")
+    if any(k in low for k in ("ml_trainer", "train", "inference", "predict")) or any(k in imp_joined for k in ("sklearn", "scikit-learn", "torch", "transformers", "xgboost")):
+        return ("ml_pipeline", "ML Pipeline", "Machine learning model training, serialization, feature vectorization, and evaluation.")
+    if any(k in low for k in ("parser", "exporter", "pdf", "docx", "chunker", "document_processor")):
+        return ("doc_processing", "Document Processing & Export", "Document extraction, batch parsing, and PDF/CSV report export services.")
+    if file_routes or base in ("main.py", "app.py", "server.py", "index.py") or "/api/" in low or "/routes/" in low or "/routers/" in low:
+        return ("backend_api", "Backend REST API", "HTTP API endpoints, request validation, middleware, and server entrypoint.")
+    if file_models or low.endswith(".sql") or "alembic" in low or any(k in low for k in ("/models/", "models.py", "/database/", "schema")):
+        return ("database", "Database & Persistence", "Database schema definitions, ORM models, migrations, and storage queries.")
+    if low.endswith((".tsx", ".jsx", ".css")) or low.startswith("frontend/"):
+        return ("frontend", "Frontend Application", "Client user interface components, state management, and pages.")
+    return ("core_services", "Core Application Modules", "Shared utilities, orchestration, and domain services.")
+
+
 def analyze_repository_files(
     files_by_path: Dict[str, str],
     tree_paths: Optional[List[str]] = None,
@@ -643,6 +858,14 @@ def analyze_repository_files(
     Safely parses source code without executing any imported repository code.
     """
     tree_paths = tree_paths or list(files_by_path.keys())
+    tree_paths_set = {p.replace("\\", "/") for p in tree_paths} | {p.replace("\\", "/") for p in files_by_path.keys()}
+    stem_map: Dict[str, List[str]] = {}
+    for tp in sorted(tree_paths_set):
+        norm = tp.replace("\\", "/")
+        if norm.endswith(".py"):
+            stem = norm.rsplit("/", 1)[-1][:-3].lower()
+            stem_map.setdefault(stem, []).append(norm)
+
     routes: List[Dict[str, Any]] = []
     schemas: List[Dict[str, Any]] = []
     functions: List[Dict[str, Any]] = []
@@ -654,6 +877,12 @@ def analyze_repository_files(
     migrations: List[Dict[str, Any]] = []
     all_imports: Set[str] = set()
     included_routers: List[Dict[str, Any]] = []
+    module_dependencies: List[Dict[str, Any]] = []
+    seen_mod_deps: Set[Tuple[str, str]] = set()
+    db_engines: Set[str] = set()
+    ml_refs_by_file: Dict[str, List[str]] = {}
+    dataset_refs_by_file: Dict[str, List[str]] = {}
+    file_imports_map: Dict[str, List[str]] = {}
 
     tested_module_stems: Set[str] = set()
     tested_symbols: Set[str] = set()
@@ -665,12 +894,13 @@ def analyze_repository_files(
     for path, content in files_by_path.items():
         if not content:
             continue
-        low = path.lower()
-        is_test = _is_test_file(path)
+        norm_path = path.replace("\\", "/")
+        low = norm_path.lower()
+        is_test = _is_test_file(norm_path)
 
         if low.endswith(SUPPORTED_PYTHON_EXTS):
             analyzed_languages.add("Python")
-            res = _extract_python_ast(path, content)
+            res = _extract_python_ast(norm_path, content)
             functions.extend(res["functions"])
             classes.extend(res["classes"])
             routes.extend(res["routes"])
@@ -679,11 +909,35 @@ def analyze_repository_files(
             bare_excepts.extend(res["bare_excepts"])
             incomplete_stubs.extend(res["incomplete_stubs"])
             included_routers.extend(res["included_routers"])
+            db_engines.update(res.get("db_engines") or [])
+            if res.get("ml_artifacts_referenced"):
+                ml_refs_by_file[norm_path] = res["ml_artifacts_referenced"]
+            if res.get("datasets_referenced"):
+                dataset_refs_by_file[norm_path] = res["datasets_referenced"]
+            file_imports_map[norm_path] = res["imports"]
             if res["migration_info"]:
                 migrations.append(res["migration_info"])
             for ev in res["env_vars"]:
                 if ev not in env_vars:
                     env_vars.append(ev)
+            for imp_det in res.get("import_details") or []:
+                target_file = _resolve_internal_python_import(
+                    norm_path,
+                    imp_det.get("module") or "",
+                    int(imp_det.get("level") or 0),
+                    tree_paths_set,
+                    stem_map,
+                )
+                if target_file and target_file != norm_path:
+                    key = (norm_path, target_file)
+                    if key not in seen_mod_deps:
+                        seen_mod_deps.add(key)
+                        module_dependencies.append({
+                            "source_file": norm_path,
+                            "target_file": target_file,
+                            "symbols": (imp_det.get("names") or [])[:10],
+                            "evidence": f"AST import in {norm_path} -> {target_file}",
+                        })
             for imp in res["imports"]:
                 all_imports.add(imp)
                 if is_test:
@@ -695,7 +949,7 @@ def analyze_repository_files(
                 tested_paths.update(res["test_paths"])
         elif low.endswith(SUPPORTED_JS_TS_EXTS):
             analyzed_languages.add("JavaScript/TypeScript")
-            res = _extract_js_ts_signals(path, content)
+            res = _extract_js_ts_signals(norm_path, content)
             functions.extend(res["functions"])
             routes.extend(res["routes"])
             todos.extend(res["todos"])
@@ -708,9 +962,9 @@ def analyze_repository_files(
                 tested_paths.update(res["test_paths"])
         elif low.endswith(SUPPORTED_SQL_EXTS):
             analyzed_languages.add("SQL")
-            schemas.extend(_extract_sql_schemas(path, content))
+            schemas.extend(_extract_sql_schemas(norm_path, content))
         else:
-            if "." in path.rsplit("/", 1)[-1]:
+            if "." in norm_path.rsplit("/", 1)[-1]:
                 unsupported_files_count += 1
 
     # Apply cross-file include_router prefixes where matched by filename stem
@@ -774,16 +1028,135 @@ def analyze_repository_files(
     py_dep_names = {d["name"].lower() for d in manifests["python_dependencies"]} | {i.split(".")[0].lower() for i in all_imports}
     js_dep_names = {k.lower() for k in manifests["js_dependencies"].keys()}
 
+    # ML Models & Datasets detection
+    ml_models: List[Dict[str, Any]] = []
+    seen_models: Set[str] = set()
+    for p in tree_paths:
+        low_p = p.lower()
+        if low_p.endswith((".pkl", ".joblib", ".pt", ".pth", ".onnx", ".h5", ".safetensors")):
+            base_p = p.rsplit("/", 1)[-1]
+            if base_p.lower() in seen_models:
+                continue
+            seen_models.add(base_p.lower())
+            used_by = [fp for fp, refs in ml_refs_by_file.items() if any(base_p.lower() in r.lower() for r in refs)]
+            ml_models.append({
+                "name": base_p,
+                "file_path": p,
+                "format": base_p.rsplit(".", 1)[-1].lower(),
+                "referenced_by": used_by,
+                "evidence": f"Model artifact in {p}" + (f"; referenced by {', '.join(used_by)}" if used_by else ""),
+            })
+    for fp, refs in ml_refs_by_file.items():
+        for ref in refs:
+            base_r = ref.replace("\\", "/").rsplit("/", 1)[-1]
+            if base_r.lower() not in seen_models:
+                seen_models.add(base_r.lower())
+                ml_models.append({
+                    "name": base_r,
+                    "file_path": ref,
+                    "format": base_r.rsplit(".", 1)[-1].lower() if "." in base_r else "artifact",
+                    "referenced_by": [fp],
+                    "evidence": f"Referenced via AST in {fp}",
+                })
+
+    datasets: List[Dict[str, Any]] = []
+    seen_datasets: Set[str] = set()
+    for p in tree_paths:
+        low_p = p.lower()
+        if low_p.endswith((".csv", ".parquet", ".jsonl")):
+            base_p = p.rsplit("/", 1)[-1]
+            if base_p.lower() in seen_datasets:
+                continue
+            seen_datasets.add(base_p.lower())
+            used_by = [fp for fp, refs in dataset_refs_by_file.items() if any(base_p.lower() in r.lower() for r in refs)]
+            datasets.append({
+                "name": base_p,
+                "file_path": p,
+                "referenced_by": used_by,
+                "evidence": f"Dataset file in {p}" + (f"; referenced by {', '.join(used_by)}" if used_by else ""),
+            })
+
+    deployments = _extract_deployment_configs(files_by_path, tree_paths)
+
+    # Dynamic Architectural Components (only created for detected modules/assets)
+    comp_map: Dict[str, Dict[str, Any]] = {}
+    funcs_by_file: Dict[str, List[Dict[str, Any]]] = {}
+    for fn in functions:
+        funcs_by_file.setdefault(fn["file_path"], []).append(fn)
+    routes_by_file: Dict[str, List[Dict[str, Any]]] = {}
+    for rt in routes:
+        routes_by_file.setdefault(rt["file_path"], []).append(rt)
+    models_by_file: Dict[str, List[Dict[str, Any]]] = {}
+    for sc in schemas:
+        if sc.get("file_path"):
+            models_by_file.setdefault(sc["file_path"], []).append(sc)
+
+    file_summaries: List[Dict[str, Any]] = []
+    for path in sorted(files_by_path.keys()):
+        norm_p = path.replace("\\", "/")
+        low_p = norm_p.lower()
+        if not (low_p.endswith(SUPPORTED_PYTHON_EXTS + SUPPORTED_JS_TS_EXTS + SUPPORTED_SQL_EXTS) or any(d["file_path"] == norm_p for d in deployments)):
+            continue
+        f_funcs = funcs_by_file.get(norm_p, [])
+        f_routes = routes_by_file.get(norm_p, [])
+        f_models = models_by_file.get(norm_p, [])
+        f_imps = file_imports_map.get(norm_p, [])
+        comp_key, comp_label, comp_desc = _classify_file_component(norm_p, f_funcs, f_routes, f_models, f_imps)
+        comp = comp_map.setdefault(comp_key, {
+            "key": comp_key,
+            "name": comp_label,
+            "description": comp_desc,
+            "files": [],
+            "route_count": 0,
+            "function_count": 0,
+        })
+        if norm_p not in comp["files"]:
+            comp["files"].append(norm_p)
+        comp["route_count"] += len(f_routes)
+        comp["function_count"] += len(f_funcs)
+        file_summaries.append({
+            "file_path": norm_p,
+            "component_key": comp_key,
+            "component_name": comp_label,
+            "lines": len((files_by_path[path] or "").splitlines()),
+            "functions_count": len(f_funcs),
+            "routes_count": len(f_routes),
+            "models_count": len(f_models),
+            "test_coverage": file_test_coverage.get(path, "UNVERIFIED"),
+        })
+
+    if ml_models or datasets:
+        ml_comp = comp_map.setdefault("ml_pipeline", {
+            "key": "ml_pipeline",
+            "name": "ML Pipeline",
+            "description": "Machine learning model training, serialization, and evaluation datasets.",
+            "files": [],
+            "route_count": 0,
+            "function_count": 0,
+        })
+        ml_comp["ml_models"] = [m["name"] for m in ml_models]
+        ml_comp["datasets"] = [d["name"] for d in datasets]
+
+    if schemas:
+        comp_map.setdefault("database", {
+            "key": "database",
+            "name": "Database & Persistence",
+            "description": f"Database schema definitions and storage tables ({len(schemas)} detected).",
+            "files": list(dict.fromkeys([s.get("file_path") for s in schemas if s.get("file_path")])),
+            "route_count": 0,
+            "function_count": 0,
+        })
+
     architecture_layers: List[str] = []
     if routes or any(d in py_dep_names for d in ("fastapi", "flask", "django", "starlette")) or any(d in js_dep_names for d in ("express", "fastify")):
         architecture_layers.append("Backend REST API Layer")
-    if schemas or any(d in py_dep_names for d in ("sqlalchemy", "alembic", "psycopg2", "pymongo", "prisma")):
+    if schemas or any(d in py_dep_names for d in ("sqlalchemy", "alembic", "psycopg2", "pymongo", "prisma")) or db_engines:
         architecture_layers.append("Database & Persistence Layer")
     if any(d in js_dep_names for d in ("react", "vue", "svelte", "vite", "next")):
         architecture_layers.append("Frontend SPA / UI Layer")
-    if any(d in py_dep_names for d in ("sklearn", "scikit-learn", "torch", "transformers", "nltk", "spacy", "xgboost", "tensorflow", "joblib")):
+    if ml_models or any(d in py_dep_names for d in ("sklearn", "scikit-learn", "torch", "transformers", "nltk", "spacy", "xgboost", "tensorflow", "joblib", "vadersentiment", "textblob")):
         architecture_layers.append("ML / NLP Training & Inference Pipeline")
-    if any(p.rsplit("/", 1)[-1].lower() in ("dockerfile", "dockerfile.backend", "render.yaml", "vercel.json", "railway.json") or ".github/workflows" in p.lower() for p in tree_paths):
+    if deployments:
         architecture_layers.append("Containerization & Cloud Deployment")
     if all_test_files or total_tests > 0:
         architecture_layers.append(f"Automated Test Suite ({max(total_tests, len(all_test_files))} test definitions/files)")
@@ -794,7 +1167,8 @@ def analyze_repository_files(
         "unsupported_files_count": unsupported_files_count,
         "api_endpoints": routes,
         "schema_records": schemas,
-        "functions": functions[:120],
+        "db_engines": sorted(db_engines),
+        "functions": functions[:150],
         "classes": classes[:80],
         "todos": todos[:60],
         "bare_excepts": bare_excepts[:40],
@@ -808,4 +1182,10 @@ def analyze_repository_files(
         "total_test_definitions": total_tests,
         "file_test_coverage": file_test_coverage,
         "architecture_layers": architecture_layers,
+        "components": list(comp_map.values()),
+        "module_dependencies": module_dependencies[:100],
+        "ml_models": ml_models,
+        "datasets": datasets,
+        "deployments": deployments,
+        "file_summaries": file_summaries[:100],
     }

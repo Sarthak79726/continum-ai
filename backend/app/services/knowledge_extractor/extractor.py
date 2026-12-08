@@ -241,6 +241,11 @@ class KnowledgeExtractor:
             details=f"Analyzed {len(chunks)} chunks, reconstructed tasks, decisions, risks, and evidence passport."
         )
         self.db.add(audit)
+        try:
+            from app.services.graph_builder import graph_builder
+            graph_builder.rebuild_project_graph(self.project.id, self.db)
+        except Exception:
+            pass
         self.db.commit()
 
         out = validated_payload.model_dump()

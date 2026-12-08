@@ -75,7 +75,7 @@ flowchart TD
 - **Bundler & Build Tool:** Vite 8.3.6 with Rolldown Engine
 - **Styling:** Tailwind CSS v4 (dark slate & emerald/teal theme)
 - **Icons:** Lucide React
-- **Visualizations:** Recharts (Analytics), SVG Network Layouts (Knowledge Topology)
+- **Visualizations:** Recharts (Analytics), `@xyflow/react` + `@dagrejs/dagre` (Knowledge Graph 2.0 Interactive Architecture Topology)
 - **Routing:** React Router v7 with route-level lazy loading (`React.lazy()` + `Suspense`)
 - **HTTP Client:** Axios with JWT request interceptors & automatic 401 redirect handling
 
@@ -97,6 +97,7 @@ No individual bundle exceeds the Vite 500 kB chunk threshold, yielding sub-100ms
 ```
 frontend/src/
 ├── components/
+│   ├── graph/           # KnowledgeGraphCanvas, CustomGraphNode, NodeInspectorDrawer, graphLayout
 │   ├── layout/          # Layout, Header, Sidebar, ProtectedRoute
 │   ├── ui/              # Button, Card, Badge, Modal, EmptyState
 │   └── shared/          # CitationViewer, ConfidenceMeter, CodePreview
@@ -175,10 +176,12 @@ backend/
 │   │   └── all_schemas.py        # Pydantic v2 validation models
 │   └── services/
 │       ├── ai_engine/            # AskProjectAI service, LLM provider hooks
+│       ├── code_analysis/        # Python AST, JS/TS, SQL DDL & deployment static analyzer
 │       ├── document_processor/   # Multi-format parser, text cleaner, chunker
 │       ├── embeddings/           # SentenceTransformers embedding client
 │       ├── employee_passport/    # Passport compiler & knowledge reconstructor
 │       ├── evidence_verifier/    # Claim verification, quality labeler
+│       ├── graph_builder.py      # Knowledge Graph 2.0 structured nodes, semantic edges & 8 view projections
 │       ├── handover_generator/   # Report generator & ReportLab PDF exporter
 │       ├── knowledge_extractor/  # Deterministic NLP extractor & entity linking
 │       ├── sample_data/          # 4-employee realistic demo generator
@@ -212,6 +215,9 @@ The data model is engineered to connect people, code, documentation, claims, and
    - `continuation_action_items`: Phased actionable checklist (`DAY_1`, `DAY_2_3`, `WEEK_1`, `DAY_30`) with interactive completion tracking.
    - `conflict_items`: Detected contradictions between documentation and code commits with authoritative lead resolution.
    - `source_connections`: GitHub, Jira, and document synchronization metadata.
+6. **Knowledge Graph 2.0 (`c2d9e4a1b7f0` Migration):**
+   - `knowledge_graph_nodes`: Persistent structured nodes (`project`, `repository`, `branch`, `contributor`, `component`, `service`, `module`, `file`, `class`, `function`, `api`, `database`, `table`, `ml_model`, `dataset`, `dependency`, `document`, `commit`, `pull_request`, `issue`, `decision`, `debt`, `confirmed_bug`, `potential_bug`, `blocker`, `knowledge_gap`, `deployment`, `handover`, `successor`, `continuation_task`) with stable `node_key`, `confidence`, `evidence_refs`, `source_url`, `parent_key`, and `group_key`.
+   - `knowledge_graph_edges`: Persistent directed semantic edges (`CONTAINS`, `BELONGS_TO`, `AUTHORED`, `MODIFIED`, `CONTRIBUTED_TO`, `OWNS`, `EXPOSES`, `IMPLEMENTED_IN`, `CALLS`, `READS`, `WRITES`, `IMPORTS`, `DEPENDS_ON`, `TRAINS`, `USES`, `MODIFIES`, `RESOLVES`, `AFFECTS`, `TRANSFERS`, `RECEIVES`, etc.) with `is_inferred` provenance and `weight`.
 
 ---
 

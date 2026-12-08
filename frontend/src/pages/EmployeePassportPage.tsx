@@ -18,9 +18,10 @@ import {
   CheckSquare,
   Square,
   FileText,
-  UserPlus
+  UserPlus,
+  Network
 } from 'lucide-react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   employeeApi,
   handoverApi
@@ -42,6 +43,9 @@ import {
 
 export const EmployeePassportPage: React.FC = () => {
   const { projects, selectedProjectId, setSelectedProjectId } = useProject();
+  const [searchParams] = useSearchParams();
+  const requestedProjectId = searchParams.get('projectId') ? Number(searchParams.get('projectId')) : null;
+  const requestedEmployeeId = searchParams.get('employeeId') ? Number(searchParams.get('employeeId')) : null;
   const [employees, setEmployees] = useState<EmployeeProfile[]>([]);
   const [selectedEmployeeId, setSelectedEmployeeId] = useState<number | null>(null);
   const [passportData, setPassportData] = useState<EmployeePassportData | null>(null);
@@ -83,6 +87,12 @@ export const EmployeePassportPage: React.FC = () => {
   const passportReqIdRef = useRef(0);
   const passportAbortRef = useRef<AbortController | null>(null);
 
+  useEffect(() => {
+    if (requestedProjectId && requestedProjectId !== selectedProjectId) {
+      setSelectedProjectId(requestedProjectId);
+    }
+  }, [requestedProjectId, selectedProjectId, setSelectedProjectId]);
+
   // Load Employees when Project changes
   useEffect(() => {
     if (!selectedProjectId) {
@@ -104,9 +114,9 @@ export const EmployeePassportPage: React.FC = () => {
       if (reqId !== projectReqIdRef.current) return;
       setEmployees(emps);
       if (emps.length > 0) {
-        // Prefer Rahul or first employee
+        const matchedReq = requestedEmployeeId ? emps.find((e) => e.id === requestedEmployeeId) : undefined;
         const rahul = emps.find((e) => e.name.toLowerCase().includes('rahul'));
-        setSelectedEmployeeId(rahul ? rahul.id : emps[0].id);
+        setSelectedEmployeeId(matchedReq ? matchedReq.id : (rahul ? rahul.id : emps[0].id));
       } else {
         setSelectedEmployeeId(null);
         setPassportData(null);
@@ -476,7 +486,14 @@ export const EmployeePassportPage: React.FC = () => {
               </div>
 
               {/* Action Buttons */}
-              <div className="flex items-center gap-2.5">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <Link
+                  to={`/graph?projectId=${selectedProjectId}&view=handover&contributorId=${activeEmployee.id}`}
+                  className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-cyan-300 text-xs font-medium rounded-xl border border-slate-700 flex items-center gap-1.5 transition-all shadow-xs"
+                >
+                  <Network className="w-3.5 h-3.5" />
+                  Inspect Graph
+                </Link>
                 <button
                   onClick={handleReconstruct}
                   disabled={isReconstructing}

@@ -1,6 +1,6 @@
 import enum
 from datetime import datetime, timezone
-from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey, Enum, Boolean, JSON, Float
+from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey, Enum, Boolean, JSON, Float, UniqueConstraint
 from sqlalchemy.orm import relationship
 from app.database.session import Base
 
@@ -150,6 +150,8 @@ class Project(Base):
     conflicts = relationship("ConflictItem", back_populates="project", cascade="all, delete-orphan")
     source_connections = relationship("SourceConnection", back_populates="project", cascade="all, delete-orphan")
     employee_handovers = relationship("EmployeeHandover", back_populates="project", cascade="all, delete-orphan")
+    graph_nodes = relationship("KnowledgeGraphNode", back_populates="project", cascade="all, delete-orphan")
+    graph_edges = relationship("KnowledgeGraphEdge", back_populates="project", cascade="all, delete-orphan")
 
 class ProjectMembership(Base):
     __tablename__ = "project_memberships"
@@ -614,4 +616,46 @@ class SourceConnection(Base):
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
     project = relationship("Project", back_populates="source_connections")
+
+
+class KnowledgeGraphNode(Base):
+    __tablename__ = "knowledge_graph_nodes"
+    __table_args__ = (UniqueConstraint("project_id", "node_key", name="uq_kg_node_project_key"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
+    node_key = Column(String(180), nullable=False, index=True)
+    node_type = Column(String(60), nullable=False, index=True)
+    display_name = Column(String(255), nullable=False)
+    description = Column(Text, nullable=True)
+    confidence = Column(String(40), default="VERIFIED", nullable=False)
+    status = Column(String(60), nullable=True)
+    severity = Column(String(40), nullable=True)
+    parent_key = Column(String(180), nullable=True, index=True)
+    source_url = Column(String(500), nullable=True)
+    evidence_refs = Column(JSON, default=list)
+    metadata_json = Column(JSON, default=dict)
+    updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
+
+    project = relationship("Project", back_populates="graph_nodes")
+
+
+class KnowledgeGraphEdge(Base):
+    __tablename__ = "knowledge_graph_edges"
+    __table_args__ = (UniqueConstraint("project_id", "edge_key", name="uq_kg_edge_project_key"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
+    edge_key = Column(String(255), nullable=False, index=True)
+    source_key = Column(String(180), nullable=False, index=True)
+    target_key = Column(String(180), nullable=False, index=True)
+    relationship_type = Column(String(80), nullable=False, index=True)
+    label = Column(String(160), nullable=True)
+    confidence = Column(String(40), default="VERIFIED", nullable=False)
+    evidence = Column(Text, nullable=True)
+    metadata_json = Column(JSON, default=dict)
+    updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
+
+    project = relationship("Project", back_populates="graph_edges")
+
 

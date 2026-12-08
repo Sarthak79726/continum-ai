@@ -127,8 +127,22 @@ export const taskApi = {
 };
 
 export const graphApi = {
-  getGraph: (projectId: number) =>
-    api.get<KnowledgeGraphData>(`/projects/${projectId}/graph`).then((res) => res.data),
+  getGraph: (
+    projectId: number,
+    params?: {
+      view?: string;
+      contributor_id?: number;
+      node_type?: string;
+      severity?: string;
+      confidence?: string;
+      search?: string;
+    }
+  ) =>
+    api.get<KnowledgeGraphData>(`/projects/${projectId}/graph`, { params }).then((res) => res.data),
+  rebuildGraph: (projectId: number) =>
+    api.post<{ status: string; project_id: number; nodes_count: number; edges_count: number; has_database: boolean }>(`/projects/${projectId}/graph/rebuild`).then((res) => res.data),
+  getNodeDetails: (projectId: number, nodeKey: string) =>
+    api.get<import('../types').GraphNodeInspection>(`/projects/${projectId}/graph/nodes/${encodeURIComponent(nodeKey)}`).then((res) => res.data),
 };
 
 export const handoverApi = {
