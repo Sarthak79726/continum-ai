@@ -3,11 +3,6 @@ import io
 from typing import Dict, Any
 from datetime import datetime, timezone
 from sqlalchemy.orm import Session
-import pandas as pd
-import docx
-from reportlab.lib.pagesizes import letter
-from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
-from reportlab.lib.styles import getSampleStyleSheet
 
 from app.models.all_models import (
     Project, ProjectMembership, Document, DocumentChunk, ExtractedKnowledge,
@@ -20,6 +15,12 @@ from app.services.vector_store.chroma_service import vector_store
 SAMPLE_DOCS_DIR = "./data/sample_documents"
 
 def generate_sample_files_on_disk():
+    import pandas as pd
+    import docx
+    from reportlab.lib.pagesizes import letter
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
+    from reportlab.lib.styles import getSampleStyleSheet
+
     os.makedirs(SAMPLE_DOCS_DIR, exist_ok=True)
 
     # 1. project_overview.pdf

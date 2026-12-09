@@ -1,7 +1,5 @@
 import os
 from typing import List, Dict, Any, Optional
-import chromadb
-from chromadb.config import Settings as ChromaSettings
 from app.core.config import settings
 from app.services.embeddings.embedding_service import get_embedding_function
 
@@ -14,6 +12,8 @@ class ChromaVectorStore:
     @property
     def client(self):
         if self._client is None:
+            import chromadb
+            from chromadb.config import Settings as ChromaSettings
             if settings.CHROMA_HOST and settings.CHROMA_HOST.strip():
                 self._client = chromadb.HttpClient(
                     host=settings.CHROMA_HOST.strip(),

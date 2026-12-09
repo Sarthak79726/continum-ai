@@ -223,7 +223,7 @@ class QdrantVectorStore:
         """
         if not self.base_url:
             return False, "QDRANT_URL not configured"
-        health_timeout = httpx.Timeout(connect=5.0, read=8.0, write=5.0, pool=5.0)
+        health_timeout = httpx.Timeout(connect=3.0, read=4.0, write=3.0, pool=3.0)
         try:
             res = self._request_with_retry("GET", "/collections", timeout=health_timeout)
             if res.status_code != 200:

@@ -2,21 +2,57 @@ import os
 import math
 import hashlib
 import re
-from typing import List, Dict, Any, Optional
-import chromadb
-from chromadb.api.types import Documents, Embeddings
+from typing import List, Dict, Any, Optional, Sequence
 from app.core.config import settings
 
-class ContinuumEmbeddingFunction(chromadb.EmbeddingFunction[Documents]):
+Documents = Sequence[str]
+Embeddings = List[List[float]]
+
+
+class ContinuumEmbeddingFunction:
     """
     Genuine Semantic Neural Embedding Engine powered by SentenceTransformers ('all-MiniLM-L6-v2').
     Produces 384-dimensional normalized dense vectors with real semantic clustering.
-    Includes fallback to local deterministic vector transformation if neural model fails to load.
+    Includes fallback to local deterministic vector transformation if neural model fails to load
+    or LOW_MEMORY_MODE=true (lazy-loaded without importing chromadb/torch/transformers on boot).
     """
     def __init__(self, dimension: int = 384, model_name: Optional[str] = None):
         self.dimension = dimension
         self.model_name = model_name or settings.EMBEDDING_MODEL or "all-MiniLM-L6-v2"
         self._model = None
+
+    @staticmethod
+    def name() -> str:
+        return "continuum_minilm_v2"
+
+    def default_space(self) -> str:
+        return "cosine"
+
+    def supported_spaces(self) -> List[str]:
+        return ["cosine", "l2", "ip"]
+
+    def get_config(self) -> Dict[str, Any]:
+        return {"dimension": self.dimension, "model_name": self.model_name}
+
+    @staticmethod
+    def build_from_config(config: Dict[str, Any]) -> "ContinuumEmbeddingFunction":
+        return ContinuumEmbeddingFunction(
+            dimension=int((config or {}).get("dimension", 384)),
+            model_name=(config or {}).get("model_name"),
+        )
+
+    @staticmethod
+    def validate_config(config: Dict[str, Any]) -> None:
+        return None
+
+    def validate_config_update(self, old_config: Dict[str, Any], new_config: Dict[str, Any]) -> None:
+        return None
+
+    def is_legacy(self) -> bool:
+        return False
+
+    def embed_query(self, input: Documents) -> Embeddings:
+        return self.__call__(input)
 
     def _get_model(self):
         if settings.LOW_MEMORY_MODE:

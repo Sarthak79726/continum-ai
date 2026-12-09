@@ -2,13 +2,6 @@ import io
 import os
 from html import escape as _xml_escape
 from typing import Dict, Any
-from reportlab.lib.pagesizes import letter
-from reportlab.lib import colors
-from reportlab.platypus import (
-    SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, HRFlowable, Image as RLImage
-)
-from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from reportlab.lib.enums import TA_LEFT
 
 BRAND_LOGO_PATH = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "..", "assets", "continuum-logo-light.png")
@@ -18,6 +11,14 @@ def generate_handover_pdf(report_data: Dict[str, Any]) -> io.BytesIO:
     """
     Generates a professional enterprise PDF handover document using ReportLab.
     """
+    from reportlab.lib.pagesizes import letter
+    from reportlab.lib import colors
+    from reportlab.platypus import (
+        SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, HRFlowable, Image as RLImage
+    )
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib.enums import TA_LEFT
+
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(
         buffer,

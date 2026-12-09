@@ -119,35 +119,64 @@ def _run_background_demo_seed() -> None:
         _seed_lock.release()
 
 
+def _run_background_startup_tasks() -> None:
+    """
+    Runs schema verification (when Alembic hasn't already stamped schema),
+    stale job recovery, demo admin check, and sample dataset bootstrap asynchronously
+    so Uvicorn binds $PORT and serves /api/health/live immediately on cold start.
+    """
+    try:
+        from sqlalchemy import inspect as sa_inspect
+        inspector = sa_inspect(engine)
+        existing_tables = set(inspector.get_table_names())
+        if "alembic_version" in existing_tables and "users" in existing_tables and "background_jobs" in existing_tables:
+            _startup_state["schema"] = "ready_migrated"
+        else:
+            Base.metadata.create_all(bind=engine)
+            _startup_state["schema"] = "ready"
+    except Exception as exc:
+        _startup_state["schema"] = f"error:{type(exc).__name__}"
+        logger.error(f"[Startup Schema] Database schema verification error: {type(exc).__name__}")
+
+    try:
+        recover_stale_jobs_on_startup()
+    except Exception as exc:
+        logger.debug(f"[Startup Jobs] Cleanup skipped: {type(exc).__name__}")
+
+    ensure_demo_admin_user()
+    _run_background_demo_seed()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info("[Startup 1/4] Validating environment and security configuration...")
+    logger.info("[Startup 1/3] Validating environment and security configuration...")
     settings.validate_production_security()
     _startup_state["security"] = "ready"
 
-    logger.info("[Startup 2/4] Ensuring database schema tables...")
-    try:
-        Base.metadata.create_all(bind=engine)
-        _startup_state["schema"] = "ready"
-    except Exception as exc:
-        _startup_state["schema"] = f"error:{type(exc).__name__}"
-        logger.error(f"[Startup 2/4] Database schema verification error: {type(exc).__name__}")
-
-    logger.info("[Startup 3/4] Ensuring demo evaluator account & cleaning stale jobs...")
-    recover_stale_jobs_on_startup()
-    ensure_demo_admin_user()
-
-    logger.info("[Startup 4/4] Scheduling background demo dataset bootstrap...")
-    if settings.AUTO_SEED_DEMO:
-        seed_thread = threading.Thread(target=_run_background_demo_seed, name="continuum-demo-seed", daemon=True)
-        seed_thread.start()
+    logger.info("[Startup 2/3] Launching non-blocking schema & demo bootstrap thread...")
+    if settings.ENVIRONMENT.lower() in ("staging", "production"):
+        boot_thread = threading.Thread(target=_run_background_startup_tasks, name="continuum-boot", daemon=True)
+        boot_thread.start()
     else:
-        _startup_state["background_seed"] = "disabled"
+        # In local development / test suites, run synchronously so test DB & demo user are immediately ready
+        try:
+            Base.metadata.create_all(bind=engine)
+            _startup_state["schema"] = "ready"
+        except Exception as exc:
+            _startup_state["schema"] = f"error:{type(exc).__name__}"
+            logger.error(f"[Startup Schema] Database schema verification error: {type(exc).__name__}")
+        recover_stale_jobs_on_startup()
+        ensure_demo_admin_user()
+        if settings.AUTO_SEED_DEMO:
+            seed_thread = threading.Thread(target=_run_background_demo_seed, name="continuum-demo-seed", daemon=True)
+            seed_thread.start()
+        else:
+            _startup_state["background_seed"] = "disabled"
 
     parsed_qdrant = urlparse(settings.QDRANT_URL) if settings.QDRANT_URL else None
     qdrant_host = f"{parsed_qdrant.scheme}://{parsed_qdrant.netloc}" if parsed_qdrant and parsed_qdrant.netloc else "not_configured"
     logger.info(
-        "[Startup Summary] env=%s db=%s vector_provider=%s qdrant_endpoint=%s qdrant_key_set=%s(len=%d) low_memory_mode=%s",
+        "[Startup 3/3 Summary] env=%s db=%s vector_provider=%s qdrant_endpoint=%s qdrant_key_set=%s(len=%d) low_memory_mode=%s",
         settings.ENVIRONMENT,
         "postgresql" if settings.DATABASE_URL.startswith("postgresql") else "sqlite",
         settings.VECTOR_STORE_PROVIDER,
@@ -270,9 +299,11 @@ app.include_router(search_router, prefix=settings.API_V1_STR)
 @app.get("/api/health/live")
 @app.get("/health")
 def liveness_check():
-    """Lightweight process liveness probe (does not query external dependencies)."""
+    """Lightweight process liveness probe (no auth, DB, Qdrant, or AI model initialization)."""
     return {
         "status": "alive",
+        "liveness": "alive",
+        "auth_ready": True,
         "service": settings.PROJECT_NAME,
         "version": settings.VERSION,
         "environment": settings.ENVIRONMENT,
@@ -286,7 +317,7 @@ def readiness_health_check():
     """
     Readiness and dependency health check.
     Returns HTTP 200 only when critical dependencies (database and configured vector store) are reachable.
-    Returns HTTP 503 if any critical dependency is unavailable.
+    Returns HTTP 503 if any critical dependency is unavailable, while reporting auth_ready independently.
     """
     db_backend = "postgresql" if settings.DATABASE_URL.startswith("postgresql") else "sqlite"
     db_ready = False
@@ -319,6 +350,7 @@ def readiness_health_check():
         "status": "healthy" if all_ready else "unhealthy",
         "liveness": "alive",
         "readiness": "ready" if all_ready else "not_ready",
+        "auth_ready": db_ready,
         "service": settings.PROJECT_NAME,
         "version": settings.VERSION,
         "environment": settings.ENVIRONMENT,

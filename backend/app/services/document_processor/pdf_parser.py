@@ -1,5 +1,4 @@
 from typing import List, Dict, Any
-import pymupdf
 from app.services.document_processor.cleaner import clean_text
 
 def extract_pdf(file_path: str) -> List[Dict[str, Any]]:
@@ -8,6 +7,7 @@ def extract_pdf(file_path: str) -> List[Dict[str, Any]]:
     Attempts OCR on scanned/image-only pages where Tesseract is installed.
     Returns: List[Dict[str, Any]] containing 'page_number' and 'text'.
     """
+    import pymupdf
     pages: List[Dict[str, Any]] = []
     try:
         doc = pymupdf.open(file_path)

@@ -9,7 +9,7 @@ services:
     branch: main
     autoDeploy: true
     dockerfilePath: ./Dockerfile.backend
-    healthCheckPath: /api/health
+    healthCheckPath: /api/health/live
     envVars:
       - key: ENVIRONMENT
         value: staging

@@ -1,5 +1,4 @@
 from typing import List, Dict, Any
-import pandas as pd
 from app.services.document_processor.cleaner import clean_text
 
 def extract_csv(file_path: str) -> List[Dict[str, Any]]:
@@ -7,6 +6,7 @@ def extract_csv(file_path: str) -> List[Dict[str, Any]]:
     Extracts structured text from a CSV file using pandas.
     Formats rows as readable records so semantic search and AI understand fields.
     """
+    import pandas as pd
     try:
         # Try UTF-8 first, fallback to latin-1
         try:

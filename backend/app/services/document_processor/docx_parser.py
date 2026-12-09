@@ -1,5 +1,4 @@
 from typing import List, Dict, Any
-import docx
 from app.services.document_processor.cleaner import clean_text
 
 def extract_docx(file_path: str) -> List[Dict[str, Any]]:
@@ -7,6 +6,7 @@ def extract_docx(file_path: str) -> List[Dict[str, Any]]:
     Extracts text and table content from a DOCX file using python-docx.
     Organizes paragraphs into sections.
     """
+    import docx
     try:
         doc = docx.Document(file_path)
     except Exception as e:

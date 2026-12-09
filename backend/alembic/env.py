@@ -40,10 +40,12 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 def run_migrations_online() -> None:
+    extra_args = {"connect_args": {"connect_timeout": 10}} if settings.DATABASE_URL.startswith("postgresql") else {}
     connectable = engine_from_config(
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
+        **extra_args,
     )
 
     with connectable.connect() as connection:
