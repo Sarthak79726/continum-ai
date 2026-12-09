@@ -31,6 +31,7 @@ import { queryKeys, invalidateProjectScope } from '../lib/queryClient';
 import { formatForeignKeyReference, getActiveEmployeeFromPassport } from '../utils/passportHelpers';
 import { Modal } from '../components/common/Modal';
 import { SkeletonPassport } from '../components/common/Skeleton';
+import { ContinuumSymbol } from '../components/common/BrandLogo';
 import { EmployeeProfile, EmployeePassportData } from '../types';
 
 export const EmployeePassportPage: React.FC = () => {
@@ -447,7 +448,7 @@ export const EmployeePassportPage: React.FC = () => {
         <div className="p-3.5 bg-slate-900 border border-teal-500/40 rounded-xl text-xs text-slate-200 space-y-2">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
-              <RefreshCw className="w-4 h-4 text-teal-400 animate-spin" />
+              <ContinuumSymbol theme="dark" className="w-4 h-4 shrink-0" animateNodes />
               <span className="font-semibold">
                 Background Passport Reconstruction: {reconstructJob.current_step || 'Processing...'}
               </span>

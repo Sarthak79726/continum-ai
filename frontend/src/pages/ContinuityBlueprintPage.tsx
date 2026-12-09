@@ -16,6 +16,7 @@ import { TaskItem } from '../types';
 import { Badge } from '../components/common/Badge';
 import { Modal } from '../components/common/Modal';
 import { SkeletonTable, SkeletonBlock } from '../components/common/Skeleton';
+import { ContinuumSymbol } from '../components/common/BrandLogo';
 
 export const ContinuityBlueprintPage: React.FC = () => {
   const { projects, selectedProjectId, setSelectedProjectId, loadingProjects } = useProject();
@@ -202,7 +203,7 @@ export const ContinuityBlueprintPage: React.FC = () => {
         recommendations.length > 0 && (
           <div className="bg-gradient-to-r from-teal-900 to-slate-900 text-white rounded-xl p-6 shadow-md border border-teal-800/50">
             <div className="flex items-center gap-2 mb-2">
-              <Sparkles className="w-4 h-4 text-teal-400" />
+              <ContinuumSymbol theme="dark" className="w-4 h-4 shrink-0" />
               <h3 className="text-xs font-bold uppercase tracking-wider text-teal-300">
                 Continuity Blueprint — Prioritized Next Action Sequence
               </h3>

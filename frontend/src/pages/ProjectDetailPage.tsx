@@ -43,6 +43,7 @@ import { Badge } from '../components/common/Badge';
 import { Modal } from '../components/common/Modal';
 import { EmptyState } from '../components/common/EmptyState';
 import { SkeletonDashboard } from '../components/common/Skeleton';
+import { ContinuumSymbol } from '../components/common/BrandLogo';
 import { KnowledgeGraphCanvas } from '../components/graph/KnowledgeGraphCanvas';
 
 export const ProjectDetailPage: React.FC = () => {
@@ -483,7 +484,7 @@ export const ProjectDetailPage: React.FC = () => {
           <div className="mt-4 p-3 bg-teal-50 border border-teal-200 rounded-lg text-xs text-teal-900 space-y-2 animate-fadeIn">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <RefreshCw className="w-3.5 h-3.5 animate-spin text-teal-700" />
+                <ContinuumSymbol theme="light" className="w-4 h-4 shrink-0" animateNodes />
                 <span className="font-semibold">{activeJob.current_step || 'Reconstructing knowledge...'}</span>
               </div>
               <div className="flex items-center gap-2">

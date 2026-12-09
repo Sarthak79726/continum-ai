@@ -502,6 +502,8 @@ def export_handover_markdown(
     c = report.report_content or {}
     meta = c.get("metadata") or {}
     lines = [
+        "**Continuum AI** — *People Change. Knowledge Continues.*",
+        "",
         f"# {meta.get('report_title') or report.title}",
         "",
         f"- **Project**: {meta.get('project_name', report.project_id)}",

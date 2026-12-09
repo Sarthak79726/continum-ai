@@ -263,10 +263,14 @@ describe('Continuum AI Platform Upgrade Integration Tests', () => {
             department: 'Eng',
             responsibilities: ['FastAPI'],
             handover_status: 'HANDOVER_INITIATED',
-            successor_id: 102,
+            date_joined: '2025-01-01',
+            handover_initiation_date: '2026-01-01',
+            assigned_successor_id: 102,
             successor_name: 'Bob Successor',
+            last_activity_date: '2026-01-01',
             contribution_summary: 'Built APIs',
             created_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-01-01T00:00:00Z',
           },
           successor: null,
           timeline: [],
@@ -335,10 +339,14 @@ describe('Continuum AI Platform Upgrade Integration Tests', () => {
             department: 'Eng',
             responsibilities: ['FastAPI'],
             handover_status: 'HANDOVER_INITIATED',
-            successor_id: 102,
+            date_joined: '2025-01-01',
+            handover_initiation_date: '2026-01-01',
+            assigned_successor_id: 102,
             successor_name: 'Bob Successor',
+            last_activity_date: '2026-01-01',
             contribution_summary: 'Built APIs',
             created_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-01-01T00:00:00Z',
           },
           successor: null,
           timeline: [],
@@ -451,10 +459,14 @@ describe('Continuum AI Platform Upgrade Integration Tests', () => {
         department: 'Engineering',
         responsibilities: ['Backend'],
         handover_status: 'ACTIVE',
-        successor_id: null,
+        date_joined: '2025-01-01',
+        handover_initiation_date: null,
+        assigned_successor_id: null,
         successor_name: null,
+        last_activity_date: '2026-01-01',
         contribution_summary: 'Built Smart-Review-Analyzer',
         created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
       },
     ]);
     vi.spyOn(apiModule.employeeApi, 'getPassport').mockResolvedValue({
@@ -468,10 +480,14 @@ describe('Continuum AI Platform Upgrade Integration Tests', () => {
         department: 'Engineering',
         responsibilities: ['Backend'],
         handover_status: 'ACTIVE',
-        successor_id: null,
+        date_joined: '2025-01-01',
+        handover_initiation_date: null,
+        assigned_successor_id: null,
         successor_name: null,
+        last_activity_date: '2026-01-01',
         contribution_summary: 'Built Smart-Review-Analyzer',
         created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
       },
       successor: null,
       timeline: [],
@@ -545,6 +561,28 @@ describe('Continuum AI Platform Upgrade Integration Tests', () => {
     await user.type(pwdInput, 'short');
     await user.click(screen.getByRole('button', { name: /Create Continuum Account/i }));
 
+    // Native HTML5 minLength=8 enforcement check
     expect(pwdInput).toHaveAttribute('minLength', '8');
+    // Official Continuum AI brand tagline present on Login
+    expect(screen.getAllByText(/People Change\. Knowledge Continues\./i).length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('renders official Continuum AI branding across Sidebar (expanded & collapsed) and Layout footer', () => {
+    const user = { ...mockUser };
+    localStorage.setItem('continuum_sidebar_collapsed', 'false');
+    renderWithProviders(
+      <Routes>
+        <Route element={<Layout />}>
+          <Route path="/" element={<div data-testid="dash">Dashboard</div>} />
+        </Route>
+      </Routes>,
+      { initialRoute: '/', user }
+    );
+
+    expect(screen.getAllByText(/People Change\. Knowledge Continues\./i).length).toBeGreaterThanOrEqual(1);
+    const collapseBtn = screen.getByRole('button', { name: /Collapse sidebar/i });
+    fireEvent.click(collapseBtn);
+    expect(localStorage.getItem('continuum_sidebar_collapsed')).toBe('true');
+    expect(screen.getByRole('button', { name: /Expand sidebar/i })).toBeInTheDocument();
   });
 });

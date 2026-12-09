@@ -1,13 +1,18 @@
 import io
+import os
 from html import escape as _xml_escape
 from typing import Dict, Any
 from reportlab.lib.pagesizes import letter
 from reportlab.lib import colors
 from reportlab.platypus import (
-    SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, KeepTogether, HRFlowable
+    SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, HRFlowable, Image as RLImage
 )
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT
+from reportlab.lib.enums import TA_LEFT
+
+BRAND_LOGO_PATH = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "..", "assets", "continuum-logo-light.png")
+)
 
 def generate_handover_pdf(report_data: Dict[str, Any]) -> io.BytesIO:
     """
@@ -20,15 +25,15 @@ def generate_handover_pdf(report_data: Dict[str, Any]) -> io.BytesIO:
         rightMargin=45,
         leftMargin=45,
         topMargin=45,
-        bottomMargin=45
+        bottomMargin=52
     )
 
     styles = getSampleStyleSheet()
 
-    # Brand Colors
-    NAVY = colors.HexColor("#0f172a")
-    TEAL = colors.HexColor("#0d9488")
-    GREY_TEXT = colors.HexColor("#475569")
+    # Official Brand Colors
+    NAVY = colors.HexColor("#102A3A")
+    TEAL = colors.HexColor("#009E98")
+    GREY_TEXT = colors.HexColor("#64748B")
     LIGHT_BG = colors.HexColor("#f8fafc")
     BORDER_COLOR = colors.HexColor("#e2e8f0")
 
@@ -90,14 +95,39 @@ def generate_handover_pdf(report_data: Dict[str, Any]) -> io.BytesIO:
     view_mode = _xml_escape(str(meta.get("view_mode", "Incoming Member View")).replace("_", " ").title())
 
     # --- HEADER ---
-    story.append(Paragraph("CONTINUUM AI", subtitle_style))
-    story.append(Spacer(1, 4))
+    if os.path.exists(BRAND_LOGO_PATH):
+        try:
+            logo_img = RLImage(BRAND_LOGO_PATH, width=178, height=42, mask="auto")
+            logo_img.hAlign = "LEFT"
+            story.append(logo_img)
+            story.append(Spacer(1, 8))
+        except Exception:
+            story.append(Paragraph("CONTINUUM AI  |  People Change. Knowledge Continues.", subtitle_style))
+            story.append(Spacer(1, 4))
+    else:
+        story.append(Paragraph("CONTINUUM AI  |  People Change. Knowledge Continues.", subtitle_style))
+        story.append(Spacer(1, 4))
+
     story.append(Paragraph(report_title, title_style))
-    story.append(Spacer(1, 4))
+    story.append(Spacer(1, 5))
     status_label = _xml_escape(str(meta.get("status", "pending_review")).upper())
     dep_name = _xml_escape(str(meta.get("departing_employee_name") or "Project-Wide"))
     succ_name = _xml_escape(str(meta.get("successor_employee_name") or "Unassigned"))
-    story.append(Paragraph(f"View Mode: {view_mode} | Departing: {dep_name} → Successor: {succ_name} | Generated: {created_at} | Status: {status_label}", meta_style))
+    ev_items = report_data.get("13_supporting_evidence", {}).get("items", []) or []
+    ev_verified = sum(1 for item in ev_items if str(item.get("status", "")).upper() == "VERIFIED")
+    ev_summary = f"{ev_verified}/{len(ev_items)} Verified" if ev_items else "No Claims Extracted"
+    story.append(
+        Paragraph(
+            f"Project: {proj_name} | Report Type: {view_mode} | Generated: {created_at}",
+            meta_style,
+        )
+    )
+    story.append(
+        Paragraph(
+            f"Departing: {dep_name} -> Successor: {succ_name} | Report Status: {status_label} | Evidence Grounding: {ev_summary}",
+            meta_style,
+        )
+    )
     story.append(Spacer(1, 10))
     story.append(HRFlowable(width="100%", thickness=1.5, color=TEAL, spaceBefore=4, spaceAfter=14))
 
@@ -433,9 +463,20 @@ def generate_handover_pdf(report_data: Dict[str, Any]) -> io.BytesIO:
 
     # --- FOOTER ---
     story.append(HRFlowable(width="100%", thickness=0.8, color=BORDER_COLOR, spaceBefore=10, spaceAfter=8))
-    story.append(Paragraph("Continuum AI Platform • Reconstructing Knowledge, Ensuring Continuity • Verified Enterprise Handover Report", meta_style))
+    story.append(Paragraph("Continuum AI • People Change. Knowledge Continues. • Evidence-Grounded Institutional Handover Report", meta_style))
 
-    doc.build(story)
+    def _draw_page_footer(canvas, doc_obj):
+        canvas.saveState()
+        canvas.setStrokeColor(BORDER_COLOR)
+        canvas.setLineWidth(0.5)
+        canvas.line(45, 36, letter[0] - 45, 36)
+        canvas.setFont("Helvetica", 8)
+        canvas.setFillColor(GREY_TEXT)
+        canvas.drawString(45, 24, "Continuum AI  |  People Change. Knowledge Continues.")
+        canvas.drawRightString(letter[0] - 45, 24, f"Page {doc_obj.page}")
+        canvas.restoreState()
+
+    doc.build(story, onFirstPage=_draw_page_footer, onLaterPages=_draw_page_footer)
     buffer.seek(0)
     return buffer
 

@@ -76,8 +76,9 @@ flowchart TD
 - **Styling:** Tailwind CSS v4 (dark slate & emerald/teal theme)
 - **Icons:** Lucide React
 - **Visualizations:** Recharts (Analytics), `@xyflow/react` + `@dagrejs/dagre` (Knowledge Graph 2.0 Interactive Architecture Topology)
-- **Routing:** React Router v7 with route-level lazy loading (`React.lazy()` + `Suspense`)
-- **HTTP Client:** Axios with JWT request interceptors & automatic 401 redirect handling
+- **State & Caching:** TanStack Query v5 (`@tanstack/react-query`) with project-scoped cache keys, hover route prefetching, abort cancellation, and auth-switch cache clearing
+- **Routing:** React Router v7 with route-level lazy loading (`React.lazy()` + `Suspense`) and bidirectional URL-to-project sync
+- **HTTP Client:** Axios with JWT request interceptors & SPA router 401 handling
 
 ### 2.2 Route-Level Code Splitting & Performance
 All heavy pages are split into standalone asynchronous chunks loaded on-demand:
@@ -163,7 +164,9 @@ backend/
 │   │   ├── team.py               # /api/projects/{id}/members (RBAC)
 │   │   ├── analytics.py          # /api/analytics (system stats)
 │   │   ├── settings.py           # /api/settings (AI provider keys)
-│   │   └── demo.py               # /api/demo (seed synthetic demo data)
+│   │   ├── jobs.py               # /api/jobs (durable async job polling & cancel)
+│   │   ├── search.py             # /api/search (global cross-entity search)
+│   │   └── demo.py               # /api/demo (isolated synthetic demo data)
 │   ├── core/
 │   │   ├── config.py             # App settings, secrets, paths
 │   │   ├── security.py           # Password hashing, JWT token issue & verify
@@ -215,9 +218,9 @@ The data model is engineered to connect people, code, documentation, claims, and
    - `continuation_action_items`: Phased actionable checklist (`DAY_1`, `DAY_2_3`, `WEEK_1`, `DAY_30`) with interactive completion tracking.
    - `conflict_items`: Detected contradictions between documentation and code commits with authoritative lead resolution.
    - `source_connections`: GitHub, Jira, and document synchronization metadata.
-6. **Knowledge Graph 2.0 (`c2d9e4a1b7f0` Migration):**
-   - `knowledge_graph_nodes`: Persistent structured nodes (`project`, `repository`, `branch`, `contributor`, `component`, `service`, `module`, `file`, `class`, `function`, `api`, `database`, `table`, `ml_model`, `dataset`, `dependency`, `document`, `commit`, `pull_request`, `issue`, `decision`, `debt`, `confirmed_bug`, `potential_bug`, `blocker`, `knowledge_gap`, `deployment`, `handover`, `successor`, `continuation_task`) with stable `node_key`, `confidence`, `evidence_refs`, `source_url`, `parent_key`, and `group_key`.
-   - `knowledge_graph_edges`: Persistent directed semantic edges (`CONTAINS`, `BELONGS_TO`, `AUTHORED`, `MODIFIED`, `CONTRIBUTED_TO`, `OWNS`, `EXPOSES`, `IMPLEMENTED_IN`, `CALLS`, `READS`, `WRITES`, `IMPORTS`, `DEPENDS_ON`, `TRAINS`, `USES`, `MODIFIES`, `RESOLVES`, `AFFECTS`, `TRANSFERS`, `RECEIVES`, etc.) with `is_inferred` provenance and `weight`.
+6. **Knowledge Graph 2.0 (`c2d9e4a1b7f0`) & Platform Upgrade (`d4e7f2a8b1c3`) Migrations:**
+   - `knowledge_graph_nodes` & `knowledge_graph_edges`: Persisted architecture topology nodes and directed evidence-backed relationships.
+   - `background_jobs`, `handover_snapshots`, `ask_ai_conversations`, `ask_ai_messages`, `handover_review_comments`, `continuation_task_comments`: Durable async execution tracking, immutable handover snapshots, persisted Ask AI threads, and collaborative review/task discussion logs.
 
 ---
 

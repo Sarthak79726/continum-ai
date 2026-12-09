@@ -1129,31 +1129,50 @@ class EmployeePassportService:
 
         # Persist immutable handover snapshot
         try:
+            def _attr(obj: Any, key: str, default: Any = None) -> Any:
+                if obj is None:
+                    return default
+                return obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default)
+
             snap_emp = passport_payload.get("employee")
             snapshot_body = {
                 "departing_employee": {
-                    "id": snap_emp.id,
-                    "name": snap_emp.name,
-                    "role_title": snap_emp.role_title,
-                    "responsibilities": snap_emp.responsibilities,
-                    "contribution_summary": snap_emp.contribution_summary,
+                    "id": _attr(snap_emp, "id"),
+                    "name": _attr(snap_emp, "name"),
+                    "role_title": _attr(snap_emp, "role_title"),
+                    "responsibilities": _attr(snap_emp, "responsibilities", []),
+                    "contribution_summary": _attr(snap_emp, "contribution_summary", ""),
                 } if snap_emp else {},
                 "commits_count": len(passport_payload.get("commits") or []),
                 "prs_count": len(passport_payload.get("pull_requests") or []),
                 "apis": [
-                    {"method": a.method, "path": a.endpoint_path, "module": a.backend_module, "description": a.description}
+                    {
+                        "method": _attr(a, "method", "GET"),
+                        "path": _attr(a, "endpoint_path", ""),
+                        "module": _attr(a, "backend_module", ""),
+                        "description": _attr(a, "description", ""),
+                    }
                     for a in (passport_payload.get("api_endpoints") or [])
                 ],
                 "schemas": [
-                    {"model": s.model_name, "table": s.table_name}
+                    {"model": _attr(s, "model_name", ""), "table": _attr(s, "table_name", "")}
                     for s in (passport_payload.get("schema_records") or [])
                 ],
                 "bugs_and_debt": [
-                    {"code": b.issue_code, "title": b.title, "classification": b.classification, "severity": b.severity}
+                    {
+                        "code": _attr(b, "issue_code", ""),
+                        "title": _attr(b, "title", ""),
+                        "classification": _attr(b, "classification", ""),
+                        "severity": _attr(b, "severity", ""),
+                    }
                     for b in (passport_payload.get("bugs_and_debt") or [])
                 ],
                 "knowledge_gaps": [
-                    {"title": g.title, "category": g.category, "severity": g.severity}
+                    {
+                        "title": _attr(g, "title", ""),
+                        "category": _attr(g, "category", ""),
+                        "severity": _attr(g, "severity", ""),
+                    }
                     for g in (passport_payload.get("knowledge_gaps") or [])
                 ],
                 "captured_at": datetime.now(timezone.utc).isoformat(),

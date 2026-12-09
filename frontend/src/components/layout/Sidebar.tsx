@@ -19,20 +19,25 @@ import {
   GitBranch,
   ShieldAlert,
   X,
+  ChevronLeft,
+  ChevronRight,
 } from 'lucide-react';
 import { demoApi, analyticsApi, employeeApi, documentApi, sourceApi, conflictApi, evidenceApi, handoverApi, reviewApi, taskApi } from '../../services/api';
 import { queryClient, queryKeys, invalidateProjectScope, prefetchRouteModule } from '../../lib/queryClient';
 import { useAuth } from '../../context/AuthContext';
 import { useProject } from '../../context/ProjectContext';
+import { BrandLogo } from '../common/BrandLogo';
 
 interface SidebarProps {
   mobileOpen: boolean;
+  collapsed?: boolean;
+  onToggleCollapse?: () => void;
   onClose: () => void;
 }
 
-export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onClose }) => {
+export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, collapsed = false, onToggleCollapse, onClose }) => {
   const navigate = useNavigate();
-  const { user } = useAuth();
+  const { user, isAuthenticated } = useAuth();
   const { selectedProjectId, selectedProject, refreshProjects, setSelectedProjectId } = useProject();
   const [loadingDemo, setLoadingDemo] = useState(false);
   const [purgingDemo, setPurgingDemo] = useState(false);
@@ -142,37 +147,56 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onClose }) => {
         />
       )}
       <aside
-        className={`fixed inset-y-0 left-0 z-50 w-64 bg-slate-900 text-slate-300 flex flex-col shrink-0 h-screen border-r border-slate-800 transform transition-transform duration-200 md:static md:translate-x-0 ${
-          mobileOpen ? 'translate-x-0' : '-translate-x-full'
-        }`}
+        className={`fixed inset-y-0 left-0 z-50 bg-slate-900 text-slate-300 flex flex-col shrink-0 h-screen border-r border-slate-800 transform transition-all duration-200 md:static md:translate-x-0 ${
+          collapsed ? 'w-[72px]' : 'w-64'
+        } ${mobileOpen ? 'translate-x-0' : '-translate-x-full'}`}
       >
         {/* Brand Header */}
-        <div className="h-14 px-5 flex items-center justify-between border-b border-slate-800">
-          <div className="flex items-center gap-3">
-            <div className="w-8 h-8 rounded-lg bg-teal-500 text-slate-950 flex items-center justify-center font-black text-sm shadow-sm shadow-teal-500/20">
-              C
-            </div>
-            <div className="flex flex-col">
-              <span className="font-bold text-white text-sm tracking-tight leading-none">Continuum AI</span>
-              <span className="text-[10px] text-teal-400 font-medium tracking-wider uppercase mt-1">Knowledge Continuity</span>
-            </div>
+        <div
+          className={`h-16 flex items-center border-b border-slate-800 shrink-0 ${
+            collapsed ? 'justify-center px-2' : 'justify-between px-4'
+          }`}
+        >
+          <div onClick={onClose} className="min-w-0">
+            <BrandLogo
+              variant={collapsed ? 'icon' : 'compact'}
+              theme="dark"
+              size="sm"
+              showTagline={!collapsed}
+              to={isAuthenticated ? '/' : '/login'}
+            />
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close navigation menu"
-            className="md:hidden p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1 shrink-0">
+            {onToggleCollapse && (
+              <button
+                type="button"
+                onClick={onToggleCollapse}
+                aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+                title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+                className="hidden md:inline-flex p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition-colors"
+              >
+                {collapsed ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close navigation menu"
+              className="md:hidden p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         {/* Navigation Links */}
-        <nav className="flex-1 px-3 py-4 space-y-4 overflow-y-auto">
+        <nav className={`flex-1 py-4 space-y-4 overflow-y-auto ${collapsed ? 'px-2' : 'px-3'}`}>
           <div className="space-y-1">
-            <div className="px-3 pb-1.5 text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
-              Workspace & Sources
-            </div>
+            {!collapsed && (
+              <div className="px-3 pb-1.5 text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
+                Workspace & Sources
+              </div>
+            )}
             {primaryNavItems.map((item) => {
               const Icon = item.icon;
               return (
@@ -181,10 +205,13 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onClose }) => {
                   to={item.path}
                   end={item.path === '/'}
                   onClick={onClose}
+                  title={item.label}
                   onMouseEnter={() => handlePrefetch(item.path)}
                   onFocus={() => handlePrefetch(item.path)}
                   className={({ isActive }) =>
-                    `flex items-center gap-3 px-3 py-2 rounded-lg text-xs font-medium transition-all ${
+                    `flex items-center rounded-lg text-xs font-medium transition-all ${
+                      collapsed ? 'justify-center px-2 py-2.5' : 'gap-3 px-3 py-2'
+                    } ${
                       isActive
                         ? 'bg-teal-500/15 text-teal-300 border border-teal-500/30'
                         : 'text-slate-300 hover:text-white hover:bg-slate-800/70'
@@ -192,17 +219,19 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onClose }) => {
                   }
                 >
                   <Icon className="w-4 h-4 shrink-0" />
-                  <span>{item.label}</span>
+                  {!collapsed && <span className="truncate">{item.label}</span>}
                 </NavLink>
               );
             })}
           </div>
 
           <div className="space-y-1">
-            <div className="px-3 pb-1.5 text-[10px] font-semibold text-teal-400 uppercase tracking-wider flex items-center justify-between">
-              <span>Handover Intelligence</span>
-              <span className="text-[9px] bg-teal-500/20 text-teal-300 px-1.5 py-0.5 rounded font-mono">2.0</span>
-            </div>
+            {!collapsed && (
+              <div className="px-3 pb-1.5 text-[10px] font-semibold text-teal-400 uppercase tracking-wider flex items-center justify-between">
+                <span>Handover Intelligence</span>
+                <span className="text-[9px] bg-teal-500/20 text-teal-300 px-1.5 py-0.5 rounded font-mono">2.0</span>
+              </div>
+            )}
             {handoverNavItems.map((item) => {
               const Icon = item.icon;
               return (
@@ -210,21 +239,24 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onClose }) => {
                   key={item.path}
                   to={item.path}
                   onClick={onClose}
+                  title={item.label}
                   onMouseEnter={() => handlePrefetch(item.path)}
                   onFocus={() => handlePrefetch(item.path)}
                   className={({ isActive }) =>
-                    `flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition-all ${
+                    `flex items-center rounded-lg text-xs font-medium transition-all ${
+                      collapsed ? 'justify-center px-2 py-2.5' : 'justify-between px-3 py-2'
+                    } ${
                       isActive
                         ? 'bg-teal-500/15 text-teal-300 border border-teal-500/30'
                         : 'text-slate-300 hover:text-white hover:bg-slate-800/70'
                     }`
                   }
                 >
-                  <div className="flex items-center gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
                     <Icon className="w-4 h-4 shrink-0" />
-                    <span>{item.label}</span>
+                    {!collapsed && <span className="truncate">{item.label}</span>}
                   </div>
-                  {item.badge && (
+                  {!collapsed && item.badge && (
                     <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-slate-800 text-teal-300 font-mono">
                       {item.badge}
                     </span>
@@ -235,9 +267,11 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onClose }) => {
           </div>
 
           <div className="space-y-1">
-            <div className="px-3 pb-1.5 text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
-              Reports & Access
-            </div>
+            {!collapsed && (
+              <div className="px-3 pb-1.5 text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
+                Reports & Access
+              </div>
+            )}
             {reportNavItems
               .filter((item) => !(isIncoming && item.path === '/team'))
               .map((item) => {
@@ -247,10 +281,13 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onClose }) => {
                   key={item.path}
                   to={item.path}
                   onClick={onClose}
+                  title={item.label}
                   onMouseEnter={() => handlePrefetch(item.path)}
                   onFocus={() => handlePrefetch(item.path)}
                   className={({ isActive }) =>
-                    `flex items-center gap-3 px-3 py-2 rounded-lg text-xs font-medium transition-all ${
+                    `flex items-center rounded-lg text-xs font-medium transition-all ${
+                      collapsed ? 'justify-center px-2 py-2.5' : 'gap-3 px-3 py-2'
+                    } ${
                       isActive
                         ? 'bg-teal-500/15 text-teal-300 border border-teal-500/30'
                         : 'text-slate-300 hover:text-white hover:bg-slate-800/70'
@@ -258,15 +295,15 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onClose }) => {
                   }
                 >
                   <Icon className="w-4 h-4 shrink-0" />
-                  <span>{item.label}</span>
+                  {!collapsed && <span className="truncate">{item.label}</span>}
                 </NavLink>
               );
             })}
           </div>
         </nav>
 
-        {/* Demo Sandbox Controls (hidden for Incoming Members) */}
-        {!isIncoming && (
+        {/* Demo Sandbox Controls (hidden for Incoming Members or collapsed) */}
+        {!isIncoming && !collapsed && (
           <div className="p-3 border-t border-slate-800 bg-slate-950/40">
             <div className="p-2.5 rounded-lg bg-slate-800/80 border border-slate-700/60 text-xs">
               <div className="flex items-center justify-between mb-1.5 gap-2">

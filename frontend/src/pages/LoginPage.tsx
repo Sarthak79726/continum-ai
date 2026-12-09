@@ -2,7 +2,8 @@ import React, { useState, useEffect } from 'react';
 import { Navigate, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { API_BASE_URL } from '../services/api';
-import { Eye, EyeOff, Lock, Mail, User, Sparkles, ArrowRight, AlertCircle, RefreshCw } from 'lucide-react';
+import { ArrowRight, Lock, Mail, User, Eye, EyeOff, AlertCircle, RefreshCw, Sparkles } from 'lucide-react';
+import { BrandLogo, ContinuumSymbol } from '../components/common/BrandLogo';
 
 export const LoginPage: React.FC = () => {
   const navigate = useNavigate();
@@ -112,13 +113,12 @@ export const LoginPage: React.FC = () => {
     <div className="min-h-screen bg-slate-950 flex flex-col justify-center items-center p-4 relative overflow-hidden">
       <div className="absolute top-1/4 left-1/2 -translate-x-1/2 w-96 h-96 bg-teal-500/10 rounded-full blur-3xl pointer-events-none" />
 
-      <div className="text-center mb-6 relative z-10">
-        <div className="w-12 h-12 rounded-xl bg-teal-400 text-slate-950 flex items-center justify-center font-black text-xl mx-auto mb-3 shadow-lg shadow-teal-500/20">
-          C
+      <div className="text-center mb-5 relative z-10 max-w-md mx-auto">
+        <div className="flex justify-center mb-2.5">
+          <BrandLogo variant="full" theme="dark" size="lg" showTagline to="/login" />
         </div>
-        <h1 className="text-2xl font-bold text-white tracking-tight">Continuum AI</h1>
-        <p className="text-xs text-slate-400 mt-1 max-w-sm">
-          Intelligent Knowledge Handover & Project Continuity Platform
+        <p className="text-xs text-slate-300 leading-relaxed">
+          Preserve institutional knowledge, reconstruct employee contributions, and enable seamless project handovers with evidence-grounded intelligence.
         </p>
 
         <div className="mt-3">
@@ -294,8 +294,9 @@ export const LoginPage: React.FC = () => {
         </div>
       </div>
 
-      <div className="mt-6 text-center text-slate-400 text-[11px]">
-        Continuum AI {'\u2022'} Epistemic Traceability & Knowledge Grounding Engine
+      <div className="mt-6 text-center text-slate-400 text-[11px] flex items-center gap-2 relative z-10">
+        <ContinuumSymbol theme="dark" className="w-4 h-4" />
+        <span>Continuum AI {'\u2022'} People Change. Knowledge Continues.</span>
       </div>
     </div>
   );

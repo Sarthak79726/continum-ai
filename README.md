@@ -69,7 +69,8 @@ Continuum AI models knowledge handover across five rigorous epistemic stages:
 | **Frontend Framework** | React + TypeScript | 19.3 / ~7.0 | Modern declarative UI, strict type safety, zero runtime drift |
 | **Build Tool & Bundler** | Vite + Rolldown | 8.3 / 1.2 | Sub-second HMR, Rust-based Rolldown code-splitting engine |
 | **Styling** | Tailwind CSS v4 | 4.3.5 | Modern high-performance styling engine, zero CSS bloat |
-| **Routing & Navigation** | React Router | 7.18 | Client routing with `React.lazy()` dynamic module loading |
+| **State & Caching** | TanStack Query v5 | 5.x | Project-scoped SWR caching, request deduplication, hover prefetching, abort cancellation |
+| **Routing & Navigation** | React Router | 7.18 | Instant client routing preserving shell & bidirectional URL state |
 | **Visualizations** | Recharts | 3.10 | Telemetry donut charts and risk severity distribution charts |
 | **Backend API** | Python / FastAPI | 3.11+ | Asynchronous REST endpoints, dependency injection, OpenAPI docs |
 | **Relational Database** | PostgreSQL (Neon) / SQLite + SQLAlchemy | 2.0+ | Relational persistence across 30 ORM models (`PRAGMA foreign_keys=ON` locally) |
@@ -189,59 +190,61 @@ Optimized Rolldown Production Build:
 └── dist/assets/[PageChunks].js        (7.38 kB – 14.75 kB each)      [Loaded on demand]
 ```
 
-### Key Performance Accomplishments:
-- **Initial App Shell Reduction:** Reduced from **854.87 kB down to 352.15 kB** (a **58.8% reduction in raw JS, 52.2% gzipped**).
-- **Vite Warning:** **100% eliminated** without modifying `chunkSizeWarningLimit`.
-- **Build Speed:** Production build compiles in **894 ms**.
-- **Deferred Recharts:** Heavy Recharts and D3 dependencies are completely isolated in `recharts-vendor.js` and only downloaded when visiting the Dashboard.
-- **Interactive Knowledge Graph 2.0 Engine:** Powered by lazy-loaded `@xyflow/react` + `@dagrejs/dagre` hierarchical layout (isolated from the initial app shell so core page load remains fast).
+### Key Performance & Reliability Enhancements:
+- **TanStack Query Caching & Instant Navigation:** Sidebar navigation preserves mounted `<Layout />`, `<Sidebar />`, and `<Navbar />` while prefetching page chunks on hover and serving warm cached project data instantaneously (`staleTime: 30s–60s`, request deduplication, and `queryClient.clear()` isolation on auth switch/logout).
+- **Durable Async Background Jobs (`/api/jobs`):** Heavy operations (GitHub sync, AST extraction, project analysis, and AI passport reconstruction) execute asynchronously with persistent DB progress tracking, cancellation, and automatic stale-job recovery on restart.
+- **Note on Render / Cloud Free-Tier Cold Starts:** First request after idle spin-down on hosted free tiers may take ~30–50s to wake the container before normal millisecond API responses resume; `LoginPage` and `Navbar` surface clear status/retry states cleanly.
 
 ---
 
 ## 8. Complete REST API Reference
 
-Continuum AI exposes 18 REST API routers with full OpenAPI documentation at `/docs`:
+Continuum AI exposes 20 REST API router modules with OpenAPI documentation at `/docs`:
+
+### Global Search & Background Jobs (`/api/search`, `/api/jobs`)
+- `GET /api/search?q=...&project_id=...` — Debounced, tenant-isolated search across projects, contributors, APIs, files, documents, decisions, risks, technical debt, evidence, and tasks.
+- `GET /api/jobs`, `GET /api/jobs/{job_id}`, `POST /api/jobs/{job_id}/cancel` — Monitor progress or cancel running background sync/analysis/reconstruction jobs.
 
 ### Authentication (`/api/auth`)
-- `POST /api/auth/register` — Create a new user account (`TEAM_MEMBER` or `INCOMING_MEMBER`).
+- `POST /api/auth/register` — Create a new user account (`PROJECT_MANAGER`, `TEAM_MEMBER`, or `INCOMING_MEMBER`).
 - `POST /api/auth/login` — Authenticate and receive JWT access token + rotating refresh token.
 - `POST /api/auth/refresh`, `POST /api/auth/logout`, `POST /api/auth/logout-all`, `GET /api/auth/me` — Session rotation, revocation, and profile lookup.
 
 ### Projects (`/api/projects`)
-- `GET|POST /api/projects`, `GET|PUT|DELETE /api/projects/{id}`, `GET /api/projects/{id}/audit-logs`.
+- `GET|POST /api/projects` (supports optional `github_repo_url`, `github_branch`, `github_token`, `auto_sync=true`), `GET|PUT|DELETE /api/projects/{id}`.
+- `GET /api/projects/{id}/overview`, `POST /api/projects/{id}/archive`, `POST /api/projects/{id}/unarchive`, `GET /api/projects/{id}/audit-logs`.
 
 ### Source Integrations & Webhooks (`/api/sources`)
-- `GET /api/sources/project/{id}` — List project source connections.
-- `POST /api/sources/project/{id}/github/connect` — Connect public or token-authenticated GitHub repo.
-- `POST /api/sources/project/{id}/github/sync` & `POST /api/sources/{source_id}/sync` — Trigger synchronization.
-- `PUT /api/sources/{source_id}/branch`, `GET /api/sources/{source_id}/status`, `DELETE /api/sources/{source_id}`.
-- `GET /api/sources/project/{id}/inventory` — Inspect AST-discovered APIs, schemas, env keys, and architecture layers.
+- `GET /api/sources/project/{id}` — List project source connections (tokens masked cleanly; encrypted at rest).
+- `POST /api/sources/project/{id}/github/connect?async_job=true|false` — Connect public or token-authenticated GitHub repo.
+- `POST /api/sources/project/{id}/github/sync?async_job=true|false` & `POST /api/sources/{source_id}/sync?async_job=true|false` — Trigger synchronization.
+- `PUT /api/sources/{source_id}/branch`, `PUT /api/sources/{source_id}/token`, `GET /api/sources/{source_id}/status`, `DELETE /api/sources/{source_id}`.
+- `GET /api/sources/project/{id}/inventory` — Inspect AST-discovered APIs, schemas, env keys, and architecture layers (supports multi-repo deduplication & filtering).
 - `POST /api/sources/webhooks/github` — HMAC-SHA256 verified webhook endpoint (`GITHUB_WEBHOOK_SECRET`).
 
 ### Employees & Directional Handover Lifecycle (`/api/employees`)
 - `GET|POST /api/employees/project/{id}`, `GET|PUT|DELETE /api/employees/{employee_id}`.
-- `GET /api/employees/{employee_id}/passport` & `POST /api/employees/{employee_id}/reconstruct`.
+- `GET /api/employees/{employee_id}/passport`, `POST /api/employees/{employee_id}/reconstruct`, `POST /api/employees/{employee_id}/reconstruct/async`.
 - `POST /api/employees/{employee_id}/handover/initiate`, `POST /api/employees/{employee_id}/handover/acknowledge`.
-- `GET /api/employees/project/{id}/handovers`, `GET /api/employees/project/{id}/incoming-workspace`.
+- `GET /api/employees/project/{id}/handovers`, `GET /api/employees/project/{id}/incoming-workspace`, `GET /api/employees/handovers/{handover_id}/snapshot`.
 - `POST /api/employees/handovers/{handover_id}/transition`, `POST /api/employees/handovers/{handover_id}/complete`.
-- `PUT /api/employees/actions/{action_id}/toggle`.
+- `PUT /api/employees/actions/{action_id}/toggle`, `PUT /api/employees/actions/{action_id}`, `GET|POST /api/employees/actions/{action_id}/comments`.
 
-### Documents, Analysis, Evidence, Conflicts, Graph & Ask AI
-- `GET|POST /api/projects/{id}/documents`, `GET|DELETE /api/documents/{id}`, `GET /api/documents/{id}/download`, `/chunks`.
-- `POST /api/projects/{id}/analyse` — Trigger project AI reconstruction & conflict capture.
-- `GET /api/projects/{id}/knowledge` — Retrieved reconstructed project knowledge summary.
-- `GET /api/projects/{id}/graph` — Query Knowledge Graph 2.0 (`view`, `search`, `node_types`, `contributor_id`, `severity`, `confidence`, `expanded_groups`).
-- `POST /api/projects/{id}/graph/rebuild` — Recompute persisted `knowledge_graph_nodes` and `knowledge_graph_edges` from AST, GitHub, and Reconstruct AI records.
-- `GET /api/projects/{id}/graph/nodes/{node_key}` — Retrieve inspection details, evidence references, upstream/downstream neighbors, and GitHub links for a node.
-- `GET /api/analytics` — Workspace-wide continuity metrics.
-- `GET /api/projects/{id}/evidence`, `POST /api/projects/{id}/evidence/verify`, `PUT /api/evidence/{id}`.
-- `GET /api/conflicts/project/{id}`, `POST /api/conflicts/project/{id}/scan`, `POST /api/conflicts/{id}/resolve`, `POST /api/conflicts/{id}/reopen`.
-- `GET|POST|PUT|DELETE /api/projects/{id}/tasks` / `/api/tasks/{id}`, `POST /api/ai/ask`.
+### Documents, Analysis, Evidence, Conflicts, Graph, Team & Ask AI
+- `GET|POST /api/projects/{id}/documents` (filters `q`, `category`, `status_filter`), `GET|PUT|DELETE /api/documents/{id}`, `GET /api/documents/{id}/preview`, `GET /api/documents/{id}/download`, `/chunks`, `POST /api/documents/{id}/reindex`.
+- `POST /api/projects/{id}/analyse?async_job=true|false`, `GET /api/projects/{id}/knowledge`.
+- `GET /api/projects/{id}/graph`, `POST /api/projects/{id}/graph/rebuild`, `GET /api/projects/{id}/graph/nodes/{node_key}`.
+- `GET /api/analytics?project_id=...` — SQL-aggregated 12-KPI continuity metrics, readiness/coverage formulas, contributor concentration, and sync telemetry.
+- `GET /api/projects/{id}/evidence`, `POST /api/projects/{id}/evidence/verify`, `PUT /api/evidence/{id}`, `POST /api/evidence/{id}/reverify`, `POST /api/evidence/{id}/flag`.
+- `GET /api/conflicts/project/{id}`, `POST /api/conflicts/project/{id}/scan`, `PUT /api/conflicts/{id}`, `POST /api/conflicts/{id}/assign`, `POST /api/conflicts/{id}/dismiss`, `POST /api/conflicts/{id}/resolve`, `POST /api/conflicts/{id}/reopen`.
+- `GET|POST|PUT|DELETE /api/projects/{id}/tasks` / `/api/tasks/{id}`.
+- `POST /api/ai/ask`, `GET /api/ai/conversations/{project_id}`, `DELETE /api/ai/conversations/{conversation_id}`.
+- `GET|POST /api/projects/{id}/members`, `POST /api/projects/{id}/members/invite`, `PUT|DELETE /api/projects/{id}/members/{user_id}`, `GET /api/projects/{id}/members/audit`.
 
 ### Handover Reports & Reviews (`/api/projects/{id}/handovers`, `/api/handovers/{id}`, `/api/reviews`)
 - `POST /api/projects/{id}/handovers`, `GET /api/projects/{id}/handovers`, `GET|PUT /api/handovers/{id}`.
-- `POST /api/handovers/{id}/approve`, `/reject`, `/reopen`.
-- `GET /api/handovers/{id}/pdf`, `GET /api/handovers/{id}/markdown`, `GET /api/reviews`.
+- `POST /api/handovers/{id}/approve`, `/request-changes`, `/reject`, `/reopen`, `GET|POST /api/handovers/{id}/comments`.
+- `GET /api/handovers/{id}/pdf`, `GET /api/handovers/{id}/markdown`, `GET /api/handovers/{id}/json`, `GET /api/reviews`.
 
 ### System Settings & Demo Sandbox (`/api/settings` & `/api/demo`)
 - `GET /api/settings/status`, `PUT /api/settings` (non-demo `ADMIN` only).

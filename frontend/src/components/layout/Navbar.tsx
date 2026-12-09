@@ -19,6 +19,7 @@ import {
   AlertTriangle,
   XCircle,
 } from 'lucide-react';
+import { BrandLogo } from '../common/BrandLogo';
 
 interface NavbarProps {
   onToggleSidebar: () => void;
@@ -168,7 +169,7 @@ export const Navbar: React.FC<NavbarProps> = ({ onToggleSidebar }) => {
 
   return (
     <header className="h-14 bg-white border-b border-slate-200 px-3 sm:px-6 flex items-center justify-between gap-3 sticky top-0 z-30">
-      {/* Left: Mobile Menu Toggle + Categorized Global Search */}
+      {/* Left: Mobile Menu Toggle + Mobile Brand Icon + Categorized Global Search */}
       <div className="flex items-center gap-2 sm:gap-3 flex-1 min-w-0 max-w-xl" ref={searchBoxRef}>
         <button
           type="button"
@@ -178,6 +179,9 @@ export const Navbar: React.FC<NavbarProps> = ({ onToggleSidebar }) => {
         >
           <Menu className="w-5 h-5" />
         </button>
+        <div className="md:hidden shrink-0">
+          <BrandLogo variant="icon" theme="light" size="xs" to={user ? '/' : '/login'} />
+        </div>
 
         <div className="relative flex-1 min-w-0">
           <form onSubmit={handleSearchSubmit} className="relative">

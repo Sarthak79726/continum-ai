@@ -24,6 +24,7 @@ import { askAiApi, employeeApi } from '../services/api';
 import { useProject } from '../context/ProjectContext';
 import { queryKeys } from '../lib/queryClient';
 import { SkeletonBlock } from '../components/common/Skeleton';
+import { ContinuumSymbol } from '../components/common/BrandLogo';
 import { AskCitation, EmployeeProfile } from '../types';
 
 interface ChatMessage {
@@ -464,8 +465,8 @@ export const AskProjectAIPage: React.FC = () => {
           <div className="flex-1 overflow-y-auto p-5 space-y-6">
             {messages.length === 0 ? (
               <div className="h-full flex flex-col items-center justify-center text-center max-w-md mx-auto space-y-4">
-                <div className="w-14 h-14 rounded-2xl bg-teal-500/10 border border-teal-500/30 flex items-center justify-center">
-                  <Sparkles className="w-7 h-7 text-teal-400" />
+                <div className="w-16 h-16 rounded-2xl bg-teal-500/10 border border-teal-500/30 flex items-center justify-center">
+                  <ContinuumSymbol theme="dark" className="w-10 h-10" />
                 </div>
                 <h3 className="text-lg font-bold text-white">Query Institutional Memory</h3>
                 <p className="text-xs text-slate-400 leading-relaxed">
@@ -497,9 +498,9 @@ export const AskProjectAIPage: React.FC = () => {
                     {/* Header metadata & Copy/Regenerate for AI */}
                     {msg.role === 'assistant' && (
                       <div className="flex items-center justify-between gap-4 border-b border-slate-700 pb-2">
-                        <div className="flex items-center gap-1.5 text-xs font-bold text-teal-400">
-                          <Sparkles className="w-3.5 h-3.5" />
-                          <span>Continuum AI Continuity Engine</span>
+                        <div className="flex items-center gap-2 text-xs font-bold text-teal-400">
+                          <ContinuumSymbol theme="dark" className="w-4 h-4 shrink-0" />
+                          <span>Continuum AI</span>
                         </div>
                         <div className="flex items-center gap-2">
                           {msg.confidence && (
@@ -613,8 +614,8 @@ export const AskProjectAIPage: React.FC = () => {
             )}
 
             {isAsking && (
-              <div className="flex items-center gap-2 text-xs text-slate-400 p-2">
-                <div className="w-2 h-2 rounded-full bg-teal-400 animate-ping" />
+              <div className="flex items-center gap-2.5 text-xs text-teal-300 p-2">
+                <ContinuumSymbol theme="dark" className="w-4 h-4 shrink-0" animateNodes />
                 <span>Retrieving project chunks, git history, and evidence records...</span>
               </div>
             )}

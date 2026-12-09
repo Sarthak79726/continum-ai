@@ -24,6 +24,7 @@ import { Badge } from '../components/common/Badge';
 import { EmptyState } from '../components/common/EmptyState';
 import { Modal } from '../components/common/Modal';
 import { SkeletonCardGrid } from '../components/common/Skeleton';
+import { BrandLogo } from '../components/common/BrandLogo';
 
 export const HandoverReportsPage: React.FC = () => {
   const { projects, selectedProjectId, setSelectedProjectId } = useProject();
@@ -323,6 +324,9 @@ export const HandoverReportsPage: React.FC = () => {
                 {/* Action Bar */}
                 <div className="flex flex-col xl:flex-row xl:items-center justify-between pb-4 border-b border-slate-200 gap-3">
                   <div>
+                    <div className="mb-2">
+                      <BrandLogo variant="full" theme="light" size="xs" showTagline />
+                    </div>
                     <div className="flex items-center gap-2 mb-1">
                       <h2 className="text-base font-bold text-slate-900">{activeReport.title}</h2>
                       <Badge variant={activeReport.status as any}>{activeReport.status.toUpperCase()}</Badge>
