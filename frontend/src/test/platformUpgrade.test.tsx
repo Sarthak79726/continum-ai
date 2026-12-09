@@ -585,4 +585,104 @@ describe('Continuum AI Platform Upgrade Integration Tests', () => {
     expect(localStorage.getItem('continuum_sidebar_collapsed')).toBe('true');
     expect(screen.getByRole('button', { name: /Expand sidebar/i })).toBeInTheDocument();
   });
+
+  it('normalizes VITE_API_BASE_URL without duplicate /api, classifies errors, and retries cold-start health checks without blocking login', async () => {
+    expect(apiModule.normalizeApiBaseUrl('https://continuum-ai-api.onrender.com')).toBe(
+      'https://continuum-ai-api.onrender.com/api'
+    );
+    expect(apiModule.normalizeApiBaseUrl(' "https://continuum-ai-api.onrender.com/api/" ')).toBe(
+      'https://continuum-ai-api.onrender.com/api'
+    );
+    expect(apiModule.normalizeApiBaseUrl('https://continuum-ai-api.onrender.com/api/api/')).toBe(
+      'https://continuum-ai-api.onrender.com/api'
+    );
+    expect(apiModule.normalizeApiBaseUrl(undefined)).toBe('/api');
+
+    // Error classification tests
+    expect(
+      apiModule.classifyApiError({ response: { status: 401, data: { detail: 'Invalid email or password.' } } }).category
+    ).toBe('invalid_credentials');
+    expect(apiModule.classifyApiError({ response: { status: 403 } }).category).toBe('auth_failure');
+    expect(apiModule.classifyApiError({ response: { status: 429 } }).category).toBe('rate_limited');
+    expect(apiModule.classifyApiError({ code: 'ECONNABORTED' }, false).category).toBe('waking_up');
+    expect(apiModule.classifyApiError({ code: 'ERR_NETWORK' }, true).category).toBe('unavailable');
+
+    // Bounded exponential backoff retry on health check: fails twice (502 / network), succeeds on 3rd attempt
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: false, status: 502, json: async () => null })
+      .mockRejectedValueOnce(new Error('network timeout'))
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ status: 'alive', auth_ready: true }) });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const progressStates: string[] = [];
+    const healthRes = await apiModule.checkBackendHealthWithRetry({
+      maxAttempts: 4,
+      attemptTimeoutMs: 1000,
+      delaysMs: [5, 5, 5],
+      onProgress: (p) => progressStates.push(p.status),
+    });
+    expect(healthRes.status).toBe('online');
+    expect(healthRes.authReady).toBe(true);
+    expect(healthRes.attempts).toBe(3);
+    expect(progressStates).toEqual(['waking_up', 'waking_up']);
+
+    // Degraded vector store 503 with DB ready -> 'degraded' (authReady: true), NOT offline
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce({ ok: false, status: 404, json: async () => null })
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 503,
+          json: async () => ({
+            liveness: 'alive',
+            auth_ready: true,
+            dependencies: { database: { status: 'ready' }, vector_store: { status: 'unavailable' } },
+          }),
+        })
+    );
+    const degradedRes = await apiModule.checkBackendHealthWithRetry({ maxAttempts: 1, attemptTimeoutMs: 1000 });
+    expect(degradedRes.status).toBe('degraded');
+    expect(degradedRes.authReady).toBe(true);
+
+    // Failed health check must NOT disable Login form submission; 401 proves server is online
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')));
+    const user = userEvent.setup();
+    const loginErrSpy = vi.fn().mockRejectedValue({
+      response: { status: 401, data: { detail: 'Invalid email or password.' } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AuthContext.Provider
+          value={{
+            user: null,
+            token: null,
+            isAuthenticated: false,
+            isLoading: false,
+            login: loginErrSpy,
+            register: vi.fn(),
+            loginDemo: vi.fn(),
+            logout: vi.fn(),
+          }}
+        >
+          <MemoryRouter initialEntries={['/login']}>
+            <LoginPage />
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </QueryClientProvider>
+    );
+
+    const signInBtn = screen.getByRole('button', { name: /Sign In to Workspace/i });
+    expect(signInBtn).not.toBeDisabled();
+
+    await user.type(screen.getByLabelText(/Work Email/i), 'test@company.com');
+    await user.type(document.getElementById('auth-password') as HTMLInputElement, 'WrongPass1!');
+    await user.click(signInBtn);
+
+    await waitFor(() => expect(loginErrSpy).toHaveBeenCalled());
+    await waitFor(() => expect(screen.getByText(/Invalid Credentials/i)).toBeInTheDocument());
+    expect(screen.getByText(/Backend API Connected|Backend Connected/i)).toBeInTheDocument();
+  });
 });

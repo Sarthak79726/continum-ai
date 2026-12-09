@@ -1,8 +1,12 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Navigate, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { API_BASE_URL } from '../services/api';
-import { ArrowRight, Lock, Mail, User, Eye, EyeOff, AlertCircle, RefreshCw, Sparkles } from 'lucide-react';
+import {
+  BackendHealthStatus,
+  checkBackendHealthWithRetry,
+  classifyApiError,
+} from '../services/api';
+import { ArrowRight, Lock, Mail, User, Eye, EyeOff, AlertCircle, RefreshCw, Sparkles, Clock } from 'lucide-react';
 import { BrandLogo, ContinuumSymbol } from '../components/common/BrandLogo';
 
 export const LoginPage: React.FC = () => {
@@ -13,7 +17,10 @@ export const LoginPage: React.FC = () => {
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [backendStatus, setBackendStatus] = useState<'checking' | 'online' | 'offline'>('checking');
+  const [errorCategory, setErrorCategory] = useState<string | null>(null);
+  const [backendStatus, setBackendStatus] = useState<BackendHealthStatus>('checking');
+  const [statusDetail, setStatusDetail] = useState<string>('Connecting to backend...');
+  const healthAbortRef = useRef<AbortController | null>(null);
 
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -24,53 +31,79 @@ export const LoginPage: React.FC = () => {
     typeof window !== 'undefined' &&
     (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
 
-  const checkBackend = async () => {
+  const checkBackend = useCallback(async () => {
+    healthAbortRef.current?.abort();
+    const controller = new AbortController();
+    healthAbortRef.current = controller;
+
     setBackendStatus('checking');
+    setStatusDetail('Checking Backend...');
     try {
-      const res = await fetch(`${API_BASE_URL}/health`);
-      setBackendStatus(res.ok ? 'online' : 'offline');
+      const result = await checkBackendHealthWithRetry({
+        signal: controller.signal,
+        maxAttempts: isLocalHost ? 2 : 4,
+        attemptTimeoutMs: isLocalHost ? 5000 : 12000,
+        delaysMs: isLocalHost ? [1000] : [1500, 3000, 5000],
+        onProgress: ({ status, detail }) => {
+          if (!controller.signal.aborted) {
+            setBackendStatus(status);
+            setStatusDetail(detail);
+          }
+        },
+      });
+      if (!controller.signal.aborted) {
+        setBackendStatus(result.status);
+        setStatusDetail(result.detail);
+      }
     } catch {
-      setBackendStatus('offline');
+      // Aborted on unmount or superseded by manual retry
     }
-  };
+  }, [isLocalHost]);
 
   useEffect(() => {
-    checkBackend();
-  }, []);
+    void checkBackend();
+    return () => {
+      healthAbortRef.current?.abort();
+    };
+  }, [checkBackend]);
 
   if (user) {
     return <Navigate to="/" replace />;
   }
 
-  const extractErrorMessage = (err: any): string => {
-    if (err.response?.data?.detail) {
-      return typeof err.response.data.detail === 'string'
-        ? err.response.data.detail
-        : JSON.stringify(err.response.data.detail);
+  const handleAuthFailure = (err: any) => {
+    const classified = classifyApiError(err, isLocalHost);
+    setErrorCategory(classified.category);
+    setError(classified.message);
+
+    // If the server explicitly responded with 4xx (invalid credentials, lockout, validation),
+    // the authentication API IS reachable — do not mislabel it as offline/unreachable.
+    if (!classified.retryable && classified.status && classified.status < 500) {
+      setBackendStatus('online');
+      setStatusDetail('Connected');
+    } else if (classified.category === 'waking_up') {
+      setBackendStatus('waking_up');
+      setStatusDetail('Backend server is waking up from idle sleep...');
+      void checkBackend();
+    } else {
+      setBackendStatus('offline');
+      setStatusDetail('Backend API Unreachable');
     }
-    if (
-      !err.response ||
-      err.code === 'ERR_NETWORK' ||
-      err.code === 'ECONNABORTED' ||
-      [500, 502, 503, 504].includes(err.response?.status)
-    ) {
-      return isLocalHost
-        ? 'Backend API is offline or unreachable at http://127.0.0.1:8000. Launch the FastAPI server and retry.'
-        : 'Backend API is currently unreachable or waking up from cold start. Please retry in a few seconds.';
-    }
-    return err.message || 'Authentication failed. Please verify your credentials.';
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setErrorCategory(null);
 
     if (isSignUp) {
       if (!name.trim()) {
+        setErrorCategory('validation');
         setError('Full name is required.');
         return;
       }
       if (password.length < 8) {
+        setErrorCategory('validation');
         setError('Password must be at least 8 characters long.');
         return;
       }
@@ -83,10 +116,10 @@ export const LoginPage: React.FC = () => {
       } else {
         await login(email.trim(), password);
       }
+      setBackendStatus('online');
       navigate('/');
     } catch (err: any) {
-      setError(extractErrorMessage(err));
-      checkBackend();
+      handleAuthFailure(err);
     } finally {
       setLoading(false);
     }
@@ -94,16 +127,17 @@ export const LoginPage: React.FC = () => {
 
   const handleDemoLogin = async () => {
     setError(null);
+    setErrorCategory(null);
     setIsSignUp(false);
     setEmail('demo@continuum.ai');
     setPassword('password123');
     setLoading(true);
     try {
       await loginDemo();
+      setBackendStatus('online');
       navigate('/');
     } catch (err: any) {
-      setError(extractErrorMessage(err));
-      checkBackend();
+      handleAuthFailure(err);
     } finally {
       setLoading(false);
     }
@@ -128,6 +162,18 @@ export const LoginPage: React.FC = () => {
               {isLocalHost ? 'Backend Connected (Port 8000)' : 'Backend API Connected'}
             </span>
           )}
+          {backendStatus === 'degraded' && (
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium bg-teal-500/10 text-teal-300 border border-teal-500/20">
+              <span className="w-2 h-2 rounded-full bg-teal-400 animate-pulse" />
+              Auth Connected (Vector Search Degraded)
+            </span>
+          )}
+          {backendStatus === 'waking_up' && (
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium bg-sky-500/10 text-sky-300 border border-sky-500/20">
+              <Clock className="w-3 h-3 animate-pulse text-sky-400" />
+              {statusDetail || 'Backend Waking Up (Cold Start)...'}
+            </span>
+          )}
           {backendStatus === 'offline' && (
             <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium bg-amber-500/10 text-amber-300 border border-amber-500/20">
               <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
@@ -135,8 +181,8 @@ export const LoginPage: React.FC = () => {
               <button
                 type="button"
                 aria-label="Retry backend health check"
-                onClick={checkBackend}
-                className="ml-1 text-slate-300 hover:text-white"
+                onClick={() => void checkBackend()}
+                className="ml-1 text-slate-300 hover:text-white cursor-pointer"
               >
                 <RefreshCw className="w-3 h-3" />
               </button>
@@ -152,12 +198,21 @@ export const LoginPage: React.FC = () => {
       </div>
 
       <div className="bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl w-full max-w-md p-8 relative z-10">
+        {backendStatus === 'waking_up' && !error && (
+          <div className="mb-4 p-3 bg-sky-500/10 border border-sky-500/25 rounded-lg text-sky-200 text-xs flex items-start gap-2">
+            <Clock className="w-4 h-4 shrink-0 mt-0.5 text-sky-400" />
+            <span className="leading-relaxed">
+              Backend server is waking from free-tier sleep (~30–50s). You can still enter credentials and submit — Sign In retries automatically.
+            </span>
+          </div>
+        )}
         <div className="flex p-1 bg-slate-950 rounded-lg mb-6 border border-slate-800">
           <button
             type="button"
             onClick={() => {
               setIsSignUp(false);
               setError(null);
+              setErrorCategory(null);
             }}
             className={`flex-1 py-1.5 text-xs font-semibold rounded-md transition-all ${
               !isSignUp ? 'bg-slate-800 text-white shadow-xs' : 'text-slate-400 hover:text-slate-200'
@@ -170,6 +225,7 @@ export const LoginPage: React.FC = () => {
             onClick={() => {
               setIsSignUp(true);
               setError(null);
+              setErrorCategory(null);
             }}
             className={`flex-1 py-1.5 text-xs font-semibold rounded-md transition-all ${
               isSignUp ? 'bg-slate-800 text-white shadow-xs' : 'text-slate-400 hover:text-slate-200'
@@ -180,9 +236,35 @@ export const LoginPage: React.FC = () => {
         </div>
 
         {error && (
-          <div className="mb-4 p-3 bg-rose-500/10 border border-rose-500/30 rounded-lg text-rose-300 text-xs flex items-start gap-2">
-            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
-            <span className="leading-relaxed">{error}</span>
+          <div
+            role="alert"
+            className={`mb-4 p-3 rounded-lg text-xs flex items-start gap-2 border ${
+              errorCategory === 'waking_up'
+                ? 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+            }`}
+          >
+            <AlertCircle
+              className={`w-4 h-4 shrink-0 mt-0.5 ${
+                errorCategory === 'waking_up' ? 'text-amber-400' : 'text-rose-400'
+              }`}
+            />
+            <div className="leading-relaxed">
+              <div className="font-semibold mb-0.5">
+                {errorCategory === 'invalid_credentials'
+                  ? 'Invalid Credentials'
+                  : errorCategory === 'rate_limited'
+                    ? 'Account Temporarily Locked'
+                    : errorCategory === 'auth_failure'
+                      ? 'Authentication Restricted'
+                      : errorCategory === 'waking_up'
+                        ? 'Backend Waking Up'
+                        : errorCategory === 'unavailable'
+                          ? 'Backend Unavailable'
+                          : 'Sign In Error'}
+              </div>
+              <span>{error}</span>
+            </div>
           </div>
         )}
 

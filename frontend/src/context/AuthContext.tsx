@@ -66,9 +66,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           if (!active) return;
           setUser(profile);
           localStorage.setItem('continuum_user', JSON.stringify(profile));
-        } catch {
+        } catch (err: any) {
           if (!active) return;
-          clearAuthSession();
+          // Only invalidate stored session on explicit 401/403 auth rejection, not transient cold-start timeouts
+          const status = err?.response?.status;
+          if (status === 401 || status === 403) {
+            clearAuthSession();
+          }
         }
       }
       if (active) setIsLoading(false);

@@ -514,3 +514,72 @@ def test_qdrant_redirects_restricted_to_trusted_origin_and_no_https_downgrade():
     assert len(same_origin_urls) == 2
 
 
+def test_production_cors_preflight_and_liveness_without_auth_or_ai_load():
+    import subprocess
+    from app.main import app, vector_store
+    from app.core.config import Settings
+
+    # 1. Default CORS_ORIGINS includes the production Vercel domain without needing manual duplication
+    default_settings = Settings()
+    assert "https://continum-ai-phi.vercel.app" in default_settings.CORS_ORIGINS
+
+    # 2. Fresh subprocess import of app.main must NOT eagerly import torch/sentence_transformers/chromadb
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; sys.path.insert(0, 'backend'); "
+                "import app.main; "
+                "loaded = [m for m in ('torch','sentence_transformers','chromadb','pandas','reportlab') if m in sys.modules]; "
+                "print(','.join(loaded))"
+            ),
+        ],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert probe.returncode == 0, probe.stderr
+    assert probe.stdout.strip() == "", f"Unexpected eager heavy imports on startup: {probe.stdout.strip()}"
+
+    # 3. Verify /api/health/live + /health require no auth, /api/health reports auth_ready when Qdrant down,
+    #    and OPTIONS preflight from https://continum-ai-phi.vercel.app succeeds.
+    async def _run():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            live = await client.get("/api/health/live")
+            assert live.status_code == 200
+            assert live.json()["status"] == "alive"
+            assert live.json()["auth_ready"] is True
+
+            root_health = await client.get("/health")
+            assert root_health.status_code == 200
+            assert root_health.json()["liveness"] == "alive"
+
+            with patch.object(vector_store, "health_check", return_value=(False, "Qdrant sleeping")):
+                degraded = await client.get("/api/health")
+                assert degraded.status_code == 503
+                body = degraded.json()
+                assert body["liveness"] == "alive"
+                assert body["auth_ready"] is True
+                assert body["dependencies"]["database"]["status"] == "ready"
+
+            preflight = await client.options(
+                "/api/auth/login",
+                headers={
+                    "Origin": "https://continum-ai-phi.vercel.app",
+                    "Access-Control-Request-Method": "POST",
+                    "Access-Control-Request-Headers": "content-type,authorization",
+                },
+            )
+            assert preflight.status_code in (200, 204)
+            assert preflight.headers.get("access-control-allow-origin") == "https://continum-ai-phi.vercel.app"
+
+    asyncio.run(_run())
+
+
+

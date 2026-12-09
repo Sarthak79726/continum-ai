@@ -1,4 +1,4 @@
-import axios from 'axios';
+import axios, { AxiosRequestConfig } from 'axios';
 import {
   AuthResponse,
   Project,
@@ -23,14 +23,261 @@ import {
   GlobalSearchResponse,
 } from '../types';
 
-const rawApiBase = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim();
+/**
+ * Normalizes VITE_API_BASE_URL cleanly:
+ * - Trims whitespace and accidental surrounding quotes
+ * - Strips trailing slashes and collapses duplicate trailing /api segments
+ * - Ensures a single /api suffix (or defaults to '/api' for same-origin/proxy dev)
+ */
+export function normalizeApiBaseUrl(raw?: string): string {
+  const cleaned = (raw ?? '')
+    .trim()
+    .replace(/^['"]+|['"]+$/g, '')
+    .trim()
+    .replace(/\/+$/, '');
+  if (!cleaned) return '/api';
+  const withoutDuplicateApi = cleaned.replace(/(\/api)+$/i, '');
+  if (!withoutDuplicateApi) return '/api';
+  return `${withoutDuplicateApi}/api`;
+}
 
-export const API_BASE_URL = rawApiBase
-  ? `${rawApiBase.replace(/\/+$/, '')}${rawApiBase.replace(/\/+$/, '').endsWith('/api') ? '' : '/api'}`
-  : '/api';
+const rawApiBase = import.meta.env.VITE_API_BASE_URL as string | undefined;
+
+export const API_BASE_URL = normalizeApiBaseUrl(rawApiBase);
+
+export const COLD_START_TIMEOUT_MS = 25_000;
+const TRANSIENT_RETRY_DELAYS_MS = [1500, 3000];
+
+interface RetryableConfig extends AxiosRequestConfig {
+  _retryCount?: number;
+  _coldStartRetry?: boolean;
+}
+
+export type BackendHealthStatus = 'checking' | 'waking_up' | 'online' | 'degraded' | 'offline';
+
+export interface BackendHealthResult {
+  status: BackendHealthStatus;
+  detail: string;
+  authReady: boolean;
+  attempts: number;
+}
+
+export type ClassifiedApiErrorCategory =
+  | 'waking_up'
+  | 'unavailable'
+  | 'invalid_credentials'
+  | 'auth_failure'
+  | 'rate_limited'
+  | 'validation'
+  | 'unknown';
+
+export interface ClassifiedApiError {
+  category: ClassifiedApiErrorCategory;
+  message: string;
+  retryable: boolean;
+  status?: number;
+}
+
+export function isTransientConnectivityError(err: any): boolean {
+  if (!err || axios.isCancel?.(err) || err.code === 'ERR_CANCELED' || err.name === 'AbortError') {
+    return false;
+  }
+  const status = err.response?.status;
+  if (!err.response) return true;
+  if (err.code === 'ERR_NETWORK' || err.code === 'ECONNABORTED' || err.code === 'ETIMEDOUT') {
+    return true;
+  }
+  if (typeof status === 'number' && [408, 502, 503, 504].includes(status)) {
+    return true;
+  }
+  if (typeof err.response?.data === 'string' && err.response.data.includes('ECONNREFUSED')) {
+    return true;
+  }
+  return false;
+}
+
+export function classifyApiError(err: any, isLocalHost = false): ClassifiedApiError {
+  const status: number | undefined = err?.response?.status;
+  const rawDetail = err?.response?.data?.detail;
+  const detailText =
+    typeof rawDetail === 'string'
+      ? rawDetail
+      : rawDetail
+        ? JSON.stringify(rawDetail)
+        : undefined;
+
+  if (status === 401) {
+    return {
+      category: 'invalid_credentials',
+      message: detailText || 'Invalid email or password. Please check your credentials and try again.',
+      retryable: false,
+      status,
+    };
+  }
+  if (status === 429) {
+    return {
+      category: 'rate_limited',
+      message: detailText || 'Too many failed login attempts. Please wait before trying again.',
+      retryable: false,
+      status,
+    };
+  }
+  if (status === 403 || status === 423) {
+    return {
+      category: 'auth_failure',
+      message: detailText || 'Authentication failed or account access is restricted.',
+      retryable: false,
+      status,
+    };
+  }
+  if (status === 400 || status === 422) {
+    return {
+      category: 'validation',
+      message: detailText || 'Please check the submitted details and try again.',
+      retryable: false,
+      status,
+    };
+  }
+  if (isTransientConnectivityError(err) || status === 500) {
+    if (isLocalHost) {
+      return {
+        category: 'unavailable',
+        message: 'Backend API is offline or unreachable at http://127.0.0.1:8000. Launch the FastAPI server and retry.',
+        retryable: true,
+        status,
+      };
+    }
+    return {
+      category: status === 500 ? 'unavailable' : 'waking_up',
+      message:
+        status === 500
+          ? detailText || 'Backend encountered an internal error while processing your request. Please retry.'
+          : 'Backend API is waking up from cold start or temporarily unreachable. Retrying automatically or click Sign In to retry.',
+      retryable: true,
+      status,
+    };
+  }
+  return {
+    category: 'unknown',
+    message: detailText || err?.message || 'Authentication failed. Please verify your credentials.',
+    retryable: false,
+    status,
+  };
+}
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * Bounded exponential-backoff health check resilient to Render free-tier cold starts.
+ * Prefers /health/live (no external Qdrant/AI initialization), falls back to /health,
+ * and recognizes degraded vector store responses (database ready) as auth-ready.
+ */
+export async function checkBackendHealthWithRetry(options?: {
+  signal?: AbortSignal;
+  maxAttempts?: number;
+  attemptTimeoutMs?: number;
+  delaysMs?: number[];
+  onProgress?: (state: { status: BackendHealthStatus; attempt: number; maxAttempts: number; detail: string }) => void;
+}): Promise<BackendHealthResult> {
+  const maxAttempts = Math.max(1, options?.maxAttempts ?? 4);
+  const attemptTimeoutMs = options?.attemptTimeoutMs ?? 12_000;
+  const delaysMs = options?.delaysMs ?? [1500, 3000, 5000];
+  const outerSignal = options?.signal;
+
+  const probeOnce = async (endpoint: string): Promise<{ ok: boolean; status: number; data: any }> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), attemptTimeoutMs);
+    const onOuterAbort = () => controller.abort();
+    outerSignal?.addEventListener('abort', onOuterAbort, { once: true });
+    try {
+      const res = await fetch(`${API_BASE_URL}${endpoint}`, {
+        method: 'GET',
+        signal: controller.signal,
+        headers: { Accept: 'application/json' },
+      });
+      const data = typeof (res as any)?.json === 'function' ? await (res as any).json().catch(() => null) : null;
+      return { ok: Boolean(res?.ok), status: Number((res as any)?.status ?? (res?.ok ? 200 : 0)), data };
+    } finally {
+      clearTimeout(timer);
+      outerSignal?.removeEventListener('abort', onOuterAbort);
+    }
+  };
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (outerSignal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+
+    try {
+      let probe = await probeOnce('/health/live');
+      if (!probe.ok && probe.status === 404) {
+        probe = await probeOnce('/health');
+      }
+
+      if (probe.ok) {
+        return {
+          status: 'online',
+          detail: 'Connected',
+          authReady: true,
+          attempts: attempt,
+        };
+      }
+
+      // If /health returned 503 solely due to optional Qdrant vector store degradation while DB/liveness is up
+      const dbStatus = probe.data?.dependencies?.database?.status;
+      if (probe.data?.auth_ready === true || dbStatus === 'ready' || probe.data?.liveness === 'alive') {
+        return {
+          status: 'degraded',
+          detail: 'Core API & database connected (vector store degraded)',
+          authReady: true,
+          attempts: attempt,
+        };
+      }
+    } catch (err: any) {
+      if (outerSignal?.aborted) {
+        throw err;
+      }
+    }
+
+    if (attempt < maxAttempts) {
+      const delayMs = delaysMs[Math.min(attempt - 1, delaysMs.length - 1)] ?? 3000;
+      options?.onProgress?.({
+        status: 'waking_up',
+        attempt,
+        maxAttempts,
+        detail: `Waking backend server (attempt ${attempt}/${maxAttempts})...`,
+      });
+      await sleepWithSignal(delayMs, outerSignal);
+    }
+  }
+
+  return {
+    status: 'offline',
+    detail: 'Backend API did not respond after retries.',
+    authReady: false,
+    attempts: maxAttempts,
+  };
+}
 
 const api = axios.create({
   baseURL: API_BASE_URL,
+  timeout: COLD_START_TIMEOUT_MS,
   headers: {
     'Content-Type': 'application/json',
   },
@@ -50,11 +297,28 @@ export function setOnUnauthorizedHandler(cb: (() => void) | null): void {
   onUnauthorizedCallback = cb;
 }
 
-// Response interceptor for SPA token expiry handling (no hard browser reload)
+// Response interceptor: bounded exponential-backoff retry for cold starts + SPA 401 session cleanup
 api.interceptors.response.use(
   (response) => response,
-  (error) => {
-    if (error.response?.status === 401) {
+  async (error) => {
+    const config = (error?.config || {}) as RetryableConfig;
+    const method = String(config.method || 'get').toUpperCase();
+    const canRetryColdStart =
+      (method === 'GET' || method === 'HEAD' || Boolean(config._coldStartRetry)) &&
+      isTransientConnectivityError(error);
+
+    const retryCount = config._retryCount ?? 0;
+    if (canRetryColdStart && retryCount < TRANSIENT_RETRY_DELAYS_MS.length) {
+      const nextRetry = retryCount + 1;
+      config._retryCount = nextRetry;
+      const delayMs = TRANSIENT_RETRY_DELAYS_MS[retryCount] ?? 3000;
+      await sleepWithSignal(delayMs, config.signal as AbortSignal | undefined);
+      return api.request(config);
+    }
+
+    const reqUrl = String(config.url || '');
+    const isCredentialAttempt = reqUrl.includes('/auth/login') || reqUrl.includes('/auth/register');
+    if (error.response?.status === 401 && !isCredentialAttempt) {
       localStorage.removeItem('continuum_token');
       localStorage.removeItem('continuum_user');
       if (onUnauthorizedCallback) {
@@ -67,9 +331,13 @@ api.interceptors.response.use(
 
 export const authApi = {
   login: (data: { email: string; password: string }) =>
-    api.post<AuthResponse>('/auth/login', data).then((res) => res.data),
+    api
+      .post<AuthResponse>('/auth/login', data, { _coldStartRetry: true, timeout: 35_000 } as RetryableConfig)
+      .then((res) => res.data),
   register: (data: { name: string; email: string; password: string; role?: string }) =>
-    api.post<AuthResponse>('/auth/register', data).then((res) => res.data),
+    api
+      .post<AuthResponse>('/auth/register', data, { _coldStartRetry: true, timeout: 35_000 } as RetryableConfig)
+      .then((res) => res.data),
   getCurrentUser: () =>
     api.get<User>('/auth/me').then((res) => res.data),
   logout: () =>
