@@ -130,10 +130,10 @@ class Project(Base):
     owner = relationship("User", back_populates="projects")
     memberships = relationship("ProjectMembership", back_populates="project", cascade="all, delete-orphan")
     documents = relationship("Document", back_populates="project", cascade="all, delete-orphan")
+    tasks = relationship("Task", back_populates="project", cascade="all, delete-orphan")
+    evidence_items = relationship("Evidence", back_populates="project", cascade="all, delete-orphan")
     chunks = relationship("DocumentChunk", back_populates="project", cascade="all, delete-orphan")
     knowledge = relationship("ExtractedKnowledge", back_populates="project", cascade="all, delete-orphan")
-    evidence_items = relationship("Evidence", back_populates="project", cascade="all, delete-orphan")
-    tasks = relationship("Task", back_populates="project", cascade="all, delete-orphan")
     decisions = relationship("Decision", back_populates="project", cascade="all, delete-orphan")
     dependencies = relationship("Dependency", back_populates="project", cascade="all, delete-orphan")
     risks = relationship("Risk", back_populates="project", cascade="all, delete-orphan")
@@ -190,8 +190,8 @@ class Document(Base):
 
     project = relationship("Project", back_populates="documents")
     uploader = relationship("User", back_populates="documents")
-    chunks = relationship("DocumentChunk", back_populates="document", cascade="all, delete-orphan")
     evidence_items = relationship("Evidence", back_populates="document", cascade="all, delete-orphan")
+    chunks = relationship("DocumentChunk", back_populates="document", cascade="all, delete-orphan")
 
 class DocumentChunk(Base):
     __tablename__ = "document_chunks"
@@ -225,9 +225,9 @@ class Evidence(Base):
     __tablename__ = "evidence"
 
     id = Column(Integer, primary_key=True, index=True)
-    knowledge_id = Column(Integer, ForeignKey("extracted_knowledge.id"), nullable=True)
+    knowledge_id = Column(Integer, ForeignKey("extracted_knowledge.id", ondelete="SET NULL"), nullable=True)
     document_id = Column(Integer, ForeignKey("documents.id"), nullable=False, index=True)
-    chunk_id = Column(Integer, ForeignKey("document_chunks.id"), nullable=True)
+    chunk_id = Column(Integer, ForeignKey("document_chunks.id", ondelete="SET NULL"), nullable=True)
     project_id = Column(Integer, ForeignKey("projects.id"), nullable=False, index=True)
     claim_text = Column(Text, nullable=False)
     source_snippet = Column(Text, nullable=False)
@@ -257,7 +257,7 @@ class Task(Base):
     owner = Column(String(100), default="Unassigned", index=True)
     due_date = Column(String(50), nullable=True)
     source_reference = Column(String(255), nullable=True)
-    evidence_id = Column(Integer, ForeignKey("evidence.id"), nullable=True)
+    evidence_id = Column(Integer, ForeignKey("evidence.id", ondelete="SET NULL"), nullable=True)
     is_recommendation = Column(Boolean, default=False)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 

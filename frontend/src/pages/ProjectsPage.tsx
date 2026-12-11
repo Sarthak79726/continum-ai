@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import { projectApi } from '../services/api';
 import { useProject } from '../context/ProjectContext';
-import { queryKeys, invalidateProjectScope } from '../lib/queryClient';
+import { queryKeys, invalidateProjectScope, removeProjectFromCache } from '../lib/queryClient';
 import { Project } from '../types';
 import { Badge } from '../components/common/Badge';
 import { Modal } from '../components/common/Modal';
@@ -28,7 +28,7 @@ import { SkeletonCardGrid } from '../components/common/Skeleton';
 export const ProjectsPage: React.FC = () => {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { refreshProjects, setSelectedProjectId } = useProject();
+  const { refreshProjects, setSelectedProjectId, selectedProjectId } = useProject();
 
   const [search, setSearch] = useState(() => searchParams.get('q') || '');
   const [statusFilter, setStatusFilter] = useState('all');
@@ -47,6 +47,7 @@ export const ProjectsPage: React.FC = () => {
 
   const [deleteTarget, setDeleteTarget] = useState<Project | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [pageNotice, setPageNotice] = useState<string | null>(null);
   const [pageError, setPageError] = useState<string | null>(null);
 
@@ -127,17 +128,26 @@ export const ProjectsPage: React.FC = () => {
   };
 
   const handleConfirmDelete = async () => {
-    if (!deleteTarget) return;
+    if (!deleteTarget || deleting) return;
+    const targetId = deleteTarget.id;
+    const targetName = deleteTarget.name;
+    const wasSelected = selectedProjectId === targetId;
     try {
       setDeleting(true);
+      setDeleteError(null);
       setPageError(null);
-      await projectApi.delete(deleteTarget.id);
+      await projectApi.delete(targetId);
       setDeleteTarget(null);
-      await refreshProjects();
-      invalidateProjectScope(deleteTarget.id);
-      setPageNotice(`Deleted project '${deleteTarget.name}'.`);
+      removeProjectFromCache(targetId);
+      const updated = await refreshProjects();
+      if (wasSelected) {
+        setSelectedProjectId(updated[0]?.id ?? null);
+      }
+      setPageNotice(`Deleted project '${targetName}'.`);
     } catch (err: any) {
-      setPageError(err?.response?.data?.detail || 'Failed to delete project.');
+      const msg = err?.response?.data?.detail || 'Failed to delete project. Please retry.';
+      setDeleteError(msg);
+      setPageError(msg);
     } finally {
       setDeleting(false);
     }
@@ -366,11 +376,13 @@ export const ProjectsPage: React.FC = () => {
                   </button>
                   <button
                     type="button"
+                    disabled={deleting}
                     onClick={(e) => {
                       e.stopPropagation();
+                      setDeleteError(null);
                       setDeleteTarget(p);
                     }}
-                    className="p-1.5 text-slate-500 hover:text-rose-700 rounded hover:bg-slate-100"
+                    className="p-1.5 text-slate-500 hover:text-rose-700 rounded hover:bg-slate-100 disabled:opacity-50"
                     title="Delete project"
                     aria-label="Delete project"
                   >
@@ -505,11 +517,21 @@ export const ProjectsPage: React.FC = () => {
 
       <Modal
         isOpen={!!deleteTarget}
-        onClose={() => !deleting && setDeleteTarget(null)}
+        onClose={() => {
+          if (!deleting) {
+            setDeleteTarget(null);
+            setDeleteError(null);
+          }
+        }}
         title="Confirm Project Deletion"
         maxWidth="sm"
       >
         <div className="space-y-4">
+          {deleteError && (
+            <div role="alert" className="p-2.5 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-800">
+              {deleteError}
+            </div>
+          )}
           <p className="text-xs text-slate-700 leading-relaxed">
             Delete <strong>{deleteTarget?.name}</strong> and permanently remove its documents, vector index, tasks, and handover packages?
           </p>
@@ -517,8 +539,11 @@ export const ProjectsPage: React.FC = () => {
             <button
               type="button"
               disabled={deleting}
-              onClick={() => setDeleteTarget(null)}
-              className="px-3.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg"
+              onClick={() => {
+                setDeleteTarget(null);
+                setDeleteError(null);
+              }}
+              className="px-3.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg disabled:opacity-50"
             >
               Cancel
             </button>

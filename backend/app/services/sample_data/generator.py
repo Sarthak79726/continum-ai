@@ -321,24 +321,23 @@ def load_sample_dataset(db: Session, user: User) -> Project:
 
 def purge_sample_dataset(db: Session, user: User) -> bool:
     """
-    Removes demo projects and their associated vector collections safely.
+    Removes only synthetic demo projects (is_demo=True) owned by the caller using
+    transactional FK-ordered deletion, leaving all real projects untouched.
     """
-    from app.models.all_models import EmployeeHandover, AuditLog
+    from app.services.project_deletion_service import delete_projects_transactional
 
     demo_projects = db.query(Project).filter(
         Project.owner_id == user.id,
-        Project.is_demo == True
+        Project.is_demo == True,
     ).all()
 
-    for p in demo_projects:
-        vector_store.delete_project_collection(p.id)
-        db.query(AuditLog).filter(AuditLog.project_id == p.id).delete()
-        db.query(EmployeeHandover).filter(EmployeeHandover.project_id == p.id).delete()
-        db.query(EmployeeProfile).filter(EmployeeProfile.project_id == p.id).update(
-            {"assigned_successor_id": None}
-        )
-        db.delete(p)
+    if not demo_projects:
+        return True
 
-    db.commit()
+    delete_projects_transactional(
+        db,
+        demo_projects,
+        actor_user=user,
+    )
     return True
 

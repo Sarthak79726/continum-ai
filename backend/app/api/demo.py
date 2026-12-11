@@ -48,7 +48,11 @@ def purge_demo(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Incoming members cannot load or purge demonstration datasets."
         )
-    purge_sample_dataset(db, current_user)
+    from app.services.project_deletion_service import ProjectDeletionError
+    try:
+        purge_sample_dataset(db, current_user)
+    except ProjectDeletionError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
     db.add(AuditLog(user_id=current_user.id, action="DEMO_DATASET_PURGED", details=f"Purged demo datasets owned by {current_user.email}."))
     db.commit()
     return {

@@ -21,9 +21,10 @@ import {
   X,
   ChevronLeft,
   ChevronRight,
+  Loader2,
 } from 'lucide-react';
 import { demoApi, analyticsApi, employeeApi, documentApi, sourceApi, conflictApi, evidenceApi, handoverApi, reviewApi, taskApi } from '../../services/api';
-import { queryClient, queryKeys, invalidateProjectScope, prefetchRouteModule } from '../../lib/queryClient';
+import { queryClient, queryKeys, invalidateProjectScope, removeProjectFromCache, prefetchRouteModule } from '../../lib/queryClient';
 import { useAuth } from '../../context/AuthContext';
 import { useProject } from '../../context/ProjectContext';
 import { BrandLogo } from '../common/BrandLogo';
@@ -38,7 +39,7 @@ interface SidebarProps {
 export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, collapsed = false, onToggleCollapse, onClose }) => {
   const navigate = useNavigate();
   const { user, isAuthenticated } = useAuth();
-  const { selectedProjectId, selectedProject, refreshProjects, setSelectedProjectId } = useProject();
+  const { projects, selectedProjectId, selectedProject, refreshProjects, setSelectedProjectId } = useProject();
   const [loadingDemo, setLoadingDemo] = useState(false);
   const [purgingDemo, setPurgingDemo] = useState(false);
   const [demoNotice, setDemoNotice] = useState<{ text: string; isError?: boolean } | null>(null);
@@ -89,6 +90,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, collapsed = false,
   ];
 
   const handleLoadDemo = async () => {
+    if (loadingDemo || purgingDemo) return;
     try {
       setLoadingDemo(true);
       setDemoNotice(null);
@@ -111,16 +113,24 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, collapsed = false,
   };
 
   const handlePurgeDemo = async () => {
-    if (purgingDemo) return;
+    if (purgingDemo || loadingDemo) return;
     if (!window.confirm('Remove synthetic demonstration project from your workspace?')) return;
     try {
       setPurgingDemo(true);
       setDemoNotice(null);
+      const demoIds = projects.filter((p) => p.is_demo).map((p) => p.id);
       const wasDemoActive = Boolean(selectedProject?.is_demo);
       await demoApi.purgeDemo();
+      for (const did of demoIds) {
+        removeProjectFromCache(queryClient, did);
+      }
+      if (selectedProjectId && !demoIds.includes(selectedProjectId)) {
+        invalidateProjectScope(selectedProjectId);
+      } else {
+        invalidateProjectScope(null);
+      }
       const updated = await refreshProjects();
-      invalidateProjectScope(selectedProjectId);
-      if (wasDemoActive) {
+      if (wasDemoActive || (selectedProjectId && demoIds.includes(selectedProjectId))) {
         setSelectedProjectId(updated[0]?.id ?? null);
       }
       setDemoNotice({ text: 'Demo removed' });
@@ -338,11 +348,11 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, collapsed = false,
                   type="button"
                   onClick={handlePurgeDemo}
                   disabled={loadingDemo || purgingDemo}
-                  title="Purge Demo Data"
+                  title={purgingDemo ? 'Removing Demo Data...' : 'Purge Demo Data'}
                   aria-label="Purge Demo Data"
                   className="p-1 text-slate-400 hover:text-rose-400 rounded hover:bg-slate-700/50 transition-colors disabled:opacity-50"
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
+                  {purgingDemo ? <Loader2 className="w-3.5 h-3.5 animate-spin text-rose-400" /> : <Trash2 className="w-3.5 h-3.5" />}
                 </button>
               </div>
             </div>

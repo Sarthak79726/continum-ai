@@ -4,7 +4,7 @@ import { render, screen, waitFor, within, fireEvent } from '@testing-library/rea
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { QueryClientProvider } from '@tanstack/react-query';
-import { queryClient } from '../lib/queryClient';
+import { queryClient, queryKeys } from '../lib/queryClient';
 import { AuthContext } from '../context/AuthContext';
 import { ProjectContext, ProjectProvider } from '../context/ProjectContext';
 import { Layout } from '../components/layout/Layout';
@@ -15,6 +15,7 @@ import { AskProjectAIPage } from '../pages/AskProjectAIPage';
 import { EmployeePassportPage } from '../pages/EmployeePassportPage';
 import { SettingsPage } from '../pages/SettingsPage';
 import { LoginPage } from '../pages/LoginPage';
+import { Sidebar } from '../components/layout/Sidebar';
 import * as apiModule from '../services/api';
 
 const mockUser = {
@@ -684,5 +685,130 @@ describe('Continuum AI Platform Upgrade Integration Tests', () => {
     await waitFor(() => expect(loginErrSpy).toHaveBeenCalled());
     await waitFor(() => expect(screen.getByText(/Invalid Credentials/i)).toBeInTheDocument());
     expect(screen.getByText(/Backend API Connected|Backend Connected/i)).toBeInTheDocument();
+  });
+
+  it('deletes demo project with confirmation, loading lock, cache cleanup, project fallback, and supports reloading demo', async () => {
+    const user = userEvent.setup();
+    const demoProj = { ...mockProject, id: 2, name: 'Smart Campus Management System (DEMO)', is_demo: true };
+    const realProj = { ...mockProject, id: 4, name: 'Smart-Review-Analyzer', is_demo: false };
+
+    queryClient.setQueryData(queryKeys.projects, [demoProj, realProj]);
+    queryClient.setQueryData(['employees', 2], [{ id: 11, name: 'Rahul' }]);
+    queryClient.setQueryData(['passport', 11], { employee: { id: 11 } });
+
+    const setSelSpy = vi.fn();
+    const refreshSpy = vi.fn().mockResolvedValue([realProj]);
+    const deferred: { resolve: (() => void) | null } = { resolve: null };
+    const delSpy = vi.spyOn(apiModule.projectApi, 'delete').mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          deferred.resolve = resolve;
+        })
+    );
+    vi.spyOn(apiModule.projectApi, 'list').mockResolvedValue([demoProj, realProj]);
+
+    const { unmount } = render(
+      <QueryClientProvider client={queryClient}>
+        <AuthContext.Provider
+          value={{
+            user: mockUser,
+            token: 'fake-jwt',
+            isAuthenticated: true,
+            isLoading: false,
+            login: vi.fn(),
+            register: vi.fn(),
+            loginDemo: vi.fn(),
+            logout: vi.fn(),
+          }}
+        >
+          <ProjectContext.Provider
+            value={{
+              projects: [demoProj, realProj],
+              selectedProjectId: 2,
+              selectedProject: demoProj,
+              setSelectedProjectId: setSelSpy,
+              loadingProjects: false,
+              projectsError: null,
+              refreshProjects: refreshSpy,
+            }}
+          >
+            <MemoryRouter initialEntries={['/projects']}>
+              <ProjectsPage />
+            </MemoryRouter>
+          </ProjectContext.Provider>
+        </AuthContext.Provider>
+      </QueryClientProvider>
+    );
+
+    const deleteButtons = screen.getAllByRole('button', { name: /Delete project/i });
+    await user.click(deleteButtons[0]);
+    expect(screen.getByText(/Confirm Project Deletion/i)).toBeInTheDocument();
+
+    const confirmBtn = screen.getByRole('button', { name: /Delete Permanently/i });
+    await user.click(confirmBtn);
+    await waitFor(() => expect(confirmBtn).toBeDisabled());
+    expect(screen.getByRole('button', { name: /Deleting\.\.\./i })).toBeDisabled();
+    expect(delSpy).toHaveBeenCalledTimes(1);
+    expect(delSpy).toHaveBeenCalledWith(2);
+
+    deferred.resolve?.();
+    await waitFor(() => expect(screen.getByText(/Deleted project 'Smart Campus Management System \(DEMO\)'/i)).toBeInTheDocument());
+    expect(queryClient.getQueryData(['employees', 2])).toBeUndefined();
+    expect(queryClient.getQueryData(['passport', 11])).toBeUndefined();
+    expect(setSelSpy).toHaveBeenCalledWith(4);
+    unmount();
+
+    // Sidebar Sample Sandbox Purge Demo -> clears cache, updates fallback selection, and allows reload
+    vi.stubGlobal('confirm', vi.fn().mockReturnValue(true));
+    const purgeSpy = vi.spyOn(apiModule.demoApi, 'purgeDemo').mockResolvedValue({ status: 'success', message: 'Removed' });
+    const loadSpy = vi.spyOn(apiModule.demoApi, 'loadDemo').mockResolvedValue({
+      status: 'success',
+      message: 'Loaded',
+      project_id: 99,
+      project_name: 'Smart Campus Management System (DEMO)',
+    });
+
+    const setSelSidebarSpy = vi.fn();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AuthContext.Provider
+          value={{
+            user: mockUser,
+            token: 'fake-jwt',
+            isAuthenticated: true,
+            isLoading: false,
+            login: vi.fn(),
+            register: vi.fn(),
+            loginDemo: vi.fn(),
+            logout: vi.fn(),
+          }}
+        >
+          <ProjectContext.Provider
+            value={{
+              projects: [demoProj, realProj],
+              selectedProjectId: 2,
+              selectedProject: demoProj,
+              setSelectedProjectId: setSelSidebarSpy,
+              loadingProjects: false,
+              projectsError: null,
+              refreshProjects: vi.fn().mockResolvedValue([realProj]),
+            }}
+          >
+            <MemoryRouter initialEntries={['/projects']}>
+              <Sidebar mobileOpen={false} onClose={vi.fn()} />
+            </MemoryRouter>
+          </ProjectContext.Provider>
+        </AuthContext.Provider>
+      </QueryClientProvider>
+    );
+
+    await user.click(screen.getByRole('button', { name: /Purge Demo Data/i }));
+    await waitFor(() => expect(purgeSpy).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(setSelSidebarSpy).toHaveBeenCalledWith(4));
+    expect(screen.getByText(/Demo removed/i)).toBeInTheDocument();
+
+    // Can reload demo again right after deletion
+    await user.click(screen.getByRole('button', { name: /Load Demo/i }));
+    await waitFor(() => expect(loadSpy).toHaveBeenCalledTimes(1));
   });
 });

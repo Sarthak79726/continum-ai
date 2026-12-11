@@ -29,7 +29,7 @@ import {
   evidenceApi,
   jobApi,
 } from '../services/api';
-import { queryKeys, invalidateProjectScope } from '../lib/queryClient';
+import { queryKeys, invalidateProjectScope, removeProjectFromCache } from '../lib/queryClient';
 import { useProject } from '../context/ProjectContext';
 import {
   Project,
@@ -51,7 +51,7 @@ export const ProjectDetailPage: React.FC = () => {
   const projectId = Number(id);
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { setSelectedProjectId } = useProject();
+  const { selectedProjectId, setSelectedProjectId, refreshProjects } = useProject();
 
   const [activeTab, setActiveTab] = useState<
     'overview' | 'documents' | 'tasks' | 'decisions' | 'dependencies' | 'risks' | 'graph' | 'handovers'
@@ -379,7 +379,13 @@ export const ProjectDetailPage: React.FC = () => {
   const deleteProjectMutation = useMutation({
     mutationFn: () => projectApi.delete(projectId),
     onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: queryKeys.projects });
+      const wasSelected = selectedProjectId === projectId;
+      removeProjectFromCache(queryClient, projectId);
+      const updated = await refreshProjects();
+      if (wasSelected) {
+        setSelectedProjectId(updated[0]?.id ?? null);
+      }
+      setShowDeleteProjectModal(false);
       navigate('/projects');
     },
   });
@@ -1320,26 +1326,36 @@ export const ProjectDetailPage: React.FC = () => {
       {/* Delete Project Confirmation Modal */}
       <Modal
         isOpen={showDeleteProjectModal}
-        onClose={() => setShowDeleteProjectModal(false)}
+        onClose={() => !deleteProjectMutation.isPending && setShowDeleteProjectModal(false)}
         title="Confirm Project Deletion"
       >
         <div className="space-y-4">
+          {deleteProjectMutation.isError && (
+            <div role="alert" className="p-2.5 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-800">
+              {(deleteProjectMutation.error as any)?.response?.data?.detail || 'Failed to delete project. Please retry.'}
+            </div>
+          )}
           <p className="text-xs text-slate-700">
             Permanently delete <strong>{project.name}</strong> and all documents, passports, handovers, and knowledge graph nodes? This action cannot be undone.
           </p>
           <div className="flex justify-end gap-2">
             <button
               type="button"
+              disabled={deleteProjectMutation.isPending}
               onClick={() => setShowDeleteProjectModal(false)}
-              className="px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-100 rounded-lg"
+              className="px-3.5 py-1.5 text-xs text-slate-600 hover:bg-slate-100 rounded-lg disabled:opacity-50"
             >
               Cancel
             </button>
             <button
               type="button"
               disabled={deleteProjectMutation.isPending}
-              onClick={() => deleteProjectMutation.mutate()}
-              className="px-4 py-1.5 bg-rose-700 hover:bg-rose-800 text-white text-xs font-semibold rounded-lg"
+              onClick={() => {
+                if (!deleteProjectMutation.isPending) {
+                  deleteProjectMutation.mutate();
+                }
+              }}
+              className="px-4 py-1.5 bg-rose-700 hover:bg-rose-800 text-white text-xs font-semibold rounded-lg disabled:opacity-50"
             >
               {deleteProjectMutation.isPending ? 'Deleting...' : 'Delete Permanently'}
             </button>

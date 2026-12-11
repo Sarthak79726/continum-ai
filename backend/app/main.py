@@ -13,7 +13,7 @@ from sqlalchemy import text
 from app.core.config import settings
 from app.database.session import engine, Base, SessionLocal
 from app.core.security import get_password_hash
-from app.models.all_models import User, UserRole, Project
+from app.models.all_models import AuditLog, User, UserRole, Project
 from app.services.vector_store.chroma_service import vector_store
 
 # Import API Routers
@@ -96,6 +96,23 @@ def _run_background_demo_seed() -> None:
         if db.query(Project).count() > 0:
             _startup_state["background_seed"] = "skipped_existing_data"
             logger.info("[Background Seed] Existing projects found; preserving database state.")
+            return
+
+        last_demo_load = (
+            db.query(AuditLog)
+            .filter(AuditLog.action == "DEMO_DATASET_LOADED")
+            .order_by(AuditLog.id.desc())
+            .first()
+        )
+        last_demo_purge = (
+            db.query(AuditLog)
+            .filter(AuditLog.action.in_(["DEMO_DATASET_PURGED", "DEMO_PROJECT_DELETED"]))
+            .order_by(AuditLog.id.desc())
+            .first()
+        )
+        if last_demo_purge and (not last_demo_load or last_demo_purge.id > last_demo_load.id):
+            _startup_state["background_seed"] = "skipped_previously_deleted"
+            logger.info("[Background Seed] Demo dataset was explicitly deleted/purged; auto-reseed suppressed.")
             return
 
         admin_user = db.query(User).filter(User.email == "demo@continuum.ai").first()

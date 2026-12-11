@@ -14,6 +14,7 @@ from app.models.all_models import (
     EmployeeProfile, EmployeeHandover, SourceConnection, APIEndpointRecord, Evidence, KnowledgeGraphNode
 )
 from app.schemas.all_schemas import ProjectCreate, ProjectUpdate, ProjectResponse
+from app.services.project_deletion_service import delete_project_transactional, ProjectDeletionError
 from app.services.vector_store.chroma_service import vector_store
 
 router = APIRouter(prefix="/projects", tags=["Projects"])
@@ -378,31 +379,10 @@ def delete_project(
         allowed_roles=[UserRole.ADMIN.value, UserRole.PROJECT_MANAGER.value]
     )
 
-    # Clean up ChromaDB collection and project upload folder
-    vector_store.delete_project_collection(project.id)
-    upload_root = os.path.abspath(settings.UPLOAD_DIRECTORY)
-    proj_upload_dir = os.path.abspath(os.path.join(upload_root, f"project_{project.id}"))
-    if os.path.commonpath([upload_root, proj_upload_dir]) == upload_root and os.path.isdir(proj_upload_dir):
-        shutil.rmtree(proj_upload_dir, ignore_errors=True)
-
-    # Clean up audit logs and directional handover pointers before cascade project delete
-    db.query(AuditLog).filter(AuditLog.project_id == project.id).delete()
-    db.query(EmployeeHandover).filter(EmployeeHandover.project_id == project.id).delete()
-    db.query(EmployeeProfile).filter(EmployeeProfile.project_id == project.id).update(
-        {"assigned_successor_id": None}
-    )
-
-    proj_name = project.name
-    db.delete(project)
-    db.add(
-        AuditLog(
-            user_id=current_user.id,
-            project_id=None,
-            action="PROJECT_DELETED",
-            details=f"Deleted project '{proj_name}' (id={project_id}).",
-        )
-    )
-    db.commit()
+    try:
+        delete_project_transactional(db, project, actor_user=current_user)
+    except ProjectDeletionError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
     return None
 
 @router.get("/{project_id}/audit-logs")

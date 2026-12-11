@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from app.core.config import settings
 from app.database.session import Base, engine, SessionLocal
 from app.core.security import get_password_hash
-from app.models.all_models import User, UserRole, Project
+from app.models.all_models import AuditLog, User, UserRole, Project
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("continuum.bootstrap")
@@ -41,10 +41,15 @@ def run_bootstrap(seed_sample_project: bool = True):
     try:
         admin_user = ensure_demo_admin_user(db)
         if seed_sample_project and db.query(Project).count() == 0:
-            from app.services.sample_data.generator import load_sample_dataset
-            logger.info("Seeding baseline Smart Campus demonstration project...")
-            load_sample_dataset(db, admin_user)
-            logger.info("Baseline demonstration project seeded successfully.")
+            last_load = db.query(AuditLog).filter(AuditLog.action == "DEMO_DATASET_LOADED").order_by(AuditLog.id.desc()).first()
+            last_purge = db.query(AuditLog).filter(AuditLog.action.in_(["DEMO_DATASET_PURGED", "DEMO_PROJECT_DELETED"])).order_by(AuditLog.id.desc()).first()
+            if last_purge and (not last_load or last_purge.id > last_load.id):
+                logger.info("Demo dataset was previously deleted/purged; skipping baseline seed.")
+            else:
+                from app.services.sample_data.generator import load_sample_dataset
+                logger.info("Seeding baseline Smart Campus demonstration project...")
+                load_sample_dataset(db, admin_user)
+                logger.info("Baseline demonstration project seeded successfully.")
         else:
             logger.info("Database already contains project records; skipping demo seed.")
     finally:
