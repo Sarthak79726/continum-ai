@@ -549,6 +549,221 @@ def _parse_sqlalchemy_column_call(col_name: str, call: ast.Call, type_hint: str)
     }, fks, has_index
 
 
+def _extract_go_signals(file_path: str, content: str) -> Dict[str, Any]:
+    """Static regex extraction for Go source files (no code execution)."""
+    out: Dict[str, Any] = {
+        "functions": [],
+        "routes": [],
+        "env_vars": [],
+        "todos": [],
+        "db_engines": [],
+        "imports": [],
+        "test_symbols": [],
+        "test_count": 0,
+    }
+    is_test = _is_test_file(file_path) or file_path.lower().endswith("_test.go")
+
+    for lineno, line in enumerate(content.splitlines(), start=1):
+        m = _TODO_RE.search(line)
+        if m:
+            out["todos"].append({
+                "file_path": file_path,
+                "line_number": lineno,
+                "tag": m.group(1).upper(),
+                "text": (m.group(2) or "").strip() or line.strip(),
+            })
+
+    for m in re.finditer(r'^\s*func\s+(?:\([^)]+\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\(', content, re.MULTILINE):
+        fn_name = m.group(1)
+        line_no = content[: m.start()].count("\n") + 1
+        out["functions"].append({
+            "name": fn_name,
+            "file_path": file_path,
+            "line_number": line_no,
+            "is_async": False,
+            "is_stub": False,
+            "params": [],
+        })
+        if is_test and fn_name.startswith("Test"):
+            out["test_count"] += 1
+            out["test_symbols"].append(fn_name)
+
+    for m in re.finditer(r'\.\s*(GET|POST|PUT|DELETE|PATCH|HandleFunc|Handle)\s*\(\s*"([^"]+)"(?:\s*,\s*([A-Za-z0-9_.]+))?', content):
+        raw_method = m.group(1).upper()
+        method = "ANY" if raw_method in ("HANDLEFUNC", "HANDLE") else raw_method
+        line_no = content[: m.start()].count("\n") + 1
+        line_text = content.splitlines()[line_no - 1] if line_no <= len(content.splitlines()) else ""
+        if method == "ANY":
+            mm = re.search(r'\.Methods\(\s*"(GET|POST|PUT|DELETE|PATCH)"', line_text, re.I)
+            if mm:
+                method = mm.group(1).upper()
+        handler = m.group(3) or "httpHandler"
+        out["routes"].append({
+            "method": method,
+            "raw_path": m.group(2),
+            "path": m.group(2),
+            "router_object": "go_router",
+            "handler": handler,
+            "file_path": file_path,
+            "line_number": line_no,
+            "request_params": {},
+            "request_body": {},
+            "response_structure": {},
+            "auth_required": any(k in line_text.lower() for k in _AUTH_KEYWORDS),
+            "dependencies": [],
+            "implementation_status": "COMPLETED",
+            "description": f"Go HTTP handler `{handler}` defined in {file_path}:{line_no}",
+        })
+
+    for m in re.finditer(r'os\.(?:Getenv|LookupEnv)\(\s*"([A-Za-z_][A-Za-z0-9_]*)"\s*\)', content):
+        key = m.group(1)
+        if key not in out["env_vars"]:
+            out["env_vars"].append(key)
+
+    for imp in re.findall(r'"([A-Za-z0-9_./-]+)"', content):
+        if "/" in imp or imp in ("os", "net/http", "database/sql"):
+            out["imports"].append(imp)
+
+    low = content.lower()
+    if "database/sql" in low or "lib/pq" in low or "pgx" in low:
+        out["db_engines"].append("PostgreSQL / Go database/sql")
+    if "gorm.io/gorm" in low:
+        out["db_engines"].append("GORM / Relational SQL")
+    if "go-redis" in low:
+        out["db_engines"].append("Redis")
+    if "mongo-driver" in low:
+        out["db_engines"].append("MongoDB")
+    return out
+
+
+def _extract_java_signals(file_path: str, content: str) -> Dict[str, Any]:
+    """Static regex extraction for Java / Spring Boot / JAX-RS files (no code execution)."""
+    out: Dict[str, Any] = {
+        "classes": [],
+        "functions": [],
+        "routes": [],
+        "models": [],
+        "env_vars": [],
+        "todos": [],
+        "db_engines": [],
+        "imports": [],
+        "test_symbols": [],
+        "test_count": 0,
+    }
+    lines = content.splitlines()
+    for lineno, line in enumerate(lines, start=1):
+        m = _TODO_RE.search(line)
+        if m:
+            out["todos"].append({
+                "file_path": file_path,
+                "line_number": lineno,
+                "tag": m.group(1).upper(),
+                "text": (m.group(2) or "").strip() or line.strip(),
+            })
+
+    for imp in re.findall(r'^\s*import\s+([A-Za-z0-9_.*]+)\s*;', content, re.MULTILINE):
+        out["imports"].append(imp)
+
+    class_prefix = ""
+    cls_req_m = re.search(
+        r'@RequestMapping\s*\(\s*(?:value\s*=\s*|path\s*=\s*)?["\']([^"\']+)["\'][^)]*\)\s*(?:public\s+)?class\b',
+        content,
+        re.MULTILINE,
+    )
+    if cls_req_m:
+        class_prefix = cls_req_m.group(1)
+
+    for m in re.finditer(r'(?:public|protected|private)?\s*(?:abstract|final)?\s*(class|interface|record|enum)\s+([A-Za-z_][A-Za-z0-9_]*)', content):
+        line_no = content[: m.start()].count("\n") + 1
+        cls_name = m.group(2)
+        out["classes"].append({
+            "name": cls_name,
+            "file_path": file_path,
+            "line_number": line_no,
+            "bases": [],
+            "methods": [],
+            "docstring": f"Java {m.group(1)} {cls_name}",
+        })
+
+    # Spring @GetMapping / @PostMapping / etc.
+    spring_re = re.compile(
+        r'@(GetMapping|PostMapping|PutMapping|DeleteMapping|PatchMapping|RequestMapping)\s*(?:\(\s*(?:value\s*=\s*|path\s*=\s*)?["\']([^"\']*)["\'][^)]*\))?\s*(?:\n\s*@\w+[^\n]*)*\s*\n\s*(?:public|protected|private)?\s*[A-Za-z0-9_<>\[\],\s]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(',
+        re.MULTILINE,
+    )
+    ann_to_method = {
+        "GetMapping": "GET",
+        "PostMapping": "POST",
+        "PutMapping": "PUT",
+        "DeleteMapping": "DELETE",
+        "PatchMapping": "PATCH",
+        "RequestMapping": "GET",
+    }
+    for m in spring_re.finditer(content):
+        ann = m.group(1)
+        sub_path = m.group(2) or "/"
+        handler = m.group(3)
+        line_no = content[: m.start()].count("\n") + 1
+        # Avoid duplicating class-level @RequestMapping matched earlier
+        if ann == "RequestMapping" and sub_path == class_prefix and handler == "class":
+            continue
+        full_path = _join_route_prefix(class_prefix, sub_path)
+        out["routes"].append({
+            "method": ann_to_method.get(ann, "GET"),
+            "raw_path": sub_path,
+            "path": full_path,
+            "router_object": "spring_controller",
+            "handler": handler,
+            "file_path": file_path,
+            "line_number": line_no,
+            "request_params": {},
+            "request_body": {},
+            "response_structure": {},
+            "auth_required": any(k in content.lower() for k in ("@preauthorize", "@secured", "spring.security", "securitycontext")),
+            "dependencies": [],
+            "implementation_status": "COMPLETED",
+            "description": f"Spring endpoint `{handler}` defined in {file_path}:{line_no}",
+        })
+
+    # JPA @Entity / @Table detection
+    if "@Entity" in content:
+        tbl_m = re.search(r'@Table\s*\(\s*name\s*=\s*["\']([^"\']+)["\']', content)
+        cls_m = re.search(r'class\s+([A-Za-z_][A-Za-z0-9_]*)', content)
+        if cls_m:
+            model_name = cls_m.group(1)
+            table_name = tbl_m.group(1) if tbl_m else model_name.lower() + "s"
+            out["models"].append({
+                "model_name": model_name,
+                "table_name": table_name,
+                "file_path": file_path,
+                "line_number": content[: cls_m.start()].count("\n") + 1,
+                "description": f"JPA @Entity `{model_name}` mapped to table `{table_name}` in {file_path}",
+                "columns": [],
+                "foreign_keys": [],
+                "relationships": [],
+                "indexes": [],
+            })
+            out["db_engines"].append("JPA / Hibernate Relational SQL")
+
+    for m in re.finditer(r'System\.getenv\(\s*"([A-Za-z_][A-Za-z0-9_]*)"\s*\)', content):
+        key = m.group(1)
+        if key not in out["env_vars"]:
+            out["env_vars"].append(key)
+
+    if "@Test" in content:
+        out["test_count"] += content.count("@Test")
+        for m in re.finditer(r'@Test[^\n]*\n\s*(?:public\s+)?void\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(', content):
+            out["test_symbols"].append(m.group(1))
+
+    low = content.lower()
+    if "jdbc" in low or "spring.datasource" in low:
+        out["db_engines"].append("JDBC / Relational SQL")
+    if "mongorepository" in low or "mongodb" in low:
+        out["db_engines"].append("MongoDB")
+    if "redis" in low:
+        out["db_engines"].append("Redis")
+    return out
+
+
 def _extract_js_ts_signals(file_path: str, content: str) -> Dict[str, Any]:
     out: Dict[str, Any] = {
         "functions": [],
@@ -685,20 +900,46 @@ def _extract_sql_schemas(file_path: str, content: str) -> List[Dict[str, Any]]:
 
 def _parse_dependencies_from_manifests(files_by_path: Dict[str, str]) -> Dict[str, Any]:
     python_deps: List[Dict[str, str]] = []
+    seen_py: Set[str] = set()
     js_deps: Dict[str, str] = {}
+    go_deps: List[Dict[str, str]] = []
+    java_deps: List[Dict[str, str]] = []
     env_example_keys: List[str] = []
+    manifest_files: List[str] = []
 
     for path, content in files_by_path.items():
         base = path.rsplit("/", 1)[-1].lower()
         if base == "requirements.txt":
+            manifest_files.append(path)
             for raw in content.splitlines():
                 line = raw.strip()
-                if not line or line.startswith("#"):
+                if not line or line.startswith("#") or line.startswith("-"):
                     continue
                 m = re.match(r"^([A-Za-z0-9_.-]+)(.*)$", line)
                 if m:
-                    python_deps.append({"name": m.group(1), "spec": (m.group(2) or "").strip(), "file": path})
+                    pkg_name = m.group(1)
+                    seen_py.add(pkg_name.lower())
+                    python_deps.append({"name": pkg_name, "spec": (m.group(2) or "").strip(), "file": path})
+        elif base == "pyproject.toml":
+            manifest_files.append(path)
+            in_deps = False
+            for raw in content.splitlines():
+                line = raw.strip()
+                if re.match(r"^dependencies\s*=\s*\[", line) or line.lower().startswith("[tool.poetry.dependencies]"):
+                    in_deps = True
+                    continue
+                if in_deps and (line.startswith("]") or (line.startswith("[") and "dependencies" not in line.lower())):
+                    in_deps = False
+                    continue
+                if in_deps and line and not line.startswith("#"):
+                    m_dep = re.match(r'^["\']?([A-Za-z0-9_.-]+)', line)
+                    if m_dep:
+                        pkg_name = m_dep.group(1)
+                        if pkg_name.lower() != "python" and pkg_name.lower() not in seen_py:
+                            seen_py.add(pkg_name.lower())
+                            python_deps.append({"name": pkg_name, "spec": line[:60], "file": path})
         elif base == "package.json":
+            manifest_files.append(path)
             try:
                 pkg = json.loads(content)
                 for sec in ("dependencies", "devDependencies"):
@@ -706,7 +947,22 @@ def _parse_dependencies_from_manifests(files_by_path: Dict[str, str]) -> Dict[st
                         js_deps[k] = str(v)
             except Exception:
                 pass
+        elif base == "go.mod":
+            manifest_files.append(path)
+            for m in re.finditer(r'^\s*(?:require\s+)?([A-Za-z0-9_./-]+)\s+(v[0-9][^\s]+)', content, re.MULTILINE):
+                go_deps.append({"name": m.group(1), "version": m.group(2), "file": path})
+        elif base == "pom.xml":
+            manifest_files.append(path)
+            for m in re.finditer(r'<artifactId>\s*([A-Za-z0-9_.-]+)\s*</artifactId>', content):
+                art = m.group(1)
+                if art not in [d["name"] for d in java_deps]:
+                    java_deps.append({"name": art, "file": path})
+        elif base in ("build.gradle", "build.gradle.kts"):
+            manifest_files.append(path)
+            for m in re.finditer(r'(?:implementation|api|compileOnly|testImplementation)\s*\(?\s*["\']([^"\']+)["\']', content):
+                java_deps.append({"name": m.group(1), "file": path})
         elif base in (".env.example", ".env.template", ".env.sample"):
+            manifest_files.append(path)
             for raw in content.splitlines():
                 line = raw.strip()
                 if not line or line.startswith("#") or "=" not in line:
@@ -718,7 +974,10 @@ def _parse_dependencies_from_manifests(files_by_path: Dict[str, str]) -> Dict[st
     return {
         "python_dependencies": python_deps,
         "js_dependencies": js_deps,
+        "go_dependencies": go_deps,
+        "java_dependencies": java_deps,
         "env_example_keys": env_example_keys,
+        "manifest_files": manifest_files,
     }
 
 
@@ -819,7 +1078,594 @@ def _extract_deployment_configs(files_by_path: Dict[str, str], tree_paths: List[
                 "entry_targets": [],
                 "details": f"Automated workflow in {path}",
             })
+        elif base in ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"):
+            svc_names = re.findall(r"^\s{2}([A-Za-z0-9_-]+)\s*:", content or "", re.MULTILINE)
+            ports = re.findall(r'["\']?(\d{2,5}:\d{2,5})["\']?', content or "")
+            deployments.append({
+                "id": f"deploy:{path}",
+                "name": "Docker Compose Stack",
+                "platform": "Docker Compose",
+                "file_path": path,
+                "framework": f"Services: {', '.join(svc_names[:6])}" if svc_names else "Multi-container Stack",
+                "entry_targets": list(dict.fromkeys([f"port:{p}" for p in ports]))[:8],
+                "details": f"Orchestration in {path}" + (f" ({len(svc_names)} services)" if svc_names else ""),
+            })
+        elif base in ("procfile", "fly.toml"):
+            deployments.append({
+                "id": f"deploy:{path}",
+                "name": f"Deployment Config ({base})",
+                "platform": "Fly.io" if base == "fly.toml" else "Heroku / Procfile",
+                "file_path": path,
+                "framework": "App Process Definition",
+                "entry_targets": [],
+                "details": f"Process/platform configuration in {path}",
+            })
     return deployments
+
+
+def _scan_security_and_debt_signals(files_by_path: Dict[str, str]) -> List[Dict[str, Any]]:
+    """Static read-only scan for security & technical debt indicators without recording secret values."""
+    indicators: List[Dict[str, Any]] = []
+    seen: Set[Tuple[str, int, str]] = set()
+    code_exts = (".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".java")
+
+    def _add(kind: str, severity: str, file_path: str, line_no: int, summary: str, guidance: str) -> None:
+        key = (file_path, line_no, kind)
+        if key in seen or len(indicators) >= 40:
+            return
+        seen.add(key)
+        indicators.append({
+            "type": kind,
+            "severity": severity,
+            "file_path": file_path,
+            "line_number": line_no,
+            "summary": summary,
+            "recommended_action": guidance,
+        })
+
+    for path, content in files_by_path.items():
+        if not content:
+            continue
+        norm = path.replace("\\", "/")
+        low_path = norm.lower()
+        if _is_test_file(norm) or not low_path.endswith(code_exts):
+            continue
+        lines = content.splitlines()
+        for lineno, line in enumerate(lines, start=1):
+            stripped = line.strip()
+            if not stripped or stripped.startswith(("#", "//")):
+                continue
+            low_line = stripped.lower()
+            if ("allow_origins" in low_line and '"*"' in low_line) or ("allow_origins" in low_line and "'*'" in low_line):
+                _add(
+                    "permissive_cors",
+                    "medium",
+                    norm,
+                    lineno,
+                    f"Wildcard CORS configuration (`allow_origins=['*']`) detected in `{norm}:{lineno}`.",
+                    "Restrict CORS origins to explicit frontend/production domains via environment configuration.",
+                )
+            elif "shell=true" in low_line:
+                _add(
+                    "unsafe_subprocess_shell",
+                    "high",
+                    norm,
+                    lineno,
+                    f"Subprocess invoked with `shell=True` in `{norm}:{lineno}`.",
+                    "Pass command arguments as an explicit list with `shell=False`.",
+                )
+            elif re.search(r"\b(eval|exec)\s*\(", stripped) and "re.exec" not in low_line and "execute(" not in low_line:
+                _add(
+                    "dynamic_code_execution",
+                    "high",
+                    norm,
+                    lineno,
+                    f"Dynamic code execution call (`eval`/`exec`) detected in `{norm}:{lineno}`.",
+                    "Avoid executing dynamic strings; replace with safe parsing or explicit dispatch.",
+                )
+            elif re.search(r'\.execute\(\s*(f["\']|["\'][^"\']*%\s|["\'][^"\']*\+\s)', stripped):
+                _add(
+                    "dynamic_sql_interpolation",
+                    "high",
+                    norm,
+                    lineno,
+                    f"Potential string interpolation inside SQL `.execute(...)` in `{norm}:{lineno}`.",
+                    "Use parameterized queries / bound SQL parameters.",
+                )
+            elif re.match(
+                r'^(?:[A-Z0-9_]*SECRET[A-Z0-9_]*|[A-Z0-9_]*API_KEY[A-Z0-9_]*|[A-Z0-9_]*PASSWORD[A-Z0-9_]*)\s*=\s*["\'][^"\']{8,}["\']',
+                stripped,
+            ):
+                var_name = stripped.split("=", 1)[0].strip()
+                if "example" not in low_line and "changeme" not in low_line and "placeholder" not in low_line:
+                    _add(
+                        "hardcoded_credential_literal",
+                        "medium",
+                        norm,
+                        lineno,
+                        f"String literal assigned to `{var_name}` in `{norm}:{lineno}` (value redacted).",
+                        f"Load `{var_name}` from server environment variables rather than committing fallback literals.",
+                    )
+    return indicators
+
+
+def _detect_auth_and_communication(
+    files_by_path: Dict[str, str],
+    routes: List[Dict[str, Any]],
+    manifests: Dict[str, Any],
+    module_dependencies: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Identifies authentication mechanisms and inter-component communication patterns from static evidence."""
+    auth_mechanisms: List[Dict[str, Any]] = []
+    seen_auth: Set[str] = set()
+    comm_patterns: List[Dict[str, Any]] = []
+    seen_comm: Set[str] = set()
+
+    py_pkgs = {str(d.get("name") or "").lower() for d in (manifests.get("python_dependencies") or [])}
+    js_pkgs = {str(k).lower() for k in (manifests.get("js_dependencies") or {}).keys()}
+    java_pkgs = {str(d.get("name") or "").lower() for d in (manifests.get("java_dependencies") or [])}
+
+    for path, content in files_by_path.items():
+        if not content:
+            continue
+        norm = path.replace("\\", "/")
+        low = content.lower()
+        if any(tok in low for tok in ("jwt", "jose", "pyjwt", "oauth2passwordbearer", "bearer ")):
+            if "JWT / Bearer Token Authentication" not in seen_auth:
+                seen_auth.add("JWT / Bearer Token Authentication")
+                auth_mechanisms.append({
+                    "mechanism": "JWT / Bearer Token Authentication",
+                    "confidence": "INFERRED",
+                    "file_path": norm,
+                    "evidence": f"Token/JWT constructs detected in `{norm}`.",
+                })
+        if "@preauthorize" in low or "spring-boot-starter-security" in low or any("security" in jp for jp in java_pkgs):
+            if "Spring Security / Role Annotations" not in seen_auth:
+                seen_auth.add("Spring Security / Role Annotations")
+                auth_mechanisms.append({
+                    "mechanism": "Spring Security / Role Annotations",
+                    "confidence": "INFERRED",
+                    "file_path": norm,
+                    "evidence": f"Spring Security directives found in `{norm}`.",
+                })
+        if any(tok in low for tok in ("sessionmiddleware", "express-session", "nextauth", "cookies.get")):
+            if "Session / Cookie Authentication" not in seen_auth:
+                seen_auth.add("Session / Cookie Authentication")
+                auth_mechanisms.append({
+                    "mechanism": "Session / Cookie Authentication",
+                    "confidence": "INFERRED",
+                    "file_path": norm,
+                    "evidence": f"Session or cookie auth middleware referenced in `{norm}`.",
+                })
+        if any(tok in low for tok in ("websocket", "socket.io", "@app.websocket")):
+            if "WebSocket Real-Time Channel" not in seen_comm:
+                seen_comm.add("WebSocket Real-Time Channel")
+                comm_patterns.append({
+                    "pattern": "WebSocket Real-Time Channel",
+                    "file_path": norm,
+                    "evidence": f"WebSocket usage detected in `{norm}`.",
+                })
+        if "celery" in py_pkgs or "backgroundtasks" in low or "asyncthread" in low or "rq" in py_pkgs:
+            if "Background Task Processing" not in seen_comm:
+                seen_comm.add("Background Task Processing")
+                comm_patterns.append({
+                    "pattern": "Background Task Processing",
+                    "file_path": norm,
+                    "evidence": f"Async/background worker pattern detected in `{norm}`.",
+                })
+
+    if routes:
+        comm_patterns.append({
+            "pattern": "HTTP / REST API Endpoints",
+            "file_path": routes[0].get("file_path") or "",
+            "evidence": f"{len(routes)} HTTP endpoint definitions extracted across backend modules.",
+        })
+    if module_dependencies:
+        comm_patterns.append({
+            "pattern": "Internal Module Imports",
+            "file_path": module_dependencies[0].get("source_file") or "",
+            "evidence": f"{len(module_dependencies)} internal source-to-source import relationships traced.",
+        })
+    if js_pkgs & {"axios", "swr", "@tanstack/react-query"} or any(
+        "fetch(" in (c or "") for p, c in files_by_path.items() if p.lower().endswith((".ts", ".tsx", ".js", ".jsx"))
+    ):
+        comm_patterns.append({
+            "pattern": "Frontend-to-Backend HTTP Client",
+            "file_path": next(
+                (p for p in files_by_path if p.lower().endswith((".ts", ".tsx", ".js", ".jsx"))),
+                "package.json",
+            ),
+            "evidence": "Browser client uses HTTP fetch/axios/React Query calls to communicate with backend services.",
+        })
+
+    return {
+        "auth_mechanisms": auth_mechanisms,
+        "communication_patterns": comm_patterns,
+    }
+
+
+def reconstruct_architectural_decisions(
+    files_by_path: Dict[str, str],
+    analysis: Dict[str, Any],
+    tree_paths: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Reconstructs architectural decisions strictly grounded in repository documentation (CONFIRMED)
+    and observed implementation evidence (INFERRED). Never fabricates motivations or DB/API nodes.
+    """
+    decisions: List[Dict[str, Any]] = []
+    seen_titles: Set[str] = set()
+    tree_paths = tree_paths or list(files_by_path.keys())
+
+    def _push(
+        title: str,
+        description: str,
+        reasoning: str,
+        confidence_status: str,
+        category: str,
+        source_reference: str,
+        evidence_files: List[str],
+        evidence_snippet: str,
+    ) -> None:
+        key = title.strip().lower()[:90]
+        if key in seen_titles:
+            return
+        seen_titles.add(key)
+        decisions.append({
+            "title": title[:220],
+            "description": description[:1200],
+            "reasoning": reasoning[:1200],
+            "confidence_status": confidence_status,
+            "category": category,
+            "source_reference": source_reference[:240],
+            "evidence_files": list(dict.fromkeys([f for f in evidence_files if f]))[:8],
+            "evidence_snippet": evidence_snippet[:500],
+        })
+
+    # 1. Explicit documentation / ADR extraction -> CONFIRMED
+    doc_candidates = sorted(
+        p for p in files_by_path.keys()
+        if p.lower().endswith(".md") and (
+            p.lower().endswith(("readme.md", "architecture.md", "design.md", "decisions.md"))
+            or "/adr" in p.lower()
+            or "architecture" in p.lower()
+            or "decision" in p.lower()
+        )
+    )
+    for doc_path in doc_candidates:
+        content = files_by_path.get(doc_path) or ""
+        lines = content.splitlines()
+        for idx, raw_ln in enumerate(lines):
+            ln = raw_ln.strip()
+            if re.match(r"^#{1,3}\s+(architecture|tech\s*stack|design|decision|models|pipeline|overview|deployment|database|api)", ln, re.I):
+                heading = re.sub(r"^#+\s*", "", ln).strip()
+                snippet_lines = [
+                    x.strip() for x in lines[idx + 1: idx + 8]
+                    if x.strip() and not x.strip().startswith("#")
+                ]
+                snippet = " ".join(snippet_lines)[:420]
+                if len(snippet) >= 24:
+                    _push(
+                        title=f"Documented {heading} ({doc_path})",
+                        description=snippet,
+                        reasoning=f"Confirmed directly from repository documentation `{doc_path}` under section `## {heading}`.",
+                        confidence_status="CONFIRMED",
+                        category="documentation",
+                        source_reference=doc_path,
+                        evidence_files=[doc_path],
+                        evidence_snippet=snippet,
+                    )
+
+    # 2. Implementation-inferred architectural decisions -> INFERRED
+    py_deps = analysis.get("python_dependencies") or []
+    js_deps = analysis.get("js_dependencies") or {}
+    go_deps = analysis.get("go_dependencies") or []
+    java_deps = analysis.get("java_dependencies") or []
+    routes = analysis.get("api_endpoints") or []
+    schemas = analysis.get("schema_records") or []
+    db_engines = analysis.get("db_engines") or []
+    ml_models = analysis.get("ml_models") or []
+    datasets = analysis.get("datasets") or []
+    deployments = analysis.get("deployments") or []
+    components = analysis.get("components") or []
+    manifest_files = analysis.get("manifest_files") or []
+    auth_mechs = analysis.get("auth_mechanisms") or []
+    comm_patterns = analysis.get("communication_patterns") or []
+
+    py_names = {str(d.get("name") or "").lower() for d in py_deps}
+    js_names = {str(k).lower() for k in js_deps.keys()}
+    go_names = {str(d.get("name") or "").lower() for d in go_deps}
+    java_names = {str(d.get("name") or "").lower() for d in java_deps}
+
+    backend_fw: List[str] = []
+    for pkg, label in [("fastapi", "FastAPI"), ("flask", "Flask"), ("django", "Django"), ("starlette", "Starlette")]:
+        if pkg in py_names:
+            backend_fw.append(label)
+    for pkg, label in [("express", "Express"), ("fastify", "Fastify"), ("@nestjs/core", "NestJS")]:
+        if pkg in js_names:
+            backend_fw.append(label)
+    if any("gin-gonic/gin" in g for g in go_names):
+        backend_fw.append("Go Gin")
+    elif any("go-chi/chi" in g or "gorilla/mux" in g or "labstack/echo" in g for g in go_names):
+        backend_fw.append("Go HTTP Router")
+    if any("spring-boot" in j for j in java_names):
+        backend_fw.append("Java Spring Boot")
+
+    frontend_fw: List[str] = []
+    for pkg, label in [("react", "React"), ("next", "Next.js"), ("vue", "Vue"), ("svelte", "Svelte"), ("vite", "Vite")]:
+        if pkg in js_names:
+            frontend_fw.append(label)
+
+    route_files = list(dict.fromkeys([r.get("file_path") for r in routes if r.get("file_path")]))
+    if backend_fw or frontend_fw or routes:
+        if frontend_fw and (backend_fw or routes):
+            topo_title = f"Decoupled Frontend ({', '.join(frontend_fw[:3])}) & Backend API ({', '.join(backend_fw[:3]) or 'HTTP Service'})"
+            topo_desc = (
+                f"Repository separates browser UI packages ({', '.join(frontend_fw)}) from server API handlers "
+                f"({len(routes)} extracted endpoints across {len(route_files) or 1} backend files)."
+            )
+        elif backend_fw or routes:
+            topo_title = f"Service-Oriented {', '.join(backend_fw[:3]) or 'Backend'} API Architecture"
+            topo_desc = (
+                f"Application exposes {len(routes)} HTTP endpoint(s) implemented in "
+                f"{', '.join(route_files[:4]) or 'backend modules'} using {', '.join(backend_fw) or 'HTTP routing'}."
+            )
+        else:
+            topo_title = f"Frontend Application Stack ({', '.join(frontend_fw[:3])})"
+            topo_desc = f"Client-side web application configured via manifests ({', '.join(manifest_files[:3]) or 'package.json'})."
+        ev_files = [*route_files[:4], *manifest_files[:3]]
+        _push(
+            title=topo_title,
+            description=topo_desc,
+            reasoning="Inferred from detected package manifests, framework imports, and AST/static route definitions.",
+            confidence_status="INFERRED",
+            category="architecture",
+            source_reference=", ".join(ev_files[:3]) or "repository manifests",
+            evidence_files=ev_files,
+            evidence_snippet=topo_desc,
+        )
+
+    # Database choice OR explicit stateless finding (never fabricate DB tables!)
+    schema_files = list(dict.fromkeys([s.get("file_path") for s in schemas if s.get("file_path")]))
+    db_dep_hits = [
+        d for d in sorted(py_names | js_names | java_names)
+        if any(k in d for k in ("sqlalchemy", "alembic", "psycopg", "sqlite", "pymongo", "prisma", "typeorm", "sequelize", "mongoose", "hibernate", "jdbc"))
+    ]
+    if schemas or db_engines or db_dep_hits:
+        engines_str = ", ".join(db_engines) if db_engines else ", ".join(db_dep_hits[:4])
+        ev_files = schema_files[:4] or manifest_files[:2]
+        db_desc = (
+            f"Persistence uses {engines_str or 'structured schema definitions'} with {len(schemas)} detected model/table(s)"
+            + (f" across {', '.join(schema_files[:3])}." if schema_files else ".")
+        )
+        _push(
+            title=f"Persistence & Schema Layer ({engines_str or 'Database Models'})",
+            description=db_desc,
+            reasoning="Inferred from statically parsed ORM models/SQL DDL definitions and database driver dependencies.",
+            confidence_status="INFERRED",
+            category="database",
+            source_reference=", ".join(ev_files[:3]) or "database configuration",
+            evidence_files=ev_files,
+            evidence_snippet=db_desc,
+        )
+    elif files_by_path:
+        _push(
+            title="Stateless / File-Based Persistence (No Database Layer Detected)",
+            description=(
+                f"Static analysis of {len(files_by_path)} repository files and manifests "
+                f"({', '.join(manifest_files[:3]) or 'inspected source files'}) found zero ORM models, SQL DDL migrations, or database drivers."
+            ),
+            reasoning="Inferred from absence of database libraries and schema models in analyzed code and dependency manifests.",
+            confidence_status="INFERRED",
+            category="database",
+            source_reference=", ".join(manifest_files[:2]) or next(iter(files_by_path.keys())),
+            evidence_files=manifest_files[:3] or list(files_by_path.keys())[:3],
+            evidence_snippet="Zero ORM models, SQL DDL tables, or database driver packages detected in analyzed repository files.",
+        )
+
+    # AI / ML pipeline integration
+    ml_pkgs = [
+        p for p in sorted(py_names | js_names)
+        if p in ("scikit-learn", "sklearn", "torch", "transformers", "vadersentiment", "textblob", "nltk", "spacy", "xgboost", "tensorflow", "joblib", "openai", "google-genai", "langchain", "chromadb")
+    ]
+    ml_comp_files: List[str] = []
+    for comp in components:
+        if comp.get("key") in ("ml_pipeline", "nlp_engine"):
+            ml_comp_files.extend(comp.get("files") or [])
+    if ml_models or datasets or ml_pkgs or ml_comp_files:
+        ml_parts: List[str] = []
+        if ml_pkgs:
+            ml_parts.append(f"ML/NLP libraries ({', '.join(ml_pkgs[:5])})")
+        if ml_models:
+            ml_parts.append(f"{len(ml_models)} serialized model artifact(s) ({', '.join(m.get('name', '') for m in ml_models[:3])})")
+        if datasets:
+            ml_parts.append(f"{len(datasets)} dataset reference(s)")
+        ml_desc = f"Project integrates {', '.join(ml_parts) or 'NLP/ML processing modules'}."
+        ev_files = list(dict.fromkeys([*ml_comp_files[:4], *manifest_files[:2]]))
+        _push(
+            title="AI / ML Training & Inference Integration",
+            description=ml_desc,
+            reasoning="Inferred from ML/NLP package imports, model artifact references, and training/inference modules.",
+            confidence_status="INFERRED",
+            category="ai_ml",
+            source_reference=", ".join(ev_files[:3]) or "ML modules",
+            evidence_files=ev_files,
+            evidence_snippet=ml_desc,
+        )
+
+    # Auth structure
+    if auth_mechs:
+        auth_labels = ", ".join(a["mechanism"] for a in auth_mechs[:3])
+        auth_files = [a["file_path"] for a in auth_mechs if a.get("file_path")]
+        auth_desc = f"Access control relies on {auth_labels}."
+        _push(
+            title=f"Authentication Architecture ({auth_labels})",
+            description=auth_desc,
+            reasoning="Inferred from security middleware, token verification helpers, and protected route definitions.",
+            confidence_status="INFERRED",
+            category="security_auth",
+            source_reference=", ".join(auth_files[:3]) or "auth modules",
+            evidence_files=auth_files,
+            evidence_snippet="; ".join(a["evidence"] for a in auth_mechs[:2]),
+        )
+
+    # Deployment architecture
+    if deployments:
+        dep_platforms = ", ".join(dict.fromkeys([d.get("platform", "") for d in deployments if d.get("platform")]))
+        dep_files = [d.get("file_path", "") for d in deployments if d.get("file_path")]
+        dep_desc = (
+            f"Deployment and automation configured for {dep_platforms} via "
+            f"{', '.join(dep_files[:4])}."
+        )
+        _push(
+            title=f"Deployment & CI/CD Topology ({dep_platforms})",
+            description=dep_desc,
+            reasoning="Inferred from cloud deployment descriptors, container specs, and workflow definitions.",
+            confidence_status="INFERRED",
+            category="deployment",
+            source_reference=", ".join(dep_files[:3]),
+            evidence_files=dep_files,
+            evidence_snippet="; ".join(d.get("details", "") for d in deployments[:3]),
+        )
+
+    # Component communication / modularity
+    mod_deps = analysis.get("module_dependencies") or []
+    if mod_deps or len(comm_patterns) >= 2:
+        comm_labels = ", ".join(c["pattern"] for c in comm_patterns[:4])
+        ev_files = [c.get("file_path", "") for c in comm_patterns if c.get("file_path")]
+        comm_desc = f"Inter-module communication uses {comm_labels} with {len(mod_deps)} internal import link(s)."
+        _push(
+            title="Component Communication & Modularity",
+            description=comm_desc,
+            reasoning="Inferred from internal import graph edges, router includes, and API client invocations.",
+            confidence_status="INFERRED",
+            category="communication",
+            source_reference=", ".join(ev_files[:3]) or "source modules",
+            evidence_files=ev_files,
+            evidence_snippet=comm_desc,
+        )
+
+    if not decisions:
+        _push(
+            title="Architectural Rationale Unknown",
+            description=(
+                f"Analyzed {len(tree_paths)} repository paths, but found insufficient architectural documentation, "
+                "dependency manifests, API route handlers, or deployment specs to reconstruct system decisions."
+            ),
+            reasoning="Neither explicit ADRs/README design sections nor identifiable runtime/stack manifests were found.",
+            confidence_status="UNKNOWN",
+            category="architecture",
+            source_reference=", ".join(tree_paths[:3]) or "repository root",
+            evidence_files=tree_paths[:3],
+            evidence_snippet="No architectural decision documentation or runtime stack manifests detected.",
+        )
+
+    return decisions
+
+
+def _augment_extended_language_and_intelligence(
+    files_by_path: Dict[str, str],
+    tree_paths: List[str],
+    routes: List[Dict[str, Any]],
+    schemas: List[Dict[str, Any]],
+    functions: List[Dict[str, Any]],
+    classes: List[Dict[str, Any]],
+    todos: List[Dict[str, Any]],
+    db_engines: Set[str],
+    all_test_files: List[str],
+    file_test_coverage: Dict[str, str],
+    file_imports_map: Dict[str, List[str]],
+    analyzed_languages: Set[str],
+    unsupported_files_count: int,
+    manifests: Dict[str, Any],
+    deployments: List[Dict[str, Any]],
+    ml_models: List[Dict[str, Any]],
+    datasets: List[Dict[str, Any]],
+    module_dependencies: List[Dict[str, Any]],
+    comp_map: Dict[str, Dict[str, Any]],
+    file_summaries: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Processes Go/Java files, updates component summaries, security/auth patterns, and architectural decisions."""
+    extra_tests = 0
+    extra_env_vars: List[str] = []
+    handled_extra_files = 0
+    summary_by_path = {fs["file_path"]: fs for fs in file_summaries}
+
+    for path, content in files_by_path.items():
+        if not content:
+            continue
+        norm = path.replace("\\", "/")
+        low = norm.lower()
+        sig: Optional[Dict[str, Any]] = None
+        if low.endswith(".go"):
+            analyzed_languages.add("Go")
+            handled_extra_files += 1
+            sig = _extract_go_signals(norm, content)
+        elif low.endswith(".java"):
+            analyzed_languages.add("Java")
+            handled_extra_files += 1
+            sig = _extract_java_signals(norm, content)
+        elif low.endswith((".yml", ".yaml", ".toml", ".xml", ".gradle", ".kts", ".md", ".json")):
+            handled_extra_files += 1
+
+        if sig:
+            new_funcs = sig.get("functions") or []
+            new_routes = sig.get("routes") or []
+            new_classes = sig.get("classes") or []
+            new_models = sig.get("models") or []
+            functions.extend(new_funcs)
+            routes.extend(new_routes)
+            classes.extend(new_classes)
+            schemas.extend(new_models)
+            todos.extend(sig.get("todos") or [])
+            db_engines.update(sig.get("db_engines") or [])
+            extra_tests += sig.get("test_count", 0)
+            file_imports_map[norm] = sig.get("imports") or []
+            for ev in sig.get("env_vars") or []:
+                if ev not in extra_env_vars:
+                    extra_env_vars.append(ev)
+
+            if (_is_test_file(norm) or norm.lower().endswith("_test.go") or sig.get("test_count", 0) > 0) and norm not in all_test_files:
+                all_test_files.append(norm)
+
+            comp_key, comp_label, comp_desc = _classify_file_component(
+                norm, new_funcs, new_routes, new_models, sig.get("imports") or []
+            )
+            comp = comp_map.setdefault(comp_key, {
+                "key": comp_key,
+                "name": comp_label,
+                "description": comp_desc,
+                "files": [],
+                "route_count": 0,
+                "function_count": 0,
+            })
+            if norm not in comp["files"]:
+                comp["files"].append(norm)
+            comp["route_count"] += len(new_routes)
+            comp["function_count"] += len(new_funcs)
+
+            if norm in summary_by_path:
+                summary_by_path[norm]["component_key"] = comp_key
+                summary_by_path[norm]["component_name"] = comp_label
+                summary_by_path[norm]["functions_count"] = len(new_funcs)
+                summary_by_path[norm]["routes_count"] = len(new_routes)
+                summary_by_path[norm]["models_count"] = len(new_models)
+
+    if handled_extra_files and unsupported_files_count >= handled_extra_files:
+        unsupported_files_count -= handled_extra_files
+    elif handled_extra_files:
+        unsupported_files_count = max(0, unsupported_files_count - handled_extra_files)
+
+    security_indicators = _scan_security_and_debt_signals(files_by_path)
+    comm_auth = _detect_auth_and_communication(files_by_path, routes, manifests, module_dependencies)
+    return {
+        "extra_tests": extra_tests,
+        "extra_env_vars": extra_env_vars,
+        "unsupported_files_count": unsupported_files_count,
+        "security_indicators": security_indicators,
+        "auth_mechanisms": comm_auth["auth_mechanisms"],
+        "communication_patterns": comm_auth["communication_patterns"],
+    }
 
 
 def _classify_file_component(path: str, file_funcs: List[Dict[str, Any]], file_routes: List[Dict[str, Any]], file_models: List[Dict[str, Any]], file_imports: List[str]) -> Tuple[str, str, str]:
@@ -830,7 +1676,7 @@ def _classify_file_component(path: str, file_funcs: List[Dict[str, Any]], file_r
 
     if _is_test_file(path):
         return ("testing", "Automated Test Suite", "Unit & integration test suites validating application behavior.")
-    if base in ("vercel.json", "render.yaml", "railway.json") or base.startswith("dockerfile") or ".github/workflows/" in low or low == "api/index.py":
+    if base in ("vercel.json", "render.yaml", "railway.json", "docker-compose.yml", "docker-compose.yaml", "procfile", "fly.toml") or base.startswith("dockerfile") or ".github/workflows/" in low or low == "api/index.py":
         return ("deployment", "Deployment Infrastructure", "Cloud hosting configuration, serverless adapters, containers, and CI/CD pipelines.")
     if any(k in low for k in ("auth", "security", "jwt", "session", "permission", "rbac")):
         return ("auth", "Authentication & Security", "Identity, session management, JWT validation, and access control.")
@@ -1147,10 +1993,53 @@ def analyze_repository_files(
             "function_count": 0,
         })
 
+    ext_intel = _augment_extended_language_and_intelligence(
+        files_by_path=files_by_path,
+        tree_paths=tree_paths,
+        routes=routes,
+        schemas=schemas,
+        functions=functions,
+        classes=classes,
+        todos=todos,
+        db_engines=db_engines,
+        all_test_files=all_test_files,
+        file_test_coverage=file_test_coverage,
+        file_imports_map=file_imports_map,
+        analyzed_languages=analyzed_languages,
+        unsupported_files_count=unsupported_files_count,
+        manifests=manifests,
+        deployments=deployments,
+        ml_models=ml_models,
+        datasets=datasets,
+        module_dependencies=module_dependencies,
+        comp_map=comp_map,
+        file_summaries=file_summaries,
+    )
+    total_tests += ext_intel["extra_tests"]
+    for ev in ext_intel["extra_env_vars"]:
+        if ev not in env_vars:
+            env_vars.append(ev)
+    unsupported_files_count = ext_intel["unsupported_files_count"]
+
+    go_dep_names = {d["name"].lower() for d in manifests.get("go_dependencies") or []}
+    java_dep_names = {d["name"].lower() for d in manifests.get("java_dependencies") or []}
+
     architecture_layers: List[str] = []
-    if routes or any(d in py_dep_names for d in ("fastapi", "flask", "django", "starlette")) or any(d in js_dep_names for d in ("express", "fastify")):
+    if (
+        routes
+        or any(d in py_dep_names for d in ("fastapi", "flask", "django", "starlette"))
+        or any(d in js_dep_names for d in ("express", "fastify"))
+        or any("gin" in d or "echo" in d or "chi" in d for d in go_dep_names)
+        or any("spring-boot-starter-web" in d for d in java_dep_names)
+    ):
         architecture_layers.append("Backend REST API Layer")
-    if schemas or any(d in py_dep_names for d in ("sqlalchemy", "alembic", "psycopg2", "pymongo", "prisma")) or db_engines:
+    if (
+        schemas
+        or any(d in py_dep_names for d in ("sqlalchemy", "alembic", "psycopg2", "pymongo", "prisma"))
+        or any("gorm" in d for d in go_dep_names)
+        or any("hibernate" in d or "jpa" in d for d in java_dep_names)
+        or db_engines
+    ):
         architecture_layers.append("Database & Persistence Layer")
     if any(d in js_dep_names for d in ("react", "vue", "svelte", "vite", "next")):
         architecture_layers.append("Frontend SPA / UI Layer")
@@ -1161,7 +2050,7 @@ def analyze_repository_files(
     if all_test_files or total_tests > 0:
         architecture_layers.append(f"Automated Test Suite ({max(total_tests, len(all_test_files))} test definitions/files)")
 
-    return {
+    result_payload: Dict[str, Any] = {
         "analyzed_files_count": len(files_by_path),
         "analyzed_languages": sorted(analyzed_languages),
         "unsupported_files_count": unsupported_files_count,
@@ -1177,6 +2066,9 @@ def analyze_repository_files(
         "env_example_keys": manifests["env_example_keys"],
         "python_dependencies": manifests["python_dependencies"],
         "js_dependencies": manifests["js_dependencies"],
+        "go_dependencies": manifests.get("go_dependencies", []),
+        "java_dependencies": manifests.get("java_dependencies", []),
+        "manifest_files": manifests.get("manifest_files", []),
         "migrations": migrations,
         "test_files": all_test_files[:50],
         "total_test_definitions": total_tests,
@@ -1188,4 +2080,13 @@ def analyze_repository_files(
         "datasets": datasets,
         "deployments": deployments,
         "file_summaries": file_summaries[:100],
+        "security_indicators": ext_intel["security_indicators"],
+        "auth_mechanisms": ext_intel["auth_mechanisms"],
+        "communication_patterns": ext_intel["communication_patterns"],
     }
+    result_payload["architectural_decisions"] = reconstruct_architectural_decisions(
+        files_by_path=files_by_path,
+        analysis=result_payload,
+        tree_paths=tree_paths,
+    )
+    return result_payload

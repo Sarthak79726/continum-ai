@@ -35,6 +35,7 @@ interface ChatMessage {
   citations?: AskCitation[];
   missing_evidence_notice?: string | null;
   contradictions_noted?: string | null;
+  diagnostic_details?: string | null;
   follow_ups?: string[];
   timestamp: Date;
 }
@@ -218,6 +219,7 @@ export const AskProjectAIPage: React.FC = () => {
         citations: res.citations,
         missing_evidence_notice: res.missing_evidence_notice,
         contradictions_noted: res.contradictions_noted,
+        diagnostic_details: res.diagnostic_details,
         follow_ups: res.recommended_follow_ups,
         timestamp: new Date(),
       };
@@ -300,9 +302,9 @@ export const AskProjectAIPage: React.FC = () => {
       ];
 
   return (
-    <div className="h-[calc(100vh-140px)] flex flex-col space-y-4">
+    <div className="min-h-[640px] lg:h-[calc(100vh-120px)] flex flex-col gap-4 min-w-0">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 shrink-0">
+      <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 shrink-0 min-w-0">
         <div>
           <div className="flex items-center gap-2">
             <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-teal-500/10 text-teal-700 border border-teal-500/30">
@@ -366,7 +368,7 @@ export const AskProjectAIPage: React.FC = () => {
       {/* Main Split Container */}
       <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-4 gap-4">
         {/* Left Sidebar: Saved Threads + Quick Prompts */}
-        <div className="hidden lg:flex flex-col bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-4 overflow-y-auto">
+        <div className="hidden lg:flex flex-col bg-slate-900 border border-slate-800 rounded-2xl p-4 gap-4 min-h-0 overflow-y-auto">
           <div>
             <div className="flex items-center justify-between mb-2">
               <div className="text-xs font-bold text-slate-300 uppercase tracking-wider flex items-center gap-1.5">
@@ -541,7 +543,35 @@ export const AskProjectAIPage: React.FC = () => {
                     )}
 
                     {/* Text Body */}
-                    <div className="text-xs leading-relaxed whitespace-pre-wrap font-sans">{msg.content}</div>
+                    <div className="text-xs leading-relaxed font-sans space-y-2 break-words">
+                      {msg.content.split('\n').map((line, lIdx) => {
+                        const trimmed = line.trim();
+                        if (trimmed.startsWith('### ')) {
+                          return (
+                            <h4 key={lIdx} className="text-xs font-bold uppercase tracking-wider text-teal-400 pt-2 first:pt-0">
+                              {trimmed.slice(4)}
+                            </h4>
+                          );
+                        }
+                        if (trimmed.startsWith('- ')) {
+                          return (
+                            <div key={lIdx} className="pl-3 border-l border-slate-700/80 text-slate-200 whitespace-pre-wrap">
+                              {trimmed.slice(2)}
+                            </div>
+                          );
+                        }
+                        if (!trimmed) return <div key={lIdx} className="h-1" />;
+                        return <p key={lIdx} className="whitespace-pre-wrap">{line}</p>;
+                      })}
+                    </div>
+                    {msg.diagnostic_details && (
+                      <details className="mt-2.5 text-[11px] text-slate-400 bg-slate-950/70 border border-slate-800 rounded-lg px-2.5 py-1.5">
+                        <summary className="cursor-pointer font-medium text-slate-300 select-none">
+                          Technical Diagnostics & Retrieval Coverage
+                        </summary>
+                        <p className="mt-1 font-mono text-[10px] text-slate-400 break-words">{msg.diagnostic_details}</p>
+                      </details>
+                    )}
 
                     {/* Missing Evidence Notice */}
                     {msg.missing_evidence_notice && (

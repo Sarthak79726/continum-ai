@@ -699,9 +699,57 @@ class EmployeePassportService:
             )
 
         if touched_files:
+            # Identify peer collaborators who also modified the same files (avoid claiming exclusive ownership)
+            other_commits = db.query(CommitRecord).filter(
+                CommitRecord.project_id == project_id,
+                CommitRecord.employee_id != employee.id,
+            ).all()
+            touched_set = {f.lower() for f in touched_files}
+            shared_files_found: List[str] = []
+            co_authors: Dict[int, set] = {}
+            for oc in other_commits:
+                overlap = [f for f in (oc.changed_files or []) if (f or "").lower() in touched_set]
+                if overlap and oc.employee_id:
+                    co_authors.setdefault(oc.employee_id, set()).update(overlap)
+                    for ov in overlap:
+                        if ov not in shared_files_found:
+                            shared_files_found.append(ov)
+
+            if co_authors:
+                co_emp_rows = db.query(EmployeeProfile).filter(EmployeeProfile.id.in_(list(co_authors.keys()))).all()
+                peer_names = ", ".join(p.name for p in co_emp_rows[:4])
+                _add_action_if_missing(
+                    phase="DAY_2_3",
+                    title=f"Review shared module handoff with co-contributors ({peer_names[:100]})",
+                    description=(
+                        f"{employee.name} co-edited {len(shared_files_found)} file(s) ({', '.join(shared_files_found[:5])}) alongside {peer_names}. "
+                        "Coordinate on active branches and ownership boundaries."
+                    ),
+                    priority="medium",
+                    relevant_files=shared_files_found[:6],
+                    evidence_snippet=f"Shared file commit overlap with {peer_names}",
+                )
+
+            deploy_files = [
+                d.get("file_path") for d in (code_inventory.get("deployments") or [])
+                if d.get("file_path") and d.get("file_path").lower() in touched_set
+            ]
+            if deploy_files:
+                _add_action_if_missing(
+                    phase="DAY_1",
+                    title=f"Verify deployment & runtime configuration ({', '.join(deploy_files[:3])})",
+                    description=(
+                        f"{employee.name} modified deployment/environment config files ({', '.join(deploy_files[:4])}). "
+                        "Confirm build triggers, environment variables, and rollback procedures."
+                    ),
+                    priority="high",
+                    relevant_files=deploy_files[:6],
+                    evidence_snippet="Deployment configuration modified in contributor commit history",
+                )
+
             _add_action_if_missing(
                 phase="WEEK_1",
-                title=f"Walk through modified files owned by {employee.name}",
+                title=f"Walk through modified files associated with {employee.name}",
                 description=f"Inspect implementation details and edge cases in: {', '.join(touched_files[:6])}.",
                 priority="medium",
                 relevant_files=touched_files[:6],

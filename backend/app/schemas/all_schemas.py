@@ -1110,5 +1110,7 @@ class AskProjectAIResponse(BaseModel):
     missing_evidence_notice: Optional[str] = None
     contradictions_noted: Optional[str] = None
     recommended_follow_ups: List[str] = []
+    diagnostic_details: Optional[str] = None
+    evidence_coverage: Optional[Dict[str, Any]] = None
 
 

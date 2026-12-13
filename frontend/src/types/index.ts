@@ -605,6 +605,8 @@ export interface AskAIResponse {
   missing_evidence_notice?: string | null;
   contradictions_noted?: string | null;
   recommended_follow_ups: string[];
+  diagnostic_details?: string | null;
+  evidence_coverage?: Record<string, unknown> | null;
 }
 
 export interface EmployeeHandoverItem {

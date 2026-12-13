@@ -447,6 +447,30 @@ describe('Continuum AI Platform Upgrade Integration Tests', () => {
     expect(citLink).toHaveAttribute('href', '/documents?projectId=42');
   });
 
+  it('renders structured architecture sections and collapsible technical diagnostics in AskProjectAIPage', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(apiModule.employeeApi, 'listByProject').mockResolvedValue([]);
+    vi.spyOn(apiModule.askAiApi, 'listConversations').mockResolvedValue([]);
+    vi.spyOn(apiModule.askAiApi, 'ask').mockResolvedValue({
+      answer: '### Direct Answer\nUses FastAPI REST API with stateless ML pipeline.\n\n### Evidence & Confidence\n- INFERRED from code manifests.',
+      confidence: 'MEDIUM',
+      citations: [{ source_type: 'CODE_COMMIT', title: 'main.py', reference: 'main.py:1' }],
+      missing_evidence_notice: 'No standalone ADR files were present; findings were reconstructed from source code.',
+      contradictions_noted: null,
+      recommended_follow_ups: [],
+      diagnostic_details: 'Sources checked: decisions=0, components=3, endpoints=2',
+    });
+
+    renderWithProviders(<AskProjectAIPage />);
+    const input = screen.getByPlaceholderText(/Ask about project architecture & continuity/i);
+    await user.type(input, 'What is the architecture?{enter}');
+
+    await waitFor(() => expect(screen.getByText(/Uses FastAPI REST API with stateless ML pipeline/i)).toBeInTheDocument());
+    expect(screen.getByText(/Direct Answer/i)).toBeInTheDocument();
+    expect(screen.getByText(/Technical Diagnostics & Retrieval Coverage/i)).toBeInTheDocument();
+    expect(screen.getByText(/Sources checked: decisions=0, components=3, endpoints=2/i)).toBeInTheDocument();
+  });
+
   it('filters Tech Debt cleanly on EmployeePassportPage and preserves Settings API key when left blank', async () => {
     const user = userEvent.setup();
     vi.spyOn(apiModule.employeeApi, 'listByProject').mockResolvedValue([

@@ -189,30 +189,33 @@ def _select_candidate_files_for_indexing(tree_blobs: List[Dict[str, Any]]) -> Tu
         ext = f".{low.rsplit('.', 1)[-1]}" if "." in low else ""
         if ext in _BINARY_OR_HEAVY_EXTS or low.endswith((".base64.txt", ".min.js", ".min.css", ".bundle.js")):
             continue
-        is_code = ext in {".py", ".ts", ".tsx", ".js", ".jsx", ".sql"}
+        is_code = ext in {".py", ".ts", ".tsx", ".js", ".jsx", ".sql", ".go", ".java"}
         max_bytes = 350_000 if is_code else 85_000
         if not path or size <= 0 or size > max_bytes:
             continue
         if (
             low.endswith((".md", ".yml", ".yaml"))
             or base in (
-                "requirements.txt", "package.json", "pyproject.toml",
+                "requirements.txt", "package.json", "pyproject.toml", "go.mod",
+                "pom.xml", "build.gradle", "build.gradle.kts",
                 "vercel.json", "dockerfile", "dockerfile.backend",
-                "render.yaml", "railway.json", ".env.example",
+                "docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml",
+                "render.yaml", "railway.json", "fly.toml", "procfile",
+                ".env.example", ".env.template", ".env.sample",
             )
             or ".github/workflows/" in low
         ):
-            if "readme" in low:
+            if "readme" in low or "architecture" in low or "/adr" in low:
                 doc_paths.insert(0, path)
             else:
                 doc_paths.append(path)
-        elif ext in {".py", ".ts", ".tsx", ".js", ".jsx", ".sql"}:
+        elif ext in {".py", ".ts", ".tsx", ".js", ".jsx", ".sql", ".go", ".java"}:
             if any(h in low for h in _PRIORITY_CODE_HINTS):
                 priority_code_paths.append(path)
             else:
                 other_code_paths.append(path)
 
-    return doc_paths[:15], [*priority_code_paths, *other_code_paths][:40]
+    return doc_paths[:20], [*priority_code_paths, *other_code_paths][:55]
 
 
 def extract_static_code_signals(files_content: Dict[str, str], tree_paths: List[str]) -> Dict[str, Any]:
@@ -270,23 +273,42 @@ def extract_static_code_signals(files_content: Dict[str, str], tree_paths: List[
     ]
 
     decisions: List[Dict[str, Any]] = []
+    seen_dec_titles: set = set()
+    for d in ast_result.get("architectural_decisions", []):
+        title_key = str(d.get("title") or "").strip().lower()
+        if title_key and title_key not in seen_dec_titles:
+            seen_dec_titles.add(title_key)
+            decisions.append(d)
+
     for path, content in files_content.items():
-        if path.lower().endswith("readme.md"):
+        if path.lower().endswith(("readme.md", "architecture.md", "design.md", "decisions.md")):
             lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
             for i, ln in enumerate(lines):
-                if re.match(r"^#{1,3}\s+(architecture|tech stack|features|models|overview|setup|deployment)", ln, re.I):
+                if re.match(r"^#{1,3}\s+(architecture|tech stack|features|models|overview|setup|deployment|decision)", ln, re.I):
                     snippet = " ".join(lines[i + 1: i + 4]).strip()
-                    if snippet:
+                    title_txt = ln.lstrip("# ").strip()[:200]
+                    if snippet and title_txt.lower() not in seen_dec_titles:
+                        seen_dec_titles.add(title_txt.lower())
                         decisions.append({
-                            "title": ln.lstrip("# ").strip()[:200],
+                            "title": title_txt,
                             "description": snippet[:500],
+                            "reasoning": f"Documented directly in `{path}`.",
+                            "confidence_status": "CONFIRMED",
+                            "category": "documentation",
                             "source_reference": path,
+                            "evidence_files": [path],
+                            "evidence_snippet": snippet[:400],
                         })
 
-    dependencies = [
-        f"{d['name']}{d['spec']}" if d.get("spec") else d["name"]
-        for d in ast_result.get("python_dependencies", [])
-    ] + [f"{k}:{v}" for k, v in ast_result.get("js_dependencies", {}).items()]
+    dependencies = (
+        [
+            f"{d['name']}{d['spec']}" if d.get("spec") else d["name"]
+            for d in ast_result.get("python_dependencies", [])
+        ]
+        + [f"{k}:{v}" for k, v in ast_result.get("js_dependencies", {}).items()]
+        + [f"{d['name']}@{d.get('version', '')}".rstrip("@") for d in ast_result.get("go_dependencies", [])]
+        + [d["name"] for d in ast_result.get("java_dependencies", [])]
+    )
 
     migration_files = [
         p for p in tree_paths
@@ -297,8 +319,8 @@ def extract_static_code_signals(files_content: Dict[str, str], tree_paths: List[
         "endpoints": endpoints,
         "schemas": schemas,
         "db_engines": ast_result.get("db_engines", []),
-        "decisions": decisions[:10],
-        "dependencies": dependencies[:60],
+        "decisions": decisions[:16],
+        "dependencies": dependencies[:80],
         "migration_files": migration_files[:20],
         "functions": ast_result.get("functions", []),
         "classes": ast_result.get("classes", []),
@@ -319,7 +341,73 @@ def extract_static_code_signals(files_content: Dict[str, str], tree_paths: List[
         "datasets": ast_result.get("datasets", []),
         "deployments": ast_result.get("deployments", []),
         "file_summaries": ast_result.get("file_summaries", []),
+        "security_indicators": ast_result.get("security_indicators", []),
+        "auth_mechanisms": ast_result.get("auth_mechanisms", []),
+        "communication_patterns": ast_result.get("communication_patterns", []),
+        "manifest_files": ast_result.get("manifest_files", []),
     }
+
+
+def _build_repo_architecture_markdown(
+    owner: str,
+    repo: str,
+    branch: str,
+    code_inventory: Dict[str, Any],
+    commits_total: int,
+    pulls_total: int,
+) -> str:
+    """Synthesizes an evidence-grounded architectural summary markdown document for hybrid RAG."""
+    lines: List[str] = [
+        f"# Repository Architecture & Technical Intelligence: {owner}/{repo} (branch: {branch})",
+        f"Commits synchronized: {commits_total} | Pull Requests: {pulls_total}",
+        f"Analyzed languages: {', '.join(code_inventory.get('analyzed_languages') or []) or 'Unknown'}",
+    ]
+    layers = code_inventory.get("architecture_layers") or []
+    if layers:
+        lines.append("\n## Architecture Layers")
+        for lyr in layers:
+            lines.append(f"- {lyr}")
+
+    comps = code_inventory.get("components") or []
+    if comps:
+        lines.append("\n## System Components")
+        for c in comps:
+            c_files = ", ".join((c.get("files") or [])[:6])
+            lines.append(f"- {c.get('name')}: {c.get('description')} (Files: {c_files})")
+
+    decs = code_inventory.get("decisions") or []
+    if decs:
+        lines.append("\n## Architectural Decisions")
+        for d in decs:
+            conf = d.get("confidence_status") or "INFERRED"
+            ref = d.get("source_reference") or "repository sources"
+            lines.append(f"- [{conf}] {d.get('title')}: {d.get('description')} (Reasoning: {d.get('reasoning', '')} | Source: {ref})")
+
+    eps = code_inventory.get("endpoints") or []
+    if eps:
+        lines.append(f"\n## API Endpoints ({len(eps)})")
+        for ep in eps[:25]:
+            lines.append(f"- {ep.get('method')} {ep.get('path')} -> {ep.get('handler')} ({ep.get('file_path')}:{ep.get('line_number')})")
+
+    schemas = code_inventory.get("schemas") or []
+    engines = code_inventory.get("db_engines") or []
+    lines.append("\n## Database & Persistence")
+    if schemas or engines:
+        lines.append(f"Engines: {', '.join(engines) or 'Detected ORM'} | Tables/Models: {', '.join(s.get('table_name', '') for s in schemas[:15])}")
+    else:
+        lines.append("No ORM models, SQL DDL tables, or database drivers detected in analyzed repository sources.")
+
+    deps = code_inventory.get("dependencies") or []
+    if deps:
+        lines.append(f"\n## Dependencies\n{', '.join(deps[:30])}")
+
+    sec = code_inventory.get("security_indicators") or []
+    if sec:
+        lines.append("\n## Security & Technical Debt Indicators")
+        for s in sec[:10]:
+            lines.append(f"- [{s.get('severity', 'medium').upper()}] {s.get('summary')}")
+
+    return "\n".join(lines)
 
 
 class GitHubService:
@@ -960,18 +1048,31 @@ class GitHubService:
                 for rec in db.query(CommitRecord).filter(CommitRecord.project_id == project_id).all():
                     existing_commits_by_hash[rec.commit_hash.lower()] = rec
 
-                # Fetch individual commit changed_files/insertions/deletions within safe rate-limit budget
+                # Fetch individual commit changed_files/insertions/deletions within dynamic rate-limit budget.
+                # Cache inspected commit SHAs (including 0-file commits) for resumable incremental coverage.
+                existing_meta = dict(conn.metadata_json or {})
+                inspected_diff_shas: set = {
+                    str(s).lower() for s in (existing_meta.get("inspected_diff_shas") or []) if s
+                }
+                for rec_sha, rec_obj in existing_commits_by_hash.items():
+                    if rec_obj.changed_files:
+                        inspected_diff_shas.add(rec_sha.lower())
+
                 commit_diff_map: Dict[str, Dict[str, Any]] = {}
-                max_diff_budget = 40 if self.token else 8
-                reserve_remaining = 12
+                reserve_remaining = 10
+                if rate_remaining is not None:
+                    if self.token:
+                        max_diff_budget = max(25, min(120, int(rate_remaining) - reserve_remaining))
+                    else:
+                        max_diff_budget = max(8, min(35, int(rate_remaining) - reserve_remaining))
+                else:
+                    max_diff_budget = 60 if self.token else 25
                 diffs_fetched = 0
                 commits_needing_diffs_raw = [
                     c for c in commits_raw
                     if (
-                        c.get("sha", "").lower() not in existing_commits_by_hash
-                        and c.get("sha", "")[:8].lower() not in existing_commits_by_hash
-                    ) or not (
-                        (existing_commits_by_hash.get(c.get("sha", "").lower()) or existing_commits_by_hash.get(c.get("sha", "")[:8].lower())).changed_files
+                        c.get("sha", "").lower() not in inspected_diff_shas
+                        and c.get("sha", "")[:8].lower() not in inspected_diff_shas
                     )
                 ]
                 # Round-robin across contributors so every contributor gets diff coverage within budget
@@ -990,13 +1091,14 @@ class GitHubService:
                 for c in commits_needing_diffs:
                     if diffs_fetched >= max_diff_budget:
                         if len(commits_needing_diffs) > max_diff_budget:
+                            remaining_diffs = len(commits_needing_diffs) - diffs_fetched
                             sync_warnings.append(
-                                f"Fetched file diffs for {diffs_fetched}/{len(commits_needing_diffs)} commits to stay within GitHub API limits; connect a GitHub token to fetch all diffs."
+                                f"Inspected file diffs for {diffs_fetched}/{len(commits_needing_diffs)} remaining commits to stay within GitHub API limits; re-sync or connect a GitHub token to continue with the remaining {remaining_diffs} commit(s)."
                             )
                         break
                     if rate_remaining is not None and rate_remaining <= reserve_remaining:
                         sync_warnings.append(
-                            f"Diff inspection paused at {diffs_fetched}/{len(commits_needing_diffs)} commits (GitHub API rate limit remaining: {rate_remaining})."
+                            f"Diff inspection paused at {diffs_fetched}/{len(commits_needing_diffs)} remaining commits (GitHub API rate limit remaining: {rate_remaining}). Re-sync once quota resets."
                         )
                         break
                     sha = c.get("sha", "")
@@ -1017,10 +1119,12 @@ class GitHubService:
                             "insertions": int(stats.get("additions") or 0),
                             "deletions": int(stats.get("deletions") or 0),
                         }
+                        inspected_diff_shas.add(sha.lower())
+                        inspected_diff_shas.add(sha[:8].lower())
                         diffs_fetched += 1
                     except GitHubSyncError as diff_err:
                         if diff_err.is_rate_limit:
-                            sync_warnings.append("Rate limit reached while fetching individual commit diffs.")
+                            sync_warnings.append("Rate limit reached while fetching individual commit diffs; run sync again later to resume.")
                             break
 
                 # Fetch lightweight documentation + source files for code intelligence & RAG
@@ -1405,15 +1509,61 @@ class GitHubService:
                         )
             issues_synced += 1
 
-        # Index fetched docs + lightweight code files
-        effective_uploader_id = user_id or project.owner_id
-        docs_indexed = self._index_repository_documents(db, project_id, effective_uploader_id, files_content)
+        # Analyze fetched code & synthesize repository architecture intelligence before indexing chunks
         code_inventory = extract_static_code_signals(files_content, tree_paths)
+        total_commits_pre = db.query(CommitRecord).filter(CommitRecord.project_id == project_id).count()
+        total_prs_pre = db.query(PullRequestRecord).filter(PullRequestRecord.project_id == project_id).count()
+
+        arch_md = _build_repo_architecture_markdown(
+            owner=owner,
+            repo=repo,
+            branch=target_branch,
+            code_inventory=code_inventory,
+            commits_total=total_commits_pre,
+            pulls_total=total_prs_pre,
+        )
+        index_payload = dict(files_content)
+        index_payload["__repo_architecture_intelligence.md"] = arch_md
+
+        # Index fetched docs + source files + synthesized architecture summary cleanly
+        effective_uploader_id = user_id or project.owner_id
+        docs_indexed = self._index_repository_documents(db, project_id, effective_uploader_id, index_payload)
+
+        # Persist grounded architectural decisions idempotently (deduplicated by title per project)
+        from app.models.all_models import Decision
+        existing_dec_titles = {
+            (d.title or "").strip().lower()
+            for d in db.query(Decision).filter(Decision.project_id == project_id).all()
+        }
+        for dec in code_inventory.get("decisions") or []:
+            dec_title = str(dec.get("title") or "").strip()[:255]
+            if not dec_title or dec_title.lower() in existing_dec_titles:
+                continue
+            conf_tag = str(dec.get("confidence_status") or "INFERRED").upper()
+            if conf_tag == "UNKNOWN" and len(existing_dec_titles) > 0:
+                continue
+            reason_body = str(dec.get("reasoning") or dec.get("description") or "").strip()
+            existing_dec_titles.add(dec_title.lower())
+            db.add(Decision(
+                project_id=project_id,
+                title=dec_title,
+                description=str(dec.get("description") or dec_title)[:2000],
+                reasoning=f"[{conf_tag}] {reason_body}"[:2000],
+                source_reference=str(dec.get("source_reference") or "repository sources")[:255],
+            ))
 
         db.flush()
         total_commits = db.query(CommitRecord).filter(CommitRecord.project_id == project_id).count()
         total_prs = db.query(PullRequestRecord).filter(PullRequestRecord.project_id == project_id).count()
         total_contributors = db.query(EmployeeProfile).filter(EmployeeProfile.project_id == project_id).count()
+
+        inspected_full_count = len({
+            (c.commit_hash or "").lower()
+            for c in db.query(CommitRecord).filter(CommitRecord.project_id == project_id).all()
+            if c.changed_files or (c.commit_hash or "").lower() in inspected_diff_shas
+        })
+        diffs_remaining = max(0, total_commits - inspected_full_count)
+        coverage_pct = round((inspected_full_count / total_commits) * 100.0, 1) if total_commits else 100.0
 
         is_partial = bool(sync_warnings)
         tag_names = [t.get("name") for t in tags_raw if t.get("name")]
@@ -1450,6 +1600,14 @@ class GitHubService:
             "tree_file_count": len(tree_paths),
             "tree_paths": tree_paths[:200],
             "commit_diffs_fetched": diffs_fetched,
+            "inspected_diff_shas": sorted(s for s in inspected_diff_shas if len(s) >= 8)[:600],
+            "commit_diff_coverage": {
+                "inspected": inspected_full_count,
+                "total": total_commits,
+                "remaining": diffs_remaining,
+                "coverage_pct": coverage_pct,
+                "resumable": diffs_remaining > 0,
+            },
             "rate_limit_remaining": rate_remaining,
             "rate_limit_reset": rate_reset,
             "partial_sync": is_partial,
@@ -1487,6 +1645,8 @@ class GitHubService:
             "contributors_discovered": total_contributors,
             "docs_indexed": docs_indexed,
             "commit_diffs_fetched": diffs_fetched,
+            "commit_diff_coverage": conn.metadata_json.get("commit_diff_coverage"),
+            "decisions_extracted": len(code_inventory.get("decisions", [])),
             "rate_limit_remaining": rate_remaining,
             "warning": " ".join(sync_warnings) if sync_warnings else None,
             "mode": "github_authenticated" if self.token else "github_public",
