@@ -328,6 +328,24 @@ def test_multimodal_pdf_17_regression_and_followup_and_isolation():
             followup = _ask("What happens if one of them is missing?", conv_id=latest_cid)
             assert "dual-branch" in followup["answer"].lower() or "normalized" in followup["answer"].lower()
 
+            # Test 18: Self-contained follow-up question after credentials query does NOT inherit credentials intent
+            cred_turn = _ask("What are the production database credentials documented in the PDF?")
+            convs_cred = client.get(f"/api/ai/conversations/{proj_a_id}", headers=headers).json()
+            cred_cid = convs_cred[0]["id"]
+            clean_next = _ask("What happens when environmental data is missing?", conv_id=cred_cid)
+            assert "dual-branch" in clean_next["answer"].lower()
+            assert "not documented" not in clean_next["answer"].lower()
+
+            # Auto-detect provider from API key prefix even if AI_PROVIDER defaulted to 'demo'
+            from app.core.config import settings as _cfg
+            from app.services.ai_engine.provider import resolve_ai_configuration
+            _cfg.AI_PROVIDER = "demo"
+            _cfg.AI_API_KEY = "AIzaTestPrefixKey12345"
+            assert resolve_ai_configuration()["provider"] == "gemini"
+            _cfg.AI_API_KEY = "gsk_TestPrefixKey12345"
+            assert resolve_ai_configuration()["provider"] == "groq"
+            _cfg.AI_API_KEY = ""
+
             # Live LLM provider verification (mocked Gemini REST endpoint + persisted PlatformSetting)
             with patch("app.services.ai_engine.provider.httpx.Client") as mock_http_cls:
                 mock_resp = httpx.Response(

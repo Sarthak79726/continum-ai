@@ -599,6 +599,24 @@ def resolve_ai_configuration(db: Optional[Any] = None) -> Dict[str, Any]:
         except Exception:
             pass
 
+    if provider == "demo" and api_key and len(api_key) > 5:
+        if api_key.startswith("AIza"):
+            provider = "gemini"
+        elif api_key.startswith("gsk_"):
+            provider = "groq"
+        elif api_key.startswith("sk-ant-"):
+            provider = "anthropic"
+        elif api_key.startswith("sk-"):
+            provider = "openai"
+        elif "gemini" in model.lower():
+            provider = "gemini"
+        elif "gpt" in model.lower():
+            provider = "openai"
+        elif "claude" in model.lower():
+            provider = "anthropic"
+        elif any(k in model.lower() for k in ("llama", "mixtral")):
+            provider = "groq"
+
     if not api_key:
         env_fallbacks = [
             ("gemini", os.environ.get("GEMINI_API_KEY", "").strip(), "gemini-2.0-flash"),

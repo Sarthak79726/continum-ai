@@ -359,9 +359,9 @@ class AskProjectAIService:
         q_words = q_clean.split()
         coref_markers = (
             "that", "those", "these", "them", "it", "its", "their", "they",
-            "previous", "above", "missing", "what about", "why", "how so", "more detail",
+            "previous", "above", "former", "latter", "same", "what about", "more detail",
         )
-        looks_like_followup = len(q_words) <= 10 or any(
+        looks_like_followup = len(q_words) <= 4 or any(
             re.search(rf"\b{re.escape(m)}\b", q_low) for m in coref_markers
         )
         if not looks_like_followup:
@@ -732,10 +732,10 @@ class AskProjectAIService:
         if scope_err is not None:
             return scope_err
 
-        # 2. Load recent conversation history for follow-ups
+        # 2. Load recent conversation history for follow-ups (intent stays strictly bound to raw_question!)
         history = self._load_conversation_history(project_id, conversation_id, user_id, db)
         retrieval_query = self._expand_followup_query(raw_question, history)
-        intents = _classify_query_intents(retrieval_query, target_emp)
+        intents = _classify_query_intents(raw_question, target_emp)
 
         # 3. Determine contributor file hints ONLY if a contributor is explicitly scoped
         contributor_files: Optional[List[str]] = None
