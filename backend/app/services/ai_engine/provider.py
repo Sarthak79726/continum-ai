@@ -153,16 +153,18 @@ class GeminiProvider(BaseLLMProvider):
 
         def _score(name: str) -> tuple[int, int, str]:
             low = name.lower()
-            if "flash" in low and "lite" not in low and low.endswith("-latest"):
+            if "flash-lite" in low and low.endswith("-latest"):
                 return (0, 0, name)
             if "flash" in low and low.endswith("-latest"):
                 return (0, 1, name)
-            if "flash" in low and "preview" not in low and "lite" not in low:
+            if "flash-lite" in low and "preview" not in low:
                 return (1, 0, name)
             if "flash" in low and "preview" not in low:
                 return (1, 1, name)
+            if "flash-lite" in low:
+                return (2, 0, name)
             if "flash" in low:
-                return (2, 0 if "lite" not in low else 1, name)
+                return (2, 1, name)
             return (3, 0 if "preview" not in low else 1, name)
 
         candidates.sort(key=_score)
@@ -175,6 +177,8 @@ class GeminiProvider(BaseLLMProvider):
         temperature: float = 0.15,
         max_tokens: int = 1200,
         allow_dynamic_model_discovery: bool = False,
+        _read_timeout: float = 25.0,
+        _max_attempts: int = 3,
     ) -> Optional[str]:
         if not self.api_key:
             self.last_call_status = "error"
@@ -199,8 +203,8 @@ class GeminiProvider(BaseLLMProvider):
             "contents": contents,
             "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens},
         }
-        timeout_cfg = httpx.Timeout(connect=5.0, read=25.0, write=10.0, pool=5.0)
-        max_attempts = 3
+        timeout_cfg = httpx.Timeout(connect=5.0, read=float(_read_timeout), write=10.0, pool=5.0)
+        max_attempts = max(1, int(_max_attempts))
         t0 = time.perf_counter()
 
         last_code = "provider_temporarily_unavailable"
@@ -285,10 +289,12 @@ class GeminiProvider(BaseLLMProvider):
                     temperature=temperature,
                     max_tokens=max_tokens,
                     allow_dynamic_model_discovery=False,
+                    _read_timeout=12.0,
+                    _max_attempts=1,
                 )
                 if alt_reply is not None:
                     return alt_reply
-                if self.last_error_code not in ("model_unavailable", "quota_exceeded"):
+                if self.last_error_code not in ("model_unavailable", "quota_exceeded", "request_timeout"):
                     break
         return None
 
