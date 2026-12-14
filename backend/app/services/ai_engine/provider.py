@@ -142,17 +142,31 @@ class GeminiProvider(BaseLLMProvider):
         except Exception:
             return []
 
-    def _pick_dynamic_fallback_model(self, excluded_model: str) -> Optional[str]:
-        candidates = [m for m in self.list_available_models() if m != excluded_model]
-        if not candidates:
-            return None
-        flash = sorted([m for m in candidates if "flash" in m.lower() and "lite" not in m.lower()], reverse=True)
-        if flash:
-            return flash[0]
-        flash_any = sorted([m for m in candidates if "flash" in m.lower()], reverse=True)
-        if flash_any:
-            return flash_any[0]
-        return candidates[0]
+    def _rank_fallback_models(self, excluded_model: str) -> List[str]:
+        excluded_suffixes = ("-tts", "-image", "-omni", "-audio", "-robotics", "-customtools", "-computer-use")
+        candidates = [
+            m for m in self.list_available_models()
+            if m != excluded_model
+            and m.lower().startswith("gemini-")
+            and not any(bad in m.lower() for bad in excluded_suffixes)
+        ]
+
+        def _score(name: str) -> tuple[int, int, str]:
+            low = name.lower()
+            if "flash" in low and "lite" not in low and low.endswith("-latest"):
+                return (0, 0, name)
+            if "flash" in low and low.endswith("-latest"):
+                return (0, 1, name)
+            if "flash" in low and "preview" not in low and "lite" not in low:
+                return (1, 0, name)
+            if "flash" in low and "preview" not in low:
+                return (1, 1, name)
+            if "flash" in low:
+                return (2, 0 if "lite" not in low else 1, name)
+            return (3, 0 if "preview" not in low else 1, name)
+
+        candidates.sort(key=_score)
+        return candidates[:4]
 
     def synthesize_chat(
         self,
@@ -263,16 +277,19 @@ class GeminiProvider(BaseLLMProvider):
         self.analysis_mode = "deterministic_fallback"
 
         if allow_dynamic_model_discovery and last_code == "model_unavailable":
-            alt_model = self._pick_dynamic_fallback_model(self.model)
-            if alt_model:
+            for alt_model in self._rank_fallback_models(self.model):
                 self.model = alt_model
-                return self.synthesize_chat(
+                alt_reply = self.synthesize_chat(
                     system_prompt=system_prompt,
                     messages=messages,
                     temperature=temperature,
                     max_tokens=max_tokens,
                     allow_dynamic_model_discovery=False,
                 )
+                if alt_reply is not None:
+                    return alt_reply
+                if self.last_error_code not in ("model_unavailable", "quota_exceeded"):
+                    break
         return None
 
     def test_connection(self) -> Dict[str, Any]:
