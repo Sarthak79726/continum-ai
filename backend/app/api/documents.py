@@ -348,6 +348,7 @@ def preview_document(
         .all()
     )
     full_preview = doc.preview_text or "\n\n---\n\n".join(c.extracted_text for c in chunks)
+    distinct_pages = sorted({int(c.page_number or 1) for c in db.query(DocumentChunk).filter(DocumentChunk.document_id == document_id).all()})
     return {
         "id": doc.id,
         "filename": doc.filename,
@@ -357,7 +358,83 @@ def preview_document(
         "error_message": doc.error_message,
         "preview_text": full_preview,
         "total_chunks": db.query(func.count(DocumentChunk.id)).filter(DocumentChunk.document_id == document_id).scalar() or 0,
+        "indexing_diagnostics": {
+            "pages_extracted": len(distinct_pages),
+            "page_numbers": distinct_pages[:50],
+            "vector_store_provider": settings.VECTOR_STORE_PROVIDER,
+            "embedding_model": settings.EMBEDDING_MODEL,
+            "low_memory_mode": settings.LOW_MEMORY_MODE,
+        },
     }
+
+
+@router.post("/projects/{project_id}/documents/reindex-all")
+def reindex_all_project_documents(
+    project_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Re-extracts and repairs vector indexing across all uploaded non-GitHub project documents."""
+    check_project_access(
+        project_id,
+        current_user,
+        db,
+        allowed_roles=[UserRole.ADMIN.value, UserRole.PROJECT_MANAGER.value, UserRole.TEAM_MEMBER.value],
+    )
+    docs = (
+        db.query(Document)
+        .filter(Document.project_id == project_id, ~Document.filename.like("[GitHub] %"))
+        .all()
+    )
+    reindexed: List[Dict[str, Any]] = []
+    failed: List[Dict[str, Any]] = []
+    for doc in docs:
+        if not doc.storage_path or not os.path.exists(doc.storage_path):
+            failed.append({"document_id": doc.id, "filename": doc.filename, "reason": "Source file missing on disk."})
+            continue
+        vector_store.delete_document_chunks(doc.project_id, doc.id)
+        db.query(DocumentChunk).filter(DocumentChunk.document_id == doc.id).delete(synchronize_session=False)
+        doc.processing_status = DocumentStatus.PROCESSING.value
+        doc.error_message = None
+        db.commit()
+        try:
+            chunks_data = process_document_file(doc.storage_path, doc.file_type)
+            chunk_records = []
+            for c in chunks_data:
+                ch = DocumentChunk(
+                    document_id=doc.id,
+                    project_id=doc.project_id,
+                    chunk_index=c["chunk_index"],
+                    page_number=c.get("page_number", 1),
+                    section_title=c.get("section_title"),
+                    extracted_text=c["text"],
+                    token_count=c.get("token_count", 0),
+                )
+                db.add(ch)
+                chunk_records.append(ch)
+            db.commit()
+            payload = []
+            for ch in chunk_records:
+                db.refresh(ch)
+                payload.append({
+                    "id": str(ch.id),
+                    "text": ch.extracted_text,
+                    "document_id": doc.id,
+                    "filename": doc.filename,
+                    "page_number": ch.page_number,
+                    "chunk_index": ch.chunk_index,
+                })
+            vector_store.add_chunks(doc.project_id, payload)
+            doc.preview_text = "\n\n".join(c["text"] for c in chunks_data[:3])[:4000]
+            doc.processing_status = DocumentStatus.PROCESSED.value
+            db.commit()
+            reindexed.append({"document_id": doc.id, "filename": doc.filename, "chunks": len(chunk_records)})
+        except Exception as exc:
+            doc.processing_status = DocumentStatus.FAILED.value
+            doc.error_message = str(exc)
+            db.commit()
+            failed.append({"document_id": doc.id, "filename": doc.filename, "reason": str(exc)})
+    return {"project_id": project_id, "reindexed": reindexed, "failed": failed}
 
 
 @router.post("/documents/{document_id}/reindex", response_model=DocumentResponse)

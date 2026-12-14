@@ -15,7 +15,7 @@ class KnowledgeExtractor:
         self.project = project
         self.retriever = ProjectRetriever(db, project.id)
         self.verifier = EvidenceVerifier(db, project.id)
-        self.ai_engine = get_ai_engine()
+        self.ai_engine = get_ai_engine(db)
 
     def run_reconstruction(self, user_id: int) -> Dict[str, Any]:
         """

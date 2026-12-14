@@ -146,7 +146,7 @@ def _run_background_startup_tasks() -> None:
         from sqlalchemy import inspect as sa_inspect
         inspector = sa_inspect(engine)
         existing_tables = set(inspector.get_table_names())
-        if "alembic_version" in existing_tables and "users" in existing_tables and "background_jobs" in existing_tables:
+        if "alembic_version" in existing_tables and "users" in existing_tables and "background_jobs" in existing_tables and "platform_settings" in existing_tables:
             _startup_state["schema"] = "ready_migrated"
         else:
             Base.metadata.create_all(bind=engine)

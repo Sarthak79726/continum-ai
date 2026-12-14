@@ -4,7 +4,9 @@ from typing import Dict, Any, Optional
 
 from app.core.config import settings
 from app.core.dependencies import get_current_user, is_demo_account
-from app.models.all_models import AuditLog, User
+from app.models.all_models import AuditLog, PlatformSetting, User
+from app.core.security import encrypt_secret
+from app.services.ai_engine.provider import resolve_ai_configuration
 from sqlalchemy.orm import Session
 from app.database.session import get_db
 
@@ -19,9 +21,12 @@ class SettingsUpdate(BaseModel):
 
 @router.get("/status")
 def get_system_settings_status(
+    db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ) -> Dict[str, Any]:
-    has_api_key = bool(settings.AI_API_KEY and len(settings.AI_API_KEY.strip()) > 5)
+    cfg = resolve_ai_configuration(db)
+    has_api_key = bool(cfg["api_key"] and len(cfg["api_key"].strip()) > 5)
+    live_llm_ready = cfg["provider"] != "demo" and (has_api_key or cfg["provider"] == "ollama")
     
     is_postgres = settings.DATABASE_URL.startswith("postgresql")
     is_qdrant = settings.VECTOR_STORE_PROVIDER.lower().strip() == "qdrant" and bool(settings.QDRANT_URL.strip())
@@ -36,13 +41,14 @@ def get_system_settings_status(
             "role": current_user.role
         },
         "ai_engine": {
-            "provider": settings.AI_PROVIDER,
-            "model": settings.AI_MODEL,
+            "provider": cfg["provider"],
+            "model": cfg["model"],
             "embedding_model": settings.EMBEDDING_MODEL,
             "low_memory_mode": settings.LOW_MEMORY_MODE,
             "is_api_key_configured": has_api_key,
-            "mode": "Live AI API" if has_api_key else (
-                "Lightweight Vector Engine (Low-Memory Mode)" if settings.LOW_MEMORY_MODE else "SentenceTransformers / Local Engine"
+            "live_llm_ready": live_llm_ready,
+            "mode": "Live AI API" if live_llm_ready else (
+                "Extractive RAG Engine (Degraded Mode — No LLM Key Configured)"
             ),
             "provider_switchable": True
         },
@@ -71,6 +77,16 @@ def update_system_settings(
             detail="Only non-demo system administrators can modify platform AI settings."
         )
 
+    def _upsert_setting(key: str, val: Optional[str], is_secret: bool = False) -> None:
+        row = db.query(PlatformSetting).filter(PlatformSetting.setting_key == key).first()
+        if not row:
+            row = PlatformSetting(setting_key=key, setting_value=val, is_secret=is_secret, updated_by=current_user.id)
+            db.add(row)
+        else:
+            row.setting_value = val
+            row.is_secret = is_secret
+            row.updated_by = current_user.id
+
     if update_in.ai_provider:
         normalized_provider = update_in.ai_provider.lower().strip()
         if normalized_provider not in SUPPORTED_AI_PROVIDERS:
@@ -79,10 +95,15 @@ def update_system_settings(
                 detail=f"Unsupported AI provider '{normalized_provider}'. Choose from: {sorted(SUPPORTED_AI_PROVIDERS)}"
             )
         settings.AI_PROVIDER = normalized_provider
-    if update_in.ai_api_key is not None:
-        settings.AI_API_KEY = update_in.ai_api_key.strip()
+        _upsert_setting("ai_provider", normalized_provider, is_secret=False)
+    if update_in.ai_api_key is not None and update_in.ai_api_key.strip():
+        clean_key = update_in.ai_api_key.strip()
+        settings.AI_API_KEY = clean_key
+        _upsert_setting("ai_api_key", encrypt_secret(clean_key), is_secret=True)
     if update_in.ai_model:
-        settings.AI_MODEL = update_in.ai_model.strip()
+        clean_model = update_in.ai_model.strip()
+        settings.AI_MODEL = clean_model
+        _upsert_setting("ai_model", clean_model, is_secret=False)
 
     if hasattr(db, "add") and hasattr(db, "commit"):
         db.add(

@@ -52,7 +52,7 @@ export const AskProjectAIPage: React.FC = () => {
   const queryClient = useQueryClient();
 
   const [selectedEmployeeId, setSelectedEmployeeId] = useState<number | undefined>(undefined);
-  const [roleScope, setRoleScope] = useState<string>('BACKEND');
+  const [roleScope, setRoleScope] = useState<string>('ALL');
   const [activeConversationId, setActiveConversationId] = useState<number | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [question, setQuestion] = useState('');

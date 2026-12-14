@@ -13,7 +13,12 @@ def extract_pdf(file_path: str) -> List[Dict[str, Any]]:
         doc = pymupdf.open(file_path)
         for page_idx in range(len(doc)):
             page = doc[page_idx]
-            raw_text = page.get_text("text")
+            try:
+                raw_text = page.get_text("text", sort=True)
+            except TypeError:
+                raw_text = page.get_text("text")
+            if not raw_text.strip():
+                raw_text = page.get_text("text")
             
             # If standard text extraction yields nothing, attempt OCR
             if not raw_text.strip():

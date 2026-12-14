@@ -1,4 +1,5 @@
 import ast
+import hashlib
 import json
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -1130,8 +1131,7 @@ def _scan_security_and_debt_signals(files_by_path: Dict[str, str]) -> List[Dict[
         low_path = norm.lower()
         if _is_test_file(norm) or not low_path.endswith(code_exts):
             continue
-        lines = content.splitlines()
-        for lineno, line in enumerate(lines, start=1):
+        for lineno, line in enumerate(content.splitlines(), start=1):
             stripped = line.strip()
             if not stripped or stripped.startswith(("#", "//")):
                 continue
@@ -1337,20 +1337,26 @@ def reconstruct_architectural_decisions(
         lines = content.splitlines()
         for idx, raw_ln in enumerate(lines):
             ln = raw_ln.strip()
-            if re.match(r"^#{1,3}\s+(architecture|tech\s*stack|design|decision|models|pipeline|overview|deployment|database|api)", ln, re.I):
+            if re.match(r"^#{1,3}\s+(future|proposed|roadmap|planned|architecture|tech\s*stack|design|decision|models|pipeline|overview|deployment|database|api)", ln, re.I):
                 heading = re.sub(r"^#+\s*", "", ln).strip()
                 snippet_lines = [
                     x.strip() for x in lines[idx + 1: idx + 8]
                     if x.strip() and not x.strip().startswith("#")
                 ]
                 snippet = " ".join(snippet_lines)[:420]
+                title_low = heading.lower()
+                is_proposed = any(k in title_low for k in ("future", "proposed", "roadmap", "phase 2", "planned", "backlog"))
                 if len(snippet) >= 24:
                     _push(
-                        title=f"Documented {heading} ({doc_path})",
+                        title=f"{'Proposed / Future ' if is_proposed else 'Documented '}{heading} ({doc_path})",
                         description=snippet,
-                        reasoning=f"Confirmed directly from repository documentation `{doc_path}` under section `## {heading}`.",
-                        confidence_status="CONFIRMED",
-                        category="documentation",
+                        reasoning=(
+                            f"Explicitly described as future/proposed work in `{doc_path}` under `## {heading}` (not confirmed current implementation)."
+                            if is_proposed
+                            else f"Confirmed directly from repository documentation `{doc_path}` under section `## {heading}`."
+                        ),
+                        confidence_status="INFERRED" if is_proposed else "CONFIRMED",
+                        category="proposed_architecture" if is_proposed else "documentation",
                         source_reference=doc_path,
                         evidence_files=[doc_path],
                         evidence_snippet=snippet,
@@ -1669,27 +1675,53 @@ def _augment_extended_language_and_intelligence(
 
 
 def _classify_file_component(path: str, file_funcs: List[Dict[str, Any]], file_routes: List[Dict[str, Any]], file_models: List[Dict[str, Any]], file_imports: List[str]) -> Tuple[str, str, str]:
-    """Classifies a source/config file into a real architectural component tuple (comp_key, label, category_summary)."""
+    """Classifies a source/config file using actual AST imports, routes, and models rather than filenames alone."""
     low = path.replace("\\", "/").lower()
     base = low.rsplit("/", 1)[-1]
     imp_joined = " ".join(file_imports).lower()
 
+    web_api_indicators = (
+        "fastapi", "flask", "django", "starlette", "aiohttp", "tornado", "falcon", "sanic",
+        "express", "fastify", "@nestjs", "gin-gonic", "labstack/echo", "go-chi/chi",
+        "gorilla/mux", "spring-boot-starter-web", "org.springframework.web",
+    )
+    db_driver_indicators = (
+        "sqlalchemy", "sqlmodel", "sqlite3", "psycopg2", "psycopg", "asyncpg", "pymongo",
+        "motor", "prisma", "typeorm", "sequelize", "mongoose", "gorm.io", "database/sql",
+        "javax.persistence", "jakarta.persistence", "jdbc",
+    )
+    has_web_api = bool(file_routes) or any(tok in imp_joined for tok in web_api_indicators)
+    has_db_driver = any(tok in imp_joined for tok in db_driver_indicators)
+    has_streamlit = "streamlit" in imp_joined
+
     if _is_test_file(path):
         return ("testing", "Automated Test Suite", "Unit & integration test suites validating application behavior.")
-    if base in ("vercel.json", "render.yaml", "railway.json", "docker-compose.yml", "docker-compose.yaml", "procfile", "fly.toml") or base.startswith("dockerfile") or ".github/workflows/" in low or low == "api/index.py":
-        return ("deployment", "Deployment Infrastructure", "Cloud hosting configuration, serverless adapters, containers, and CI/CD pipelines.")
+    if base in ("vercel.json", "render.yaml", "railway.json", "docker-compose.yml", "docker-compose.yaml", "procfile", "fly.toml") or base.startswith("dockerfile") or ".github/workflows/" in low:
+        return ("deployment", "Deployment Infrastructure", "Cloud hosting configuration, containers, and CI/CD pipelines.")
+    if low == "api/index.py" and (has_web_api or not has_streamlit):
+        return ("deployment", "Deployment Infrastructure", "Serverless entrypoint adapter for cloud hosting.")
     if any(k in low for k in ("auth", "security", "jwt", "session", "permission", "rbac")):
         return ("auth", "Authentication & Security", "Identity, session management, JWT validation, and access control.")
+    if has_streamlit and not has_web_api:
+        return ("frontend", "Streamlit Prototype UI", "Interactive Streamlit prototype interface and visualization application (not a REST API).")
     if any(k in low for k in ("nlp", "sentiment", "tokenizer")) or any(k in imp_joined for k in ("vadersentiment", "textblob", "nltk", "spacy")):
         return ("nlp_engine", "NLP Engine", "Natural language processing, sentiment scoring, and text tokenization pipeline.")
-    if any(k in low for k in ("ml_trainer", "train", "inference", "predict")) or any(k in imp_joined for k in ("sklearn", "scikit-learn", "torch", "transformers", "xgboost")):
-        return ("ml_pipeline", "ML Pipeline", "Machine learning model training, serialization, feature vectorization, and evaluation.")
+    if any(k in low for k in ("ml_trainer", "train_", "training", "inference", "predict")) or any(k in imp_joined for k in ("sklearn", "scikit-learn", "torch", "transformers", "xgboost")):
+        is_training_only = ("train" in low and "predict" not in low and "inference" not in low and not file_routes)
+        desc = (
+            "Model training/experimentation script (verify whether active in runtime serving)."
+            if is_training_only
+            else "Machine learning pipeline, feature processing, and model evaluation."
+        )
+        return ("ml_pipeline", "ML Training & Modeling" if is_training_only else "ML Pipeline", desc)
     if any(k in low for k in ("parser", "exporter", "pdf", "docx", "chunker", "document_processor")):
-        return ("doc_processing", "Document Processing & Export", "Document extraction, batch parsing, and PDF/CSV report export services.")
-    if file_routes or base in ("main.py", "app.py", "server.py", "index.py") or "/api/" in low or "/routes/" in low or "/routers/" in low:
-        return ("backend_api", "Backend REST API", "HTTP API endpoints, request validation, middleware, and server entrypoint.")
-    if file_models or low.endswith(".sql") or "alembic" in low or any(k in low for k in ("/models/", "models.py", "/database/", "schema")):
+        return ("doc_processing", "Document Processing & Export", "Document extraction, batch parsing, and report export services.")
+    if has_web_api or (("/routes/" in low or "/routers/" in low) and not has_streamlit):
+        return ("backend_api", "Backend REST API", "HTTP API endpoints, request validation, middleware, and server handlers.")
+    if file_models or low.endswith(".sql") or "alembic" in low or has_db_driver or "/migrations/" in low:
         return ("database", "Database & Persistence", "Database schema definitions, ORM models, migrations, and storage queries.")
+    if ("schema" in low or "contract" in low) and any(k in imp_joined for k in ("pydantic", "dataclasses", "typing", "pandas", "numpy")):
+        return ("data_contracts", "Data & Feature Schemas", "Typed data validation, feature schemas, and structured contracts (not database storage).")
     if low.endswith((".tsx", ".jsx", ".css")) or low.startswith("frontend/"):
         return ("frontend", "Frontend Application", "Client user interface components, state management, and pages.")
     return ("core_services", "Core Application Modules", "Shared utilities, orchestration, and domain services.")
@@ -1737,7 +1769,26 @@ def analyze_repository_files(
     analyzed_languages: Set[str] = set()
     unsupported_files_count = 0
 
-    for path, content in files_by_path.items():
+    # Deduplicate identical source files by SHA-256 content hash while preserving canonical provenance
+    deduped_files: Dict[str, str] = {}
+    seen_hashes: Dict[str, str] = {}
+    duplicate_files: List[Dict[str, str]] = []
+    for path in sorted(files_by_path.keys(), key=lambda p: (len(p), p)):
+        content = files_by_path[path]
+        if not content:
+            continue
+        digest = hashlib.sha256(content.encode("utf-8", errors="ignore")).hexdigest()
+        if digest in seen_hashes:
+            duplicate_files.append({
+                "duplicate_path": path.replace("\\", "/"),
+                "canonical_path": seen_hashes[digest],
+                "content_sha256": digest[:16],
+            })
+            continue
+        seen_hashes[digest] = path.replace("\\", "/")
+        deduped_files[path] = content
+
+    for path, content in deduped_files.items():
         if not content:
             continue
         norm_path = path.replace("\\", "/")
@@ -1828,7 +1879,7 @@ def analyze_repository_files(
     # Determine test coverage per file and per route using both filename/stem AND test imports/calls
     all_test_files = [p for p in tree_paths if _is_test_file(p)]
     file_test_coverage: Dict[str, str] = {}
-    for path in files_by_path.keys():
+    for path in deduped_files.keys():
         if _is_test_file(path):
             file_test_coverage[path] = "TEST_FILE"
             continue
@@ -1870,7 +1921,7 @@ def analyze_repository_files(
                     break
         s["migration_script"] = matched_mig
 
-    manifests = _parse_dependencies_from_manifests(files_by_path)
+    manifests = _parse_dependencies_from_manifests(deduped_files)
     py_dep_names = {d["name"].lower() for d in manifests["python_dependencies"]} | {i.split(".")[0].lower() for i in all_imports}
     js_dep_names = {k.lower() for k in manifests["js_dependencies"].keys()}
 
@@ -1922,7 +1973,7 @@ def analyze_repository_files(
                 "evidence": f"Dataset file in {p}" + (f"; referenced by {', '.join(used_by)}" if used_by else ""),
             })
 
-    deployments = _extract_deployment_configs(files_by_path, tree_paths)
+    deployments = _extract_deployment_configs(deduped_files, tree_paths)
 
     # Dynamic Architectural Components (only created for detected modules/assets)
     comp_map: Dict[str, Dict[str, Any]] = {}
@@ -1938,7 +1989,7 @@ def analyze_repository_files(
             models_by_file.setdefault(sc["file_path"], []).append(sc)
 
     file_summaries: List[Dict[str, Any]] = []
-    for path in sorted(files_by_path.keys()):
+    for path in sorted(deduped_files.keys()):
         norm_p = path.replace("\\", "/")
         low_p = norm_p.lower()
         if not (low_p.endswith(SUPPORTED_PYTHON_EXTS + SUPPORTED_JS_TS_EXTS + SUPPORTED_SQL_EXTS) or any(d["file_path"] == norm_p for d in deployments)):
@@ -1964,7 +2015,7 @@ def analyze_repository_files(
             "file_path": norm_p,
             "component_key": comp_key,
             "component_name": comp_label,
-            "lines": len((files_by_path[path] or "").splitlines()),
+            "lines": len((deduped_files[path] or "").splitlines()),
             "functions_count": len(f_funcs),
             "routes_count": len(f_routes),
             "models_count": len(f_models),
@@ -1994,7 +2045,7 @@ def analyze_repository_files(
         })
 
     ext_intel = _augment_extended_language_and_intelligence(
-        files_by_path=files_by_path,
+        files_by_path=deduped_files,
         tree_paths=tree_paths,
         routes=routes,
         schemas=schemas,
@@ -2051,7 +2102,9 @@ def analyze_repository_files(
         architecture_layers.append(f"Automated Test Suite ({max(total_tests, len(all_test_files))} test definitions/files)")
 
     result_payload: Dict[str, Any] = {
-        "analyzed_files_count": len(files_by_path),
+        "analyzed_files_count": len(deduped_files),
+        "duplicate_files_skipped": len(duplicate_files),
+        "duplicate_files": duplicate_files[:25],
         "analyzed_languages": sorted(analyzed_languages),
         "unsupported_files_count": unsupported_files_count,
         "api_endpoints": routes,
@@ -2085,7 +2138,7 @@ def analyze_repository_files(
         "communication_patterns": ext_intel["communication_patterns"],
     }
     result_payload["architectural_decisions"] = reconstruct_architectural_decisions(
-        files_by_path=files_by_path,
+        files_by_path=deduped_files,
         analysis=result_payload,
         tree_paths=tree_paths,
     )

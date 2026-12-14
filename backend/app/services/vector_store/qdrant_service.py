@@ -314,15 +314,20 @@ class QdrantVectorStore:
             })
 
         try:
-            res = self._request_with_retry(
-                "PUT",
-                f"/collections/{col_name}/points?wait=true",
-                json={"points": points},
-                timeout=httpx.Timeout(connect=5.0, read=30.0, write=30.0, pool=5.0),
-            )
-            res.raise_for_status()
+            batch_size = 32
+            for start in range(0, len(points), batch_size):
+                batch = points[start: start + batch_size]
+                res = self._request_with_retry(
+                    "PUT",
+                    f"/collections/{col_name}/points?wait=true",
+                    json={"points": batch},
+                    timeout=httpx.Timeout(connect=5.0, read=30.0, write=30.0, pool=5.0),
+                )
+                res.raise_for_status()
         except Exception as e:
-            print(f"[QdrantVectorStore Warning] Upsert failed for project {project_id}: {self._redact_secrets(str(e))}")
+            err_detail = self._redact_secrets(str(e))
+            print(f"[QdrantVectorStore Error] Upsert failed for project {project_id}: {err_detail}")
+            raise RuntimeError(f"Qdrant vector indexing failed: {err_detail}") from e
 
     def search(
         self,

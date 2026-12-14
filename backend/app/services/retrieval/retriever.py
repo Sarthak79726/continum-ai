@@ -1,7 +1,38 @@
-from typing import List, Dict, Any, Optional
+import math
+import re
+from typing import List, Dict, Any, Optional, Set, Tuple
 from sqlalchemy.orm import Session
 from app.services.vector_store.chroma_service import vector_store
 from app.models.all_models import DocumentChunk, Document
+
+
+_STOPWORDS = {
+    "the", "and", "for", "with", "what", "when", "where", "which", "that", "this",
+    "these", "those", "from", "into", "about", "does", "did", "are", "was", "were",
+    "have", "has", "had", "how", "why", "who", "whom", "can", "could", "should",
+    "would", "will", "there", "their", "them", "they", "been", "being", "also",
+    "many", "much", "used", "using", "use", "part", "documented", "reported", "current",
+}
+
+
+def _tokenize_search_text(text: str) -> List[str]:
+    low = (text or "").lower()
+    # Preserve decimal numbers and comma-grouped integers cleanly (e.g. 73,440 -> 73440, 0.9167 -> 0.9167)
+    normalized = re.sub(r"(?<=\d),(?=\d)", "", low)
+    raw_tokens = re.findall(r"[a-z0-9]+(?:\.[0-9]+)?", normalized)
+    tokens: List[str] = []
+    for tok in raw_tokens:
+        if len(tok) < 2 or tok in _STOPWORDS:
+            continue
+        tokens.append(tok)
+        if len(tok) > 4 and tok.endswith("s") and not tok.endswith("ss"):
+            tokens.append(tok[:-1])
+        elif len(tok) > 5 and tok.endswith("ing"):
+            tokens.append(tok[:-3])
+        elif len(tok) > 4 and tok.endswith("ed"):
+            tokens.append(tok[:-2])
+    return tokens
+
 
 class ProjectRetriever:
     def __init__(self, db: Session, project_id: int):
@@ -11,132 +42,243 @@ class ProjectRetriever:
     def retrieve_relevant_chunks(
         self,
         query: str,
-        top_k: int = 8
+        top_k: int = 8,
+        contributor_files: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """
-        Retrieves top-k relevant chunks using vector search,
-        then hydrates with full document metadata from SQL database.
+        Genuine hybrid semantic + lexical BM25-inspired retriever across ALL project documents
+        (uploaded PDFs/DOCX/TXT/CSV + synced GitHub source files). Preserves strict project isolation,
+        page metadata, document provenance, and similarity score diagnostics.
         """
-        # Verify live SQL documents exist for this project before trusting disk vector cache
-        live_doc_ids = {
-            row[0]
-            for row in self.db.query(Document.id).filter(Document.project_id == self.project_id).all()
+        live_docs = (
+            self.db.query(Document)
+            .filter(Document.project_id == self.project_id)
+            .order_by(Document.id.desc())
+            .all()
+        )
+        if not live_docs:
+            return []
+
+        doc_by_id: Dict[int, Document] = {d.id: d for d in live_docs}
+        live_doc_ids = set(doc_by_id.keys())
+
+        # Keep latest version per filename preferred when deduplicating
+        latest_doc_for_name: Dict[str, int] = {}
+        for d in live_docs:
+            key = (d.filename or "").strip().lower()
+            if key and key not in latest_doc_for_name:
+                latest_doc_for_name[key] = d.id
+
+        q_low = (query or "").lower()
+        q_tokens_list = _tokenize_search_text(query)
+        q_tokens = set(q_tokens_list)
+        q_bigrams = {
+            f"{q_tokens_list[i]} {q_tokens_list[i + 1]}"
+            for i in range(len(q_tokens_list) - 1)
+            if q_tokens_list[i] != q_tokens_list[i + 1]
         }
-        vector_hits = (
-            vector_store.search(
+
+        explicit_doc_hits: Set[int] = set()
+        for did, dobj in doc_by_id.items():
+            fname_low = (dobj.filename or "").replace("[github] ", "").strip().lower()
+            stem = re.sub(r"[^a-z0-9]+", " ", fname_low.rsplit(".", 1)[0]).strip()
+            if fname_low and (fname_low in q_low or fname_low.replace("_", " ") in q_low):
+                explicit_doc_hits.add(did)
+            elif stem and len(stem) >= 4 and stem in re.sub(r"[^a-z0-9]+", " ", q_low):
+                explicit_doc_hits.add(did)
+            elif ".pdf" in q_low or "the pdf" in q_low or "document" in q_low or "uploaded" in q_low:
+                if (dobj.file_type or "").lower() == "pdf" or not (dobj.filename or "").startswith("[GitHub] "):
+                    explicit_doc_hits.add(did)
+
+        # 1. Semantic vector retrieval (Qdrant / Chroma), verified against live SQL Document IDs
+        vector_n = max(16, top_k * 3)
+        try:
+            vector_hits = vector_store.search(
                 project_id=self.project_id,
                 query=query,
-                n_results=top_k
+                n_results=vector_n,
             )
-            if live_doc_ids
-            else []
-        )
+        except Exception:
+            vector_hits = []
 
-        results: List[Dict[str, Any]] = []
+        vector_scores_by_chunk: Dict[str, float] = {}
+        candidates: Dict[str, Dict[str, Any]] = {}
+
         for hit in vector_hits:
-            hit_doc_id = hit.get("metadata", {}).get("document_id")
-            if hit_doc_id is not None and int(hit_doc_id) not in live_doc_ids:
-                continue
-            chunk_id_str = hit["chunk_id"]
+            hit_doc_id_raw = (hit.get("metadata") or {}).get("document_id")
             try:
-                chunk_id_int = int(chunk_id_str)
+                hit_doc_id = int(hit_doc_id_raw) if hit_doc_id_raw is not None else None
+            except (TypeError, ValueError):
+                hit_doc_id = None
+            if hit_doc_id is None or hit_doc_id not in live_doc_ids:
+                continue
+
+            d_obj = doc_by_id[hit_doc_id]
+            cid_str = str(hit.get("chunk_id") or "")
+            v_score = max(0.0, min(1.0, float(hit.get("score") or 0.0)))
+            chunk_record = None
+            try:
                 chunk_record = self.db.query(DocumentChunk).filter(
-                    DocumentChunk.id == chunk_id_int,
+                    DocumentChunk.id == int(cid_str),
                     DocumentChunk.project_id == self.project_id,
                 ).first()
-                if chunk_record:
-                    doc = self.db.query(Document).filter(Document.id == chunk_record.document_id).first()
-                    results.append({
-                        "chunk_id": chunk_record.id,
-                        "document_id": chunk_record.document_id,
-                        "document_name": doc.filename if doc else hit["metadata"].get("filename", "Unknown Doc"),
-                        "page_number": chunk_record.page_number,
-                        "text": chunk_record.extracted_text,
-                        "score": hit["score"]
-                    })
-                elif hit_doc_id is not None and int(hit_doc_id) in live_doc_ids:
-                    results.append({
-                        "chunk_id": chunk_id_str,
-                        "document_id": hit_doc_id,
-                        "document_name": hit["metadata"].get("filename", "Unknown Doc"),
-                        "page_number": hit["metadata"].get("page_number", 1),
-                        "text": hit["text"],
-                        "score": hit["score"]
-                    })
-            except Exception:
-                if hit_doc_id is not None and int(hit_doc_id) in live_doc_ids:
-                    results.append({
-                        "chunk_id": chunk_id_str,
-                        "document_id": hit_doc_id,
-                        "document_name": hit["metadata"].get("filename", "Unknown Doc"),
-                        "page_number": hit["metadata"].get("page_number", 1),
-                        "text": hit["text"],
-                        "score": hit["score"]
-                    })
+            except (TypeError, ValueError):
+                chunk_record = None
 
-        # Hybrid keyword expansion over SQL DocumentChunk (bridges semantic gaps & LOW_MEMORY_MODE)
-        seen_chunk_ids = {str(r.get("chunk_id")) for r in results}
-        q_tokens = [
-            tok.lower() for tok in (query or "").replace("?", " ").replace(",", " ").split()
-            if len(tok) >= 3 and tok.lower() not in {"the", "and", "for", "with", "what", "are", "how", "why", "which", "this", "that"}
-        ]
-        if q_tokens or len(results) < top_k:
-            all_proj_chunks = (
+            key = str(chunk_record.id) if chunk_record else cid_str
+            vector_scores_by_chunk[key] = max(vector_scores_by_chunk.get(key, 0.0), v_score)
+            candidates[key] = {
+                "chunk_id": chunk_record.id if chunk_record else cid_str,
+                "document_id": d_obj.id,
+                "document_name": d_obj.filename,
+                "file_type": (d_obj.file_type or "").lower(),
+                "is_uploaded": not (d_obj.filename or "").startswith("[GitHub] "),
+                "page_number": chunk_record.page_number if chunk_record else int((hit.get("metadata") or {}).get("page_number") or 1),
+                "section_title": chunk_record.section_title if chunk_record else None,
+                "text": chunk_record.extracted_text if chunk_record else str(hit.get("text") or ""),
+                "vector_score": round(v_score, 4),
+            }
+
+        # 2. Complete project-wide lexical scan across uploaded documents AND GitHub code chunks
+        # Never cut off newer uploaded PDFs behind older GitHub repo files.
+        uploaded_doc_ids = [d.id for d in live_docs if not (d.filename or "").startswith("[GitHub] ")]
+        github_doc_ids = [d.id for d in live_docs if (d.filename or "").startswith("[GitHub] ")]
+
+        all_scan_chunks: List[DocumentChunk] = []
+        if uploaded_doc_ids:
+            all_scan_chunks.extend(
                 self.db.query(DocumentChunk)
-                .filter(DocumentChunk.project_id == self.project_id)
-                .order_by(DocumentChunk.id.asc())
-                .limit(120)
+                .filter(DocumentChunk.project_id == self.project_id, DocumentChunk.document_id.in_(uploaded_doc_ids))
+                .order_by(DocumentChunk.document_id.desc(), DocumentChunk.chunk_index.asc())
+                .limit(600)
                 .all()
             )
-            doc_cache: Dict[int, str] = {}
-            scored_kw: List[tuple[float, DocumentChunk, str]] = []
-            arch_hints = ("readme", "architecture", "decision", "main.", "app.", "requirements", "package.json", "dockerfile", "vercel.json")
-            is_arch_query = any(k in (query or "").lower() for k in ("architect", "decision", "stack", "why", "design", "database", "schema", "deploy"))
-            for c in all_proj_chunks:
-                if str(c.id) in seen_chunk_ids:
-                    continue
-                if c.document_id not in doc_cache:
-                    d_obj = self.db.query(Document).filter(Document.id == c.document_id).first()
-                    doc_cache[c.document_id] = d_obj.filename if d_obj else "Document"
-                fname = doc_cache[c.document_id]
-                haystack = f"{fname} {c.section_title or ''} {c.extracted_text or ''}".lower()
-                overlap = sum(1 for tok in q_tokens if tok in haystack)
-                arch_boost = 0.35 if (is_arch_query and any(h in fname.lower() for h in arch_hints)) else 0.0
-                if "__repo_architecture_intelligence" in fname.lower() and is_arch_query:
-                    arch_boost += 0.6
-                if overlap > 0 or arch_boost > 0:
-                    kw_score = min(0.95, 0.45 + 0.12 * overlap + arch_boost)
-                    scored_kw.append((kw_score, c, fname))
-            scored_kw.sort(key=lambda item: item[0], reverse=True)
-            for sc, c, fname in scored_kw[: max(4, top_k - len(results))]:
-                seen_chunk_ids.add(str(c.id))
-                results.append({
-                    "chunk_id": c.id,
-                    "document_id": c.document_id,
+        if github_doc_ids:
+            all_scan_chunks.extend(
+                self.db.query(DocumentChunk)
+                .filter(DocumentChunk.project_id == self.project_id, DocumentChunk.document_id.in_(github_doc_ids))
+                .order_by(DocumentChunk.document_id.asc(), DocumentChunk.chunk_index.asc())
+                .limit(350)
+                .all()
+            )
+
+        # Compute rough collection document frequency for IDF weighting
+        doc_freq: Dict[str, int] = {}
+        chunk_tokens_cache: Dict[str, Tuple[Set[str], str]] = {}
+        for ch in all_scan_chunks:
+            ckey = str(ch.id)
+            d_obj = doc_by_id.get(ch.document_id)
+            fname = d_obj.filename if d_obj else ""
+            raw_txt = f"{fname} {ch.section_title or ''} {ch.extracted_text or ''}"
+            norm_hay = re.sub(r"(?<=\d),(?=\d)", "", raw_txt.lower())
+            toks = set(_tokenize_search_text(raw_txt))
+            chunk_tokens_cache[ckey] = (toks, norm_hay)
+            for t in q_tokens:
+                if t in toks:
+                    doc_freq[t] = doc_freq.get(t, 0) + 1
+
+        total_n = max(1, len(all_scan_chunks))
+        contrib_paths = [p.lower() for p in (contributor_files or []) if p]
+        is_arch_query = any(
+            k in q_low
+            for k in ("architect", "architecture", "decision", "tech stack", "migration", "database", "schema", "deploy", "component")
+        )
+        is_code_query = any(
+            k in q_low
+            for k in ("commit", "endpoint", "api route", "function", "class ", "pull request", ".py", ".tsx", ".ts", "github")
+        )
+
+        # 3. Score every chunk in unified hybrid space
+        for ch in all_scan_chunks:
+            ckey = str(ch.id)
+            d_obj = doc_by_id.get(ch.document_id)
+            if not d_obj:
+                continue
+            fname = d_obj.filename or "Document"
+            is_uploaded = not fname.startswith("[GitHub] ")
+            if ckey not in candidates:
+                candidates[ckey] = {
+                    "chunk_id": ch.id,
+                    "document_id": ch.document_id,
                     "document_name": fname,
-                    "page_number": c.page_number,
-                    "text": c.extracted_text,
-                    "score": round(sc, 3),
-                })
+                    "file_type": (d_obj.file_type or "").lower(),
+                    "is_uploaded": is_uploaded,
+                    "page_number": ch.page_number or 1,
+                    "section_title": ch.section_title,
+                    "text": ch.extracted_text or "",
+                    "vector_score": round(vector_scores_by_chunk.get(ckey, 0.0), 4),
+                }
 
-        # Fallback: if both vector and keyword returned nothing, surface earliest indexed chunks
-        if not results:
-            db_chunks = self.db.query(DocumentChunk).filter(
-                DocumentChunk.project_id == self.project_id
-            ).limit(top_k).all()
-            for c in db_chunks:
-                doc = self.db.query(Document).filter(Document.id == c.document_id).first()
-                results.append({
-                    "chunk_id": c.id,
-                    "document_id": c.document_id,
-                    "document_name": doc.filename if doc else "Document",
-                    "page_number": c.page_number,
-                    "text": c.extracted_text,
-                    "score": 0.6,
-                })
+        scored_results: List[Dict[str, Any]] = []
+        seen_text_sigs: Set[str] = set()
 
-        results.sort(key=lambda r: float(r.get("score") or 0), reverse=True)
-        return results[:top_k]
+        for ckey, cand in candidates.items():
+            toks_tup = chunk_tokens_cache.get(ckey)
+            if not toks_tup:
+                raw_txt = f"{cand['document_name']} {cand.get('section_title') or ''} {cand['text']}"
+                toks_tup = (set(_tokenize_search_text(raw_txt)), re.sub(r"(?<=\d),(?=\d)", "", raw_txt.lower()))
+            chunk_toks, norm_hay = toks_tup
+
+            # IDF-weighted lexical match (gives higher value to rare technical terms like wesad, xgboost, geofence, 73440)
+            idf_sum = 0.0
+            idf_max = 0.0
+            matched_terms = 0
+            for t in q_tokens:
+                idf = math.log((total_n + 1.0) / (doc_freq.get(t, 0) + 1.0)) + 0.5
+                idf_max += idf
+                if t in chunk_toks:
+                    idf_sum += idf
+                    matched_terms += 1
+            kw_score = (idf_sum / idf_max) if idf_max > 0 else 0.0
+
+            bigram_hits = sum(1 for bg in q_bigrams if bg in norm_hay)
+            bigram_boost = min(0.35, 0.16 * bigram_hits)
+
+            # Filename / explicit PDF / uploaded priority
+            meta_boost = 0.0
+            if cand["document_id"] in explicit_doc_hits:
+                meta_boost += 0.35
+            fname_low = cand["document_name"].lower()
+            if cand["is_uploaded"] and not is_code_query:
+                meta_boost += 0.08
+            if is_arch_query and any(h in fname_low for h in ("readme", "architecture", "decision", "__repo_architecture", ".pdf")):
+                meta_boost += 0.06
+            if "__repo_architecture_intelligence" in fname_low and matched_terms == 0 and cand["vector_score"] < 0.3:
+                meta_boost -= 0.08
+            if contrib_paths and any(cp in fname_low for cp in contrib_paths):
+                meta_boost += 0.18
+
+            # Version dedup penalty for superseded copies of same filename
+            is_latest_version = latest_doc_for_name.get(fname_low) == cand["document_id"]
+            if not is_latest_version:
+                meta_boost -= 0.15
+
+            v_sc = float(cand.get("vector_score") or 0.0)
+            # Combine semantic vector + weighted lexical + bigram + metadata relevance
+            combined = (0.35 * v_sc) + (0.65 * kw_score) + bigram_boost + meta_boost
+            if matched_terms == 0 and v_sc < 0.25 and not explicit_doc_hits:
+                # Weak baseline match when query has tokens and zero term overlap
+                combined *= 0.6
+
+            cand["keyword_score"] = round(kw_score, 4)
+            cand["matched_terms"] = matched_terms
+            cand["score"] = round(max(0.0, combined), 4)
+            scored_results.append(cand)
+
+        scored_results.sort(key=lambda r: (float(r.get("score") or 0.0), int(r.get("matched_terms") or 0)), reverse=True)
+
+        deduped_out: List[Dict[str, Any]] = []
+        for item in scored_results:
+            sig = re.sub(r"\s+", " ", (item.get("text") or "").strip().lower())[:160]
+            if sig and sig in seen_text_sigs:
+                continue
+            if sig:
+                seen_text_sigs.add(sig)
+            deduped_out.append(item)
+            if len(deduped_out) >= top_k:
+                break
+
+        return deduped_out
 
     def format_context_for_prompt(self, chunks: List[Dict[str, Any]]) -> str:
         """

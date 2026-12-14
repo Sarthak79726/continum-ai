@@ -92,21 +92,25 @@ def ask_project_ai(
     check_project_access(req.project_id, current_user, db)
     eff_role = get_effective_project_role(req.project_id, current_user, db)
 
+    conv_id_val = conversation_id if isinstance(conversation_id, int) else None
+
     res = ask_ai_service.answer_question(
         project_id=req.project_id,
         question=req.question,
-        role_scope=req.role_scope or "BACKEND",
+        role_scope=req.role_scope or "ALL",
         employee_id=req.employee_id,
         db=db,
         caller_role=eff_role,
+        conversation_id=conv_id_val,
+        user_id=current_user.id,
     )
 
     # Persist conversation thread cleanly
     try:
         conv = None
-        if conversation_id is not None:
+        if conv_id_val is not None:
             conv = db.query(AskAIConversation).filter(
-                AskAIConversation.id == conversation_id,
+                AskAIConversation.id == conv_id_val,
                 AskAIConversation.project_id == req.project_id,
                 AskAIConversation.user_id == current_user.id,
             ).first()

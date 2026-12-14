@@ -20,7 +20,9 @@ import { SkeletonBlock } from '../components/common/Skeleton';
 const MODEL_PRESETS: Record<string, string[]> = {
   demo: ['local-minilm-v2'],
   gemini: ['gemini-2.0-flash', 'gemini-1.5-flash', 'gemini-1.5-pro'],
+  groq: ['llama-3.3-70b-versatile', 'mixtral-8x7b-32768'],
   openai: ['gpt-4o-mini', 'gpt-4o', 'gpt-4.1-mini'],
+  anthropic: ['claude-3-5-sonnet-latest'],
 };
 
 export const SettingsPage: React.FC = () => {
@@ -165,9 +167,11 @@ export const SettingsPage: React.FC = () => {
                 onChange={(e) => handleProviderChange(e.target.value)}
                 className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-teal-500 font-medium disabled:opacity-60"
               >
-                <option value="demo">Deterministic Local / SentenceTransformers (Offline)</option>
+                <option value="demo">Deterministic Extractive RAG (No LLM Key)</option>
                 <option value="gemini">Google Gemini API (Live LLM)</option>
+                <option value="groq">Groq Cloud API (Live LLM)</option>
                 <option value="openai">OpenAI API (Live LLM)</option>
+                <option value="anthropic">Anthropic Claude API (Live LLM)</option>
               </select>
             </div>
 

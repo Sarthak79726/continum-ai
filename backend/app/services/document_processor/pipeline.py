@@ -27,8 +27,8 @@ def process_document_file(file_path: str, file_type: str) -> List[Dict[str, Any]
     else:
         raise ValueError(f"Unsupported file format: '.{ext}'. Supported formats: PDF, DOCX, TXT, CSV.")
 
-    # Divide extracted pages into semantic chunks
-    chunks = chunk_document_pages(pages, chunk_size=600, chunk_overlap=120)
+    # Divide extracted pages into larger coherent semantic chunks preserving equations and tables
+    chunks = chunk_document_pages(pages, chunk_size=1100, chunk_overlap=220)
     
     if not chunks:
         raise ValueError("Document processing produced 0 usable text chunks.")

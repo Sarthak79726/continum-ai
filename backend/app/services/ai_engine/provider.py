@@ -1,5 +1,7 @@
 import json
+import os
 import re
+import time
 from typing import Dict, Any, List, Optional
 from abc import ABC, abstractmethod
 import httpx
@@ -14,6 +16,9 @@ class BaseLLMProvider(ABC):
     provider_name: str = "deterministic_local"
     analysis_mode: str = "deterministic_local"
     fallback_reason: Optional[str] = None
+    last_call_status: str = "not_called"
+    last_error: Optional[str] = None
+    last_latency_ms: Optional[float] = None
 
     @abstractmethod
     def generate_structured_reconstruction(
@@ -25,37 +30,81 @@ class BaseLLMProvider(ABC):
         pass
 
     def synthesize_text(self, system_prompt: str, user_prompt: str) -> Optional[str]:
+        return self.synthesize_chat(system_prompt, [{"role": "user", "content": user_prompt}])
+
+    def synthesize_chat(
+        self,
+        system_prompt: str,
+        messages: List[Dict[str, str]],
+        temperature: float = 0.15,
+        max_tokens: int = 1200,
+    ) -> Optional[str]:
+        self.last_call_status = "disabled_no_llm_configured"
         return None
 
 class GeminiProvider(BaseLLMProvider):
     provider_name = "gemini"
     analysis_mode = "llm_verified"
 
-    def __init__(self, api_key: str, model: str = "gemini-1.5-flash"):
+    def __init__(self, api_key: str, model: str = "gemini-2.0-flash"):
         self.api_key = api_key
-        self.model = model
+        self.model = model or "gemini-2.0-flash"
 
-    def synthesize_text(self, system_prompt: str, user_prompt: str) -> Optional[str]:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
-        payload = {
-            "system_instruction": {"parts": [{"text": system_prompt}]},
-            "contents": [{"parts": [{"text": user_prompt}]}],
-            "generationConfig": {"temperature": 0.15},
-        }
-        try:
-            with httpx.Client(timeout=30.0) as client:
-                resp = client.post(
-                    url,
-                    headers={"x-goog-api-key": self.api_key, "Content-Type": "application/json"},
-                    json=payload,
-                )
-                resp.raise_for_status()
-                return resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-        except Exception as e:
-            err_msg = str(e).replace(self.api_key, "[REDACTED]") if self.api_key else str(e)
-            self.fallback_reason = f"GeminiProvider fallback ({type(e).__name__}: {err_msg})"
-            self.analysis_mode = "deterministic_fallback"
+    def synthesize_chat(
+        self,
+        system_prompt: str,
+        messages: List[Dict[str, str]],
+        temperature: float = 0.15,
+        max_tokens: int = 1200,
+    ) -> Optional[str]:
+        contents = []
+        for m in messages:
+            role = "model" if m.get("role") == "assistant" else "user"
+            txt = str(m.get("content") or "").strip()
+            if txt:
+                contents.append({"role": role, "parts": [{"text": txt}]})
+        if not contents:
             return None
+
+        candidate_models = [self.model]
+        if self.model == "gemini-1.5-flash":
+            candidate_models.append("gemini-2.0-flash")
+
+        t0 = time.perf_counter()
+        last_err: Optional[str] = None
+        with httpx.Client(timeout=30.0) as client:
+            for model_id in candidate_models:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent"
+                payload = {
+                    "system_instruction": {"parts": [{"text": system_prompt}]},
+                    "contents": contents,
+                    "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens},
+                }
+                try:
+                    resp = client.post(
+                        url,
+                        headers={"x-goog-api-key": self.api_key, "Content-Type": "application/json"},
+                        json=payload,
+                    )
+                    if resp.status_code == 404 and model_id != candidate_models[-1]:
+                        continue
+                    resp.raise_for_status()
+                    text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                    self.last_latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+                    self.last_call_status = "success"
+                    self.last_error = None
+                    self.model = model_id
+                    return text
+                except Exception as e:
+                    raw_msg = str(e).replace(self.api_key, "[REDACTED]") if self.api_key else str(e)
+                    last_err = f"{type(e).__name__}: {raw_msg[:160]}"
+
+        self.last_latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+        self.last_call_status = "error"
+        self.last_error = last_err or "Gemini request failed"
+        self.fallback_reason = f"GeminiProvider fallback ({self.last_error})"
+        self.analysis_mode = "deterministic_fallback"
+        return None
 
     def generate_structured_reconstruction(
         self,
@@ -111,20 +160,41 @@ class OpenAIProvider(BaseLLMProvider):
         self.model = model
         self.base_url = base_url
 
-    def synthesize_text(self, system_prompt: str, user_prompt: str) -> Optional[str]:
+    def synthesize_chat(
+        self,
+        system_prompt: str,
+        messages: List[Dict[str, str]],
+        temperature: float = 0.15,
+        max_tokens: int = 1200,
+    ) -> Optional[str]:
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+        chat_msgs = [{"role": "system", "content": system_prompt}]
+        for m in messages:
+            role = "assistant" if m.get("role") == "assistant" else "user"
+            txt = str(m.get("content") or "").strip()
+            if txt:
+                chat_msgs.append({"role": role, "content": txt})
         payload = {
             "model": self.model,
-            "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
-            "temperature": 0.15,
+            "messages": chat_msgs,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
         }
+        t0 = time.perf_counter()
         try:
             with httpx.Client(timeout=30.0) as client:
                 resp = client.post(f"{self.base_url}/chat/completions", headers=headers, json=payload)
                 resp.raise_for_status()
+                self.last_latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+                self.last_call_status = "success"
+                self.last_error = None
                 return resp.json()["choices"][0]["message"]["content"]
         except Exception as e:
-            self.fallback_reason = f"OpenAIProvider error ({type(e).__name__})"
+            raw_msg = str(e).replace(self.api_key, "[REDACTED]") if self.api_key else str(e)
+            self.last_latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+            self.last_call_status = "error"
+            self.last_error = f"{type(e).__name__}: {raw_msg[:160]}"
+            self.fallback_reason = f"{self.provider_name} error ({type(e).__name__})"
             self.analysis_mode = "deterministic_fallback"
             return None
 
@@ -170,25 +240,43 @@ class AnthropicProvider(BaseLLMProvider):
         self.api_key = api_key
         self.model = model
 
-    def synthesize_text(self, system_prompt: str, user_prompt: str) -> Optional[str]:
+    def synthesize_chat(
+        self,
+        system_prompt: str,
+        messages: List[Dict[str, str]],
+        temperature: float = 0.15,
+        max_tokens: int = 1200,
+    ) -> Optional[str]:
         headers = {
             "x-api-key": self.api_key,
             "anthropic-version": "2023-06-01",
             "Content-Type": "application/json",
         }
+        chat_msgs = [
+            {"role": ("assistant" if m.get("role") == "assistant" else "user"), "content": str(m.get("content") or "")}
+            for m in messages if str(m.get("content") or "").strip()
+        ]
         payload = {
             "model": self.model,
-            "max_tokens": 2048,
+            "max_tokens": max_tokens,
             "system": system_prompt,
-            "messages": [{"role": "user", "content": user_prompt}],
-            "temperature": 0.15,
+            "messages": chat_msgs,
+            "temperature": temperature,
         }
+        t0 = time.perf_counter()
         try:
             with httpx.Client(timeout=45.0) as client:
                 resp = client.post("https://api.anthropic.com/v1/messages", headers=headers, json=payload)
                 resp.raise_for_status()
+                self.last_latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+                self.last_call_status = "success"
+                self.last_error = None
                 return resp.json()["content"][0]["text"]
         except Exception as e:
+            raw_msg = str(e).replace(self.api_key, "[REDACTED]") if self.api_key else str(e)
+            self.last_latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+            self.last_call_status = "error"
+            self.last_error = f"{type(e).__name__}: {raw_msg[:160]}"
             self.analysis_mode = "deterministic_fallback"
             self.fallback_reason = f"AnthropicProvider error ({type(e).__name__})"
             return None
@@ -221,21 +309,32 @@ class OllamaProvider(BaseLLMProvider):
         self.model = model
         self.base_url = base_url.rstrip("/")
 
-    def synthesize_text(self, system_prompt: str, user_prompt: str) -> Optional[str]:
-        payload = {
-            "model": self.model,
-            "stream": False,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-        }
+    def synthesize_chat(
+        self,
+        system_prompt: str,
+        messages: List[Dict[str, str]],
+        temperature: float = 0.15,
+        max_tokens: int = 1200,
+    ) -> Optional[str]:
+        chat_msgs = [{"role": "system", "content": system_prompt}]
+        for m in messages:
+            role = "assistant" if m.get("role") == "assistant" else "user"
+            txt = str(m.get("content") or "").strip()
+            if txt:
+                chat_msgs.append({"role": role, "content": txt})
+        payload = {"model": self.model, "stream": False, "messages": chat_msgs}
+        t0 = time.perf_counter()
         try:
             with httpx.Client(timeout=45.0) as client:
                 resp = client.post(f"{self.base_url}/api/chat", json=payload)
                 resp.raise_for_status()
+                self.last_latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+                self.last_call_status = "success"
                 return resp.json()["message"]["content"]
         except Exception as e:
+            self.last_latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+            self.last_call_status = "error"
+            self.last_error = type(e).__name__
             self.analysis_mode = "deterministic_fallback"
             self.fallback_reason = f"OllamaProvider unreachable ({type(e).__name__})"
             return None
@@ -471,24 +570,86 @@ class DeterministicLocalExtractor(BaseLLMProvider):
             "recommended_next_actions": recommended_actions
         }
 
-def get_ai_engine() -> BaseLLMProvider:
-    import os
-    provider = settings.AI_PROVIDER.lower().strip()
-    api_key = settings.AI_API_KEY.strip()
+def resolve_ai_configuration(db: Optional[Any] = None) -> Dict[str, Any]:
+    """
+    Resolves active LLM configuration securely:
+    1. Runtime/env `AI_PROVIDER` + `AI_API_KEY` (or persisted DB `platform_settings`)
+    2. Standard provider-specific env vars (`GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`)
+    """
+    provider = (settings.AI_PROVIDER or "demo").lower().strip()
+    api_key = (settings.AI_API_KEY or "").strip()
+    model = (settings.AI_MODEL or "").strip()
+
+    if db is not None:
+        try:
+            from app.models.all_models import PlatformSetting
+            from app.core.security import decrypt_secret
+            rows = db.query(PlatformSetting).filter(
+                PlatformSetting.setting_key.in_(["ai_provider", "ai_model", "ai_api_key"])
+            ).all()
+            kv = {r.setting_key: r for r in rows}
+            if kv.get("ai_provider") and kv["ai_provider"].setting_value:
+                db_prov = kv["ai_provider"].setting_value.lower().strip()
+                if provider == "demo" or not api_key:
+                    provider = db_prov
+            if kv.get("ai_model") and kv["ai_model"].setting_value:
+                model = kv["ai_model"].setting_value.strip()
+            if not api_key and kv.get("ai_api_key") and kv["ai_api_key"].setting_value:
+                api_key = (decrypt_secret(kv["ai_api_key"].setting_value) or "").strip()
+        except Exception:
+            pass
+
+    if not api_key:
+        env_fallbacks = [
+            ("gemini", os.environ.get("GEMINI_API_KEY", "").strip(), "gemini-2.0-flash"),
+            ("groq", os.environ.get("GROQ_API_KEY", "").strip(), "llama-3.3-70b-versatile"),
+            ("openai", os.environ.get("OPENAI_API_KEY", "").strip(), "gpt-4o-mini"),
+            ("anthropic", os.environ.get("ANTHROPIC_API_KEY", "").strip(), "claude-3-5-sonnet-latest"),
+        ]
+        for prov_name, prov_key, def_model in env_fallbacks:
+            if prov_key and (provider in ("demo", prov_name)):
+                provider = prov_name
+                api_key = prov_key
+                if not model or (prov_name != "gemini" and model.startswith("gemini")):
+                    model = def_model
+                break
+
+    if not model:
+        defaults = {
+            "gemini": "gemini-2.0-flash",
+            "groq": "llama-3.3-70b-versatile",
+            "openai": "gpt-4o-mini",
+            "anthropic": "claude-3-5-sonnet-latest",
+            "ollama": "llama3.1",
+        }
+        model = defaults.get(provider, "gemini-2.0-flash")
+
+    return {"provider": provider, "api_key": api_key, "model": model}
+
+
+def get_ai_engine(db: Optional[Any] = None) -> BaseLLMProvider:
+    cfg = resolve_ai_configuration(db)
+    provider = cfg["provider"]
+    api_key = cfg["api_key"]
+    model = cfg["model"]
 
     if provider == "gemini" and api_key:
-        return GeminiProvider(api_key=api_key, model=settings.AI_MODEL)
+        return GeminiProvider(api_key=api_key, model=model)
     elif provider in ["openai", "groq"] and api_key:
         base_url = "https://api.groq.com/openai/v1" if provider == "groq" else "https://api.openai.com/v1"
-        p = OpenAIProvider(api_key=api_key, model=settings.AI_MODEL, base_url=base_url)
+        if provider == "groq" and model.startswith("gemini"):
+            model = "llama-3.3-70b-versatile"
+        elif provider == "openai" and model.startswith("gemini"):
+            model = "gpt-4o-mini"
+        p = OpenAIProvider(api_key=api_key, model=model, base_url=base_url)
         p.provider_name = provider
         return p
     elif provider == "anthropic" and api_key:
-        return AnthropicProvider(api_key=api_key, model=settings.AI_MODEL)
+        return AnthropicProvider(api_key=api_key, model=model if "claude" in model else "claude-3-5-sonnet-latest")
     elif provider == "ollama":
         ollama_host = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
-        return OllamaProvider(model=settings.AI_MODEL or "llama3.1", base_url=ollama_host)
+        return OllamaProvider(model=model or "llama3.1", base_url=ollama_host)
 
-    # Default to DeterministicLocalExtractor
+    # Default to DeterministicLocalExtractor (degraded mode without external LLM)
     return DeterministicLocalExtractor()
 
