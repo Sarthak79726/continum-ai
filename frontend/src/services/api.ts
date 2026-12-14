@@ -530,6 +530,10 @@ export const settingsApi = {
     api.get<any>('/settings/status').then((res) => res.data),
   update: (data: { ai_provider?: string; ai_api_key?: string; ai_model?: string }) =>
     api.put<any>('/settings', data).then((res) => res.data),
+  testGemini: () =>
+    api.post<any>('/settings/test-gemini').then((res) => res.data),
+  getDiagnostics: (verify = true) =>
+    api.get<any>('/settings/diagnostics', { params: { verify } }).then((res) => res.data),
 };
 
 export const employeeApi = {

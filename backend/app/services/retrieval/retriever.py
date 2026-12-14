@@ -267,13 +267,47 @@ class ProjectRetriever:
 
         scored_results.sort(key=lambda r: (float(r.get("score") or 0.0), int(r.get("matched_terms") or 0)), reverse=True)
 
+        has_strong_uploaded_hit = any(
+            r.get("is_uploaded")
+            and (int(r.get("matched_terms") or 0) >= 2 or float(r.get("score") or 0.0) >= 0.65)
+            for r in scored_results
+        )
+
         deduped_out: List[Dict[str, Any]] = []
+        selected_toks_by_doc: Dict[str, List[Tuple[int, Set[str]]]] = {}
+
         for item in scored_results:
-            sig = re.sub(r"\s+", " ", (item.get("text") or "").strip().lower())[:160]
+            m_terms = int(item.get("matched_terms") or 0)
+            v_score = float(item.get("vector_score") or 0.0)
+
+            # Drop unrelated zero-overlap noise (e.g., irrelevant repo code snippets) when strong evidence matched
+            if has_strong_uploaded_hit and not is_code_query and m_terms == 0 and v_score < 0.35 and not explicit_doc_hits:
+                continue
+            if has_strong_uploaded_hit and not is_code_query and not item.get("is_uploaded") and m_terms < 2 and float(item.get("score") or 0.0) < 0.55:
+                continue
+
+            raw_text = (item.get("text") or "").strip()
+            sig = re.sub(r"\s+", " ", raw_text.lower())[:160]
             if sig and sig in seen_text_sigs:
                 continue
+
+            doc_key = (item.get("document_name") or "").lower()
+            page_no = int(item.get("page_number") or 1)
+            item_toks = set(_tokenize_search_text(raw_text))
+            is_near_dup = False
+            if item_toks and doc_key in selected_toks_by_doc:
+                for prev_page, prev_toks in selected_toks_by_doc[doc_key]:
+                    if abs(prev_page - page_no) <= 1 and prev_toks:
+                        overlap = len(item_toks & prev_toks) / max(1, min(len(item_toks), len(prev_toks)))
+                        if overlap >= 0.72:
+                            is_near_dup = True
+                            break
+            if is_near_dup:
+                continue
+
             if sig:
                 seen_text_sigs.add(sig)
+            selected_toks_by_doc.setdefault(doc_key, []).append((page_no, item_toks))
             deduped_out.append(item)
             if len(deduped_out) >= top_k:
                 break

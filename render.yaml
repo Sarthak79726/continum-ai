@@ -32,11 +32,11 @@ services:
       - key: LOW_MEMORY_MODE
         value: "true"  # Recommended for Render Free (512 MB RAM); set to "false" on >=2 GB plans
       - key: AI_PROVIDER
-        value: demo
+        value: gemini
       - key: AI_API_KEY
-        sync: false  # Optional: Gemini / OpenAI / Groq API key
+        sync: false  # Required for live Gemini synthesis: set Google Gemini API key in Render Dashboard
       - key: AI_MODEL
-        value: gemini-2.0-flash
+        value: gemini-2.5-flash
       - key: CHROMA_PERSIST_DIRECTORY
         value: ./chroma_data
       - key: UPLOAD_DIRECTORY

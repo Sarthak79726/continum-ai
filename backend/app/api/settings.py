@@ -1,4 +1,5 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+import os
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 from typing import Dict, Any, Optional
 
@@ -6,13 +7,17 @@ from app.core.config import settings
 from app.core.dependencies import get_current_user, is_demo_account
 from app.models.all_models import AuditLog, PlatformSetting, User
 from app.core.security import encrypt_secret
-from app.services.ai_engine.provider import resolve_ai_configuration
+from app.services.ai_engine.provider import (
+    _redact_api_key,
+    get_ai_engine,
+    resolve_ai_configuration,
+)
 from sqlalchemy.orm import Session
 from app.database.session import get_db
 
 router = APIRouter(prefix="/settings", tags=["Settings"])
 
-SUPPORTED_AI_PROVIDERS = {"demo", "gemini", "openai", "groq", "anthropic", "ollama"}
+SUPPORTED_AI_PROVIDERS = {"gemini", "demo"}
 
 class SettingsUpdate(BaseModel):
     ai_provider: Optional[str] = None
@@ -24,9 +29,10 @@ def get_system_settings_status(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ) -> Dict[str, Any]:
-    cfg = resolve_ai_configuration(db)
+    db_sess = db if hasattr(db, "query") else None
+    cfg = resolve_ai_configuration(db_sess)
     has_api_key = bool(cfg["api_key"] and len(cfg["api_key"].strip()) > 5)
-    live_llm_ready = cfg["provider"] != "demo" and (has_api_key or cfg["provider"] == "ollama")
+    live_llm_ready = cfg["provider"] == "gemini" and has_api_key
     
     is_postgres = settings.DATABASE_URL.startswith("postgresql")
     is_qdrant = settings.VECTOR_STORE_PROVIDER.lower().strip() == "qdrant" and bool(settings.QDRANT_URL.strip())
@@ -43,12 +49,14 @@ def get_system_settings_status(
         "ai_engine": {
             "provider": cfg["provider"],
             "model": cfg["model"],
+            "config_source": cfg.get("config_source", "unset"),
             "embedding_model": settings.EMBEDDING_MODEL,
             "low_memory_mode": settings.LOW_MEMORY_MODE,
             "is_api_key_configured": has_api_key,
             "live_llm_ready": live_llm_ready,
-            "mode": "Live AI API" if live_llm_ready else (
-                "Extractive RAG Engine (Degraded Mode — No LLM Key Configured)"
+            "provider_exclusivity": "google_gemini_only",
+            "mode": "Live Google Gemini API" if live_llm_ready else (
+                "Extractive RAG Engine (Degraded Mode — No Gemini Key Configured)"
             ),
             "provider_switchable": True
         },
@@ -92,7 +100,10 @@ def update_system_settings(
         if normalized_provider not in SUPPORTED_AI_PROVIDERS:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Unsupported AI provider '{normalized_provider}'. Choose from: {sorted(SUPPORTED_AI_PROVIDERS)}"
+                detail=(
+                    f"Unsupported AI provider '{normalized_provider}'. "
+                    f"Continuum AI uses Google Gemini exclusively: choose from {sorted(SUPPORTED_AI_PROVIDERS)}."
+                ),
             )
         settings.AI_PROVIDER = normalized_provider
         _upsert_setting("ai_provider", normalized_provider, is_secret=False)
@@ -115,10 +126,115 @@ def update_system_settings(
         )
         db.commit()
 
+    resolved = resolve_ai_configuration(db if hasattr(db, "query") else None)
     return {
         "status": "success",
         "message": "AI Engine settings updated successfully.",
-        "ai_provider": settings.AI_PROVIDER,
-        "ai_model": settings.AI_MODEL,
-        "is_api_key_configured": bool(settings.AI_API_KEY)
+        "ai_provider": resolved["provider"],
+        "ai_model": resolved["model"],
+        "config_source": resolved.get("config_source", "unset"),
+        "is_api_key_configured": bool(resolved.get("api_key")),
     }
+
+
+def _run_gemini_connection_probe(db_sess: Optional[Session], verify: bool = True) -> Dict[str, Any]:
+    cfg = resolve_ai_configuration(db_sess)
+    has_key = bool(cfg["api_key"] and len(cfg["api_key"].strip()) > 5)
+    env_flags = {
+        "AI_PROVIDER_set": bool(os.environ.get("AI_PROVIDER", "").strip()),
+        "AI_API_KEY_set": bool(os.environ.get("AI_API_KEY", "").strip()),
+        "GEMINI_API_KEY_set": bool(os.environ.get("GEMINI_API_KEY", "").strip()),
+        "AI_MODEL_set": bool(os.environ.get("AI_MODEL", "").strip()),
+        "GEMINI_MODEL_set": bool(os.environ.get("GEMINI_MODEL", "").strip()),
+    }
+
+    if not has_key:
+        return {
+            "ok": False,
+            "provider": cfg["provider"],
+            "model": cfg["model"],
+            "api_key_configured": False,
+            "config_source": cfg.get("config_source", "unset"),
+            "live_llm_ready": False,
+            "connection_status": "provider_not_configured",
+            "error_code": "provider_not_configured",
+            "error_detail": "No Gemini API key configured in AI_API_KEY, GEMINI_API_KEY, or encrypted database settings.",
+            "http_status": None,
+            "latency_ms": 0.0,
+            "env_vars_detected": env_flags,
+        }
+
+    if not verify:
+        return {
+            "ok": True,
+            "provider": cfg["provider"],
+            "model": cfg["model"],
+            "api_key_configured": True,
+            "config_source": cfg.get("config_source", "unset"),
+            "live_llm_ready": True,
+            "connection_status": "configured_untested",
+            "error_code": None,
+            "error_detail": None,
+            "http_status": None,
+            "latency_ms": None,
+            "env_vars_detected": env_flags,
+        }
+
+    engine = get_ai_engine(db_sess)
+    if not hasattr(engine, "test_connection"):
+        return {
+            "ok": False,
+            "provider": cfg["provider"],
+            "model": cfg["model"],
+            "api_key_configured": has_key,
+            "config_source": cfg.get("config_source", "unset"),
+            "live_llm_ready": False,
+            "connection_status": "provider_not_configured",
+            "error_code": "provider_not_configured",
+            "error_detail": "Active AI engine does not support live Gemini connection checks.",
+            "http_status": None,
+            "latency_ms": 0.0,
+            "env_vars_detected": env_flags,
+        }
+
+    probe = engine.test_connection()
+    ok = bool(probe.get("connected") or probe.get("ok"))
+    err_code = probe.get("error_code")
+    raw_err = probe.get("error_detail")
+    err_detail = _redact_api_key(str(raw_err), cfg["api_key"]) if raw_err else None
+    return {
+        "ok": ok,
+        "provider": "gemini",
+        "model": probe.get("model") or cfg["model"],
+        "api_key_configured": True,
+        "config_source": cfg.get("config_source", "unset"),
+        "live_llm_ready": ok,
+        "connection_status": "connected" if ok else (err_code or "failed"),
+        "error_code": err_code,
+        "error_detail": err_detail,
+        "http_status": probe.get("http_status"),
+        "latency_ms": probe.get("latency_ms"),
+        "response_preview": probe.get("response_preview") if ok else None,
+        "env_vars_detected": env_flags,
+    }
+
+
+@router.post("/test-gemini")
+def test_gemini_connection(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Perform a live Gemini generateContent test call and report granular status."""
+    db_sess = db if hasattr(db, "query") else None
+    return _run_gemini_connection_probe(db_sess, verify=True)
+
+
+@router.get("/diagnostics")
+def get_ai_provider_diagnostics(
+    verify: bool = Query(default=True, description="Run live generateContent connectivity probe when key is present"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Secure provider diagnostics endpoint (never exposes API keys)."""
+    db_sess = db if hasattr(db, "query") else None
+    return _run_gemini_connection_probe(db_sess, verify=verify)

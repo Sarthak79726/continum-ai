@@ -10,6 +10,7 @@ import {
   CheckCircle2,
   AlertCircle,
   Lock,
+  Activity,
 } from 'lucide-react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { settingsApi } from '../services/api';
@@ -18,22 +19,20 @@ import { Badge } from '../components/common/Badge';
 import { SkeletonBlock } from '../components/common/Skeleton';
 
 const MODEL_PRESETS: Record<string, string[]> = {
+  gemini: ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash', 'gemini-1.5-pro'],
   demo: ['local-minilm-v2'],
-  gemini: ['gemini-2.0-flash', 'gemini-1.5-flash', 'gemini-1.5-pro'],
-  groq: ['llama-3.3-70b-versatile', 'mixtral-8x7b-32768'],
-  openai: ['gpt-4o-mini', 'gpt-4o', 'gpt-4.1-mini'],
-  anthropic: ['claude-3-5-sonnet-latest'],
 };
 
 export const SettingsPage: React.FC = () => {
   const { user, logout } = useAuth();
   const queryClient = useQueryClient();
 
-  const [provider, setProvider] = useState('demo');
+  const [provider, setProvider] = useState('gemini');
   const [apiKey, setApiKey] = useState('');
-  const [model, setModel] = useState('local-minilm-v2');
+  const [model, setModel] = useState('gemini-2.5-flash');
   const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [probeResult, setProbeResult] = useState<any | null>(null);
 
   const settingsQuery = useQuery({
     queryKey: queryKeys.settings,
@@ -44,10 +43,25 @@ export const SettingsPage: React.FC = () => {
   useEffect(() => {
     const data = settingsQuery.data;
     if (data?.ai_engine) {
-      setProvider(data.ai_engine.provider || 'demo');
-      setModel(data.ai_engine.model || 'local-minilm-v2');
+      setProvider(data.ai_engine.provider || 'gemini');
+      setModel(data.ai_engine.model || 'gemini-2.5-flash');
     }
   }, [settingsQuery.data]);
+
+  const testGeminiMutation = useMutation({
+    mutationFn: () => settingsApi.testGemini(),
+    onSuccess: (data) => {
+      setProbeResult(data);
+    },
+    onError: (err: any) => {
+      setProbeResult({
+        ok: false,
+        connection_status: 'request_failed',
+        error_code: 'request_failed',
+        error_detail: err?.response?.data?.detail || err?.message || 'Failed to reach backend test endpoint.',
+      });
+    },
+  });
 
   const handleProviderChange = (nextProvider: string) => {
     setProvider(nextProvider);
@@ -167,23 +181,20 @@ export const SettingsPage: React.FC = () => {
                 onChange={(e) => handleProviderChange(e.target.value)}
                 className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-teal-500 font-medium disabled:opacity-60"
               >
-                <option value="demo">Deterministic Extractive RAG (No LLM Key)</option>
-                <option value="gemini">Google Gemini API (Live LLM)</option>
-                <option value="groq">Groq Cloud API (Live LLM)</option>
-                <option value="openai">OpenAI API (Live LLM)</option>
-                <option value="anthropic">Anthropic Claude API (Live LLM)</option>
+                <option value="gemini">Google Gemini API (Live LLM — Exclusive)</option>
+                <option value="demo">Deterministic Extractive RAG (Offline Fallback)</option>
               </select>
             </div>
 
             <div>
-              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Inference Model</label>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Gemini Model</label>
               <input
                 type="text"
                 list="model-presets"
                 disabled={!canEditSettings}
                 value={model}
                 onChange={(e) => setModel(e.target.value)}
-                placeholder="gemini-2.0-flash / gpt-4o-mini"
+                placeholder="gemini-2.5-flash"
                 className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-teal-500 font-mono disabled:opacity-60"
               />
               <datalist id="model-presets">
@@ -210,8 +221,18 @@ export const SettingsPage: React.FC = () => {
             </div>
           </div>
 
-          {canEditSettings && (
-            <div className="flex justify-end">
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <button
+              type="button"
+              onClick={() => testGeminiMutation.mutate()}
+              disabled={testGeminiMutation.isPending}
+              className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 font-semibold rounded-lg text-xs flex items-center gap-1.5 transition-colors disabled:opacity-50"
+            >
+              <Activity className="w-3.5 h-3.5 text-teal-700" />
+              {testGeminiMutation.isPending ? 'Testing Gemini generateContent...' : 'Test Gemini Connection'}
+            </button>
+
+            {canEditSettings && (
               <button
                 type="submit"
                 disabled={updateMutation.isPending}
@@ -220,9 +241,40 @@ export const SettingsPage: React.FC = () => {
                 <Save className="w-3.5 h-3.5" />
                 {updateMutation.isPending ? 'Updating...' : 'Save AI Configuration'}
               </button>
-            </div>
-          )}
+            )}
+          </div>
         </form>
+
+        {probeResult && (
+          <div
+            className={`mb-4 p-3 rounded-lg border text-xs space-y-1 ${
+              probeResult.ok
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                : 'bg-rose-50 border-rose-200 text-rose-900'
+            }`}
+          >
+            <div className="flex items-center justify-between font-semibold">
+              <span className="flex items-center gap-1.5">
+                {probeResult.ok ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                )}
+                {probeResult.ok
+                  ? `Live Gemini Connected (${probeResult.model})`
+                  : `Gemini Connection Failed (${probeResult.error_code || probeResult.connection_status})`}
+              </span>
+              {typeof probeResult.latency_ms === 'number' && (
+                <span className="font-mono text-[11px]">{Math.round(probeResult.latency_ms)} ms</span>
+              )}
+            </div>
+            <div className="text-[11px] font-mono opacity-85">
+              Source: {probeResult.config_source || statusData?.ai_engine?.config_source || 'unknown'}
+              {probeResult.http_status ? ` · HTTP ${probeResult.http_status}` : ''}
+              {probeResult.error_detail ? ` · ${probeResult.error_detail}` : ''}
+            </div>
+          </div>
+        )}
 
         <div className="p-3 bg-slate-50 rounded-lg border border-slate-200 text-[11px] text-slate-600 space-y-1">
           <div className="flex items-center gap-1 font-semibold text-slate-800">

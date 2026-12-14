@@ -17,8 +17,11 @@ class BaseLLMProvider(ABC):
     analysis_mode: str = "deterministic_local"
     fallback_reason: Optional[str] = None
     last_call_status: str = "not_called"
+    last_error_code: Optional[str] = None
     last_error: Optional[str] = None
+    last_http_status: Optional[int] = None
     last_latency_ms: Optional[float] = None
+    last_attempts: int = 0
 
     @abstractmethod
     def generate_structured_reconstruction(
@@ -39,16 +42,77 @@ class BaseLLMProvider(ABC):
         temperature: float = 0.15,
         max_tokens: int = 1200,
     ) -> Optional[str]:
-        self.last_call_status = "disabled_no_llm_configured"
+        self.last_call_status = "error"
+        self.last_error_code = "provider_not_configured"
+        self.last_error = "No external Gemini API key configured."
         return None
+
+    def test_connection(self) -> Dict[str, Any]:
+        return {
+            "connected": False,
+            "provider": self.provider_name,
+            "model": None,
+            "api_key_configured": False,
+            "status": "not_configured",
+            "error_code": "provider_not_configured",
+            "error_detail": "No Gemini API key configured in AI_API_KEY or GEMINI_API_KEY.",
+            "http_status": None,
+            "latency_ms": 0.0,
+        }
+
+
+def _redact_api_key(text: Any, api_key: Optional[str]) -> str:
+    msg = str(text or "")
+    if api_key:
+        msg = msg.replace(api_key, "[REDACTED]")
+    msg = re.sub(r"AIza[0-9A-Za-z\-_]{10,}", "[REDACTED]", msg)
+    return msg
+
 
 class GeminiProvider(BaseLLMProvider):
     provider_name = "gemini"
     analysis_mode = "llm_verified"
 
-    def __init__(self, api_key: str, model: str = "gemini-2.0-flash"):
-        self.api_key = api_key
-        self.model = model or "gemini-2.0-flash"
+    def __init__(self, api_key: str, model: str = "gemini-2.5-flash", retry_backoff_base: float = 0.6):
+        self.api_key = (api_key or "").strip()
+        self.model = (model or "gemini-2.5-flash").strip()
+        self.retry_backoff_base = float(retry_backoff_base)
+
+    def _classify_http_failure(self, status_code: int, body_text: str) -> tuple[str, str, bool]:
+        low = (body_text or "").lower()
+        clean_snippet = _redact_api_key(body_text, self.api_key).replace("\n", " ").strip()[:180]
+        if status_code in (401, 403) or (
+            status_code == 400 and any(k in low for k in ("api_key_invalid", "api key not valid", "invalid api key", "api key expired"))
+        ):
+            return ("invalid_api_key", f"Gemini API key was rejected (HTTP {status_code}).", False)
+        if status_code == 404 or (
+            status_code == 400 and any(k in low for k in ("is not found", "not supported for generatecontent", "unknown model", "models/"))
+        ):
+            return ("model_unavailable", f"Gemini model '{self.model}' is unavailable (HTTP {status_code}).", False)
+        if status_code == 429 or any(k in low for k in ("resource_exhausted", "quota", "rate limit")):
+            return ("quota_exceeded", "Gemini API quota or rate limit exceeded (HTTP 429).", True)
+        if status_code in (500, 502, 503, 504):
+            return ("provider_temporarily_unavailable", f"Gemini service temporarily unavailable (HTTP {status_code}).", True)
+        return ("response_parsing_failure", f"Gemini rejected request (HTTP {status_code}): {clean_snippet}", False)
+
+    def _extract_gemini_text(self, data: Any) -> tuple[Optional[str], Optional[str], Optional[str]]:
+        if not isinstance(data, dict):
+            return (None, "response_parsing_failure", "Gemini returned non-object JSON payload.")
+        candidates = data.get("candidates")
+        if not isinstance(candidates, list) or not candidates:
+            feedback = data.get("promptFeedback") or {}
+            block_reason = feedback.get("blockReason") if isinstance(feedback, dict) else None
+            detail = f"Gemini returned empty candidates (blockReason={block_reason})." if block_reason else "Gemini returned no response candidates."
+            return (None, "empty_api_response", detail)
+        cand0 = candidates[0] if isinstance(candidates[0], dict) else {}
+        content = cand0.get("content") if isinstance(cand0.get("content"), dict) else {}
+        parts = content.get("parts") if isinstance(content.get("parts"), list) else []
+        texts = [str(p.get("text")) for p in parts if isinstance(p, dict) and p.get("text")]
+        joined = "".join(texts).strip()
+        if not joined:
+            fin_reason = cand0.get("finishReason")
+            return (None, "empty_api_response", f"Gemini returned empty text (finishReason={fin_reason}).")
+        return (joined, None, None)
 
     def synthesize_chat(
         self,
@@ -57,6 +121,14 @@ class GeminiProvider(BaseLLMProvider):
         temperature: float = 0.15,
         max_tokens: int = 1200,
     ) -> Optional[str]:
+        if not self.api_key:
+            self.last_call_status = "error"
+            self.last_error_code = "provider_not_configured"
+            self.last_error = "Gemini API key is missing."
+            self.fallback_reason = self.last_error
+            self.analysis_mode = "deterministic_fallback"
+            return None
+
         contents = []
         for m in messages:
             role = "model" if m.get("role") == "assistant" else "user"
@@ -66,45 +138,122 @@ class GeminiProvider(BaseLLMProvider):
         if not contents:
             return None
 
-        candidate_models = [self.model]
-        if self.model == "gemini-1.5-flash":
-            candidate_models.append("gemini-2.0-flash")
-
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
+        payload = {
+            "system_instruction": {"parts": [{"text": system_prompt}]},
+            "contents": contents,
+            "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens},
+        }
+        timeout_cfg = httpx.Timeout(connect=5.0, read=25.0, write=10.0, pool=5.0)
+        max_attempts = 3
         t0 = time.perf_counter()
-        last_err: Optional[str] = None
-        with httpx.Client(timeout=30.0) as client:
-            for model_id in candidate_models:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent"
-                payload = {
-                    "system_instruction": {"parts": [{"text": system_prompt}]},
-                    "contents": contents,
-                    "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens},
-                }
+
+        last_code = "provider_temporarily_unavailable"
+        last_detail = "Gemini request failed."
+        last_http: Optional[int] = None
+
+        with httpx.Client(timeout=timeout_cfg) as client:
+            for attempt in range(max_attempts):
+                self.last_attempts = attempt + 1
                 try:
                     resp = client.post(
                         url,
                         headers={"x-goog-api-key": self.api_key, "Content-Type": "application/json"},
                         json=payload,
                     )
-                    if resp.status_code == 404 and model_id != candidate_models[-1]:
+                    last_http = resp.status_code
+                    if resp.status_code != 200:
+                        code, detail, retryable = self._classify_http_failure(resp.status_code, resp.text)
+                        last_code, last_detail = code, detail
+                        if retryable and attempt < max_attempts - 1:
+                            if self.retry_backoff_base > 0:
+                                time.sleep(self.retry_backoff_base * (2 ** attempt))
+                            continue
+                        break
+
+                    try:
+                        parsed = resp.json()
+                    except Exception as json_exc:
+                        last_code = "response_parsing_failure"
+                        last_detail = f"Invalid JSON from Gemini API ({type(json_exc).__name__})."
+                        break
+
+                    text, err_code, err_detail = self._extract_gemini_text(parsed)
+                    if text is not None:
+                        self.last_latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+                        self.last_call_status = "success"
+                        self.last_error_code = None
+                        self.last_error = None
+                        self.last_http_status = 200
+                        self.fallback_reason = None
+                        self.analysis_mode = "llm_verified"
+                        return text
+
+                    last_code = err_code or "empty_api_response"
+                    last_detail = err_detail or "Gemini returned an empty response."
+                    break
+
+                except httpx.TimeoutException:
+                    last_code = "request_timeout"
+                    last_detail = f"Gemini request timed out using model '{self.model}'."
+                    if attempt < max_attempts - 1 and self.retry_backoff_base > 0:
+                        time.sleep(self.retry_backoff_base * (2 ** attempt))
                         continue
-                    resp.raise_for_status()
-                    text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-                    self.last_latency_ms = round((time.perf_counter() - t0) * 1000, 1)
-                    self.last_call_status = "success"
-                    self.last_error = None
-                    self.model = model_id
-                    return text
-                except Exception as e:
-                    raw_msg = str(e).replace(self.api_key, "[REDACTED]") if self.api_key else str(e)
-                    last_err = f"{type(e).__name__}: {raw_msg[:160]}"
+                    if attempt < max_attempts - 1:
+                        continue
+                except httpx.TransportError as tex:
+                    last_code = "provider_temporarily_unavailable"
+                    last_detail = f"Network error reaching Gemini API ({type(tex).__name__})."
+                    if attempt < max_attempts - 1:
+                        if self.retry_backoff_base > 0:
+                            time.sleep(self.retry_backoff_base * (2 ** attempt))
+                        continue
+                except Exception as exc:
+                    last_code = "response_parsing_failure"
+                    last_detail = f"Unexpected Gemini client error ({type(exc).__name__}): {_redact_api_key(str(exc), self.api_key)[:140]}"
+                    break
 
         self.last_latency_ms = round((time.perf_counter() - t0) * 1000, 1)
         self.last_call_status = "error"
-        self.last_error = last_err or "Gemini request failed"
-        self.fallback_reason = f"GeminiProvider fallback ({self.last_error})"
+        self.last_error_code = last_code
+        self.last_error = last_detail
+        self.last_http_status = last_http
+        self.fallback_reason = f"{last_code}: {last_detail}"
         self.analysis_mode = "deterministic_fallback"
         return None
+
+    def test_connection(self) -> Dict[str, Any]:
+        """Executes a live lightweight Gemini generateContent ping (never exposes API keys)."""
+        if not self.api_key:
+            return {
+                "connected": False,
+                "provider": "gemini",
+                "model": self.model,
+                "api_key_configured": False,
+                "status": "not_configured",
+                "error_code": "provider_not_configured",
+                "error_detail": "Gemini API key is not configured.",
+                "http_status": None,
+                "latency_ms": 0.0,
+            }
+        reply = self.synthesize_chat(
+            system_prompt="Connection health probe. Reply briefly.",
+            messages=[{"role": "user", "content": "Reply with OK."}],
+            temperature=0.0,
+            max_tokens=16,
+        )
+        connected = bool(reply and self.last_call_status == "success")
+        return {
+            "connected": connected,
+            "provider": "gemini",
+            "model": self.model,
+            "api_key_configured": True,
+            "status": "connected" if connected else "error",
+            "error_code": None if connected else self.last_error_code,
+            "error_detail": None if connected else self.last_error,
+            "http_status": self.last_http_status,
+            "latency_ms": self.last_latency_ms,
+        }
 
     def generate_structured_reconstruction(
         self,
@@ -572,15 +721,20 @@ class DeterministicLocalExtractor(BaseLLMProvider):
 
 def resolve_ai_configuration(db: Optional[Any] = None) -> Dict[str, Any]:
     """
-    Resolves active LLM configuration securely:
-    1. Runtime/env `AI_PROVIDER` + `AI_API_KEY` (or persisted DB `platform_settings`)
-    2. Standard provider-specific env vars (`GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`)
+    Resolves Google Gemini configuration with strict precedence:
+    1. Backend environment variables (os.environ AI_API_KEY / GEMINI_API_KEY, AI_MODEL / GEMINI_MODEL, AI_PROVIDER)
+    2. Runtime Settings mutations (via admin API / tests)
+    3. Persisted DB PlatformSetting table (never overriding explicit env vars)
+    Uses Google Gemini exclusively whenever an API key is configured.
     """
-    provider = (settings.AI_PROVIDER or "demo").lower().strip()
-    api_key = (settings.AI_API_KEY or "").strip()
-    model = (settings.AI_MODEL or "").strip()
+    env_provider = os.environ.get("AI_PROVIDER", "").strip().lower()
+    env_api_key = (os.environ.get("AI_API_KEY") or os.environ.get("GEMINI_API_KEY") or "").strip()
+    env_model = (os.environ.get("AI_MODEL") or os.environ.get("GEMINI_MODEL") or "").strip()
 
-    if db is not None:
+    db_prov = ""
+    db_model = ""
+    db_key = ""
+    if db is not None and hasattr(db, "query"):
         try:
             from app.models.all_models import PlatformSetting
             from app.core.security import decrypt_secret
@@ -590,84 +744,69 @@ def resolve_ai_configuration(db: Optional[Any] = None) -> Dict[str, Any]:
             kv = {r.setting_key: r for r in rows}
             if kv.get("ai_provider") and kv["ai_provider"].setting_value:
                 db_prov = kv["ai_provider"].setting_value.lower().strip()
-                if provider == "demo" or not api_key:
-                    provider = db_prov
             if kv.get("ai_model") and kv["ai_model"].setting_value:
-                model = kv["ai_model"].setting_value.strip()
-            if not api_key and kv.get("ai_api_key") and kv["ai_api_key"].setting_value:
-                api_key = (decrypt_secret(kv["ai_api_key"].setting_value) or "").strip()
+                db_model = kv["ai_model"].setting_value.strip()
+            if kv.get("ai_api_key") and kv["ai_api_key"].setting_value:
+                db_key = (decrypt_secret(kv["ai_api_key"].setting_value) or "").strip()
         except Exception:
             pass
 
-    if provider == "demo" and api_key and len(api_key) > 5:
-        if api_key.startswith("AIza"):
-            provider = "gemini"
-        elif api_key.startswith("gsk_"):
-            provider = "groq"
-        elif api_key.startswith("sk-ant-"):
-            provider = "anthropic"
-        elif api_key.startswith("sk-"):
-            provider = "openai"
-        elif "gemini" in model.lower():
-            provider = "gemini"
-        elif "gpt" in model.lower():
-            provider = "openai"
-        elif "claude" in model.lower():
-            provider = "anthropic"
-        elif any(k in model.lower() for k in ("llama", "mixtral")):
-            provider = "groq"
+    runtime_key = (settings.AI_API_KEY or "").strip()
+    runtime_prov = (settings.AI_PROVIDER or "gemini").lower().strip()
+    runtime_model = (settings.AI_MODEL or "").strip()
 
-    if not api_key:
-        env_fallbacks = [
-            ("gemini", os.environ.get("GEMINI_API_KEY", "").strip(), "gemini-2.0-flash"),
-            ("groq", os.environ.get("GROQ_API_KEY", "").strip(), "llama-3.3-70b-versatile"),
-            ("openai", os.environ.get("OPENAI_API_KEY", "").strip(), "gpt-4o-mini"),
-            ("anthropic", os.environ.get("ANTHROPIC_API_KEY", "").strip(), "claude-3-5-sonnet-latest"),
-        ]
-        for prov_name, prov_key, def_model in env_fallbacks:
-            if prov_key and (provider in ("demo", prov_name)):
-                provider = prov_name
-                api_key = prov_key
-                if not model or (prov_name != "gemini" and model.startswith("gemini")):
-                    model = def_model
-                break
+    # Resolve API key: environment takes highest priority over DB/defaults
+    if env_api_key:
+        api_key = env_api_key
+        config_source = "environment"
+    elif runtime_key:
+        api_key = runtime_key
+        config_source = "runtime_memory" if not db_key else "database"
+    elif db_key:
+        api_key = db_key
+        config_source = "database"
+    else:
+        api_key = ""
+        config_source = "unset"
 
-    if not model:
-        defaults = {
-            "gemini": "gemini-2.0-flash",
-            "groq": "llama-3.3-70b-versatile",
-            "openai": "gpt-4o-mini",
-            "anthropic": "claude-3-5-sonnet-latest",
-            "ollama": "llama3.1",
-        }
-        model = defaults.get(provider, "gemini-2.0-flash")
+    # Resolve Model: explicit env var ALWAYS wins over stale DB values
+    if env_model:
+        model = env_model
+    elif runtime_model and runtime_model != "all-MiniLM-L6-v2":
+        model = runtime_model
+    elif db_model:
+        model = db_model
+    else:
+        model = runtime_model or "gemini-2.5-flash"
 
-    return {"provider": provider, "api_key": api_key, "model": model}
+    # Enforce Google Gemini exclusively (never allow demo default to suppress an active key)
+    if api_key and len(api_key) > 5:
+        provider = "gemini"
+        if not model or model in ("local-minilm-v2", "all-MiniLM-L6-v2"):
+            model = "gemini-2.5-flash"
+    else:
+        raw_prov = env_provider or db_prov or runtime_prov
+        provider = "demo" if raw_prov in ("demo", "deterministic_local", "disabled", "") else "gemini"
+
+    return {
+        "provider": provider,
+        "api_key": api_key,
+        "model": model,
+        "config_source": config_source,
+    }
 
 
 def get_ai_engine(db: Optional[Any] = None) -> BaseLLMProvider:
     cfg = resolve_ai_configuration(db)
-    provider = cfg["provider"]
     api_key = cfg["api_key"]
     model = cfg["model"]
 
-    if provider == "gemini" and api_key:
+    if api_key and len(api_key) > 5:
         return GeminiProvider(api_key=api_key, model=model)
-    elif provider in ["openai", "groq"] and api_key:
-        base_url = "https://api.groq.com/openai/v1" if provider == "groq" else "https://api.openai.com/v1"
-        if provider == "groq" and model.startswith("gemini"):
-            model = "llama-3.3-70b-versatile"
-        elif provider == "openai" and model.startswith("gemini"):
-            model = "gpt-4o-mini"
-        p = OpenAIProvider(api_key=api_key, model=model, base_url=base_url)
-        p.provider_name = provider
-        return p
-    elif provider == "anthropic" and api_key:
-        return AnthropicProvider(api_key=api_key, model=model if "claude" in model else "claude-3-5-sonnet-latest")
-    elif provider == "ollama":
-        ollama_host = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
-        return OllamaProvider(model=model or "llama3.1", base_url=ollama_host)
 
-    # Default to DeterministicLocalExtractor (degraded mode without external LLM)
-    return DeterministicLocalExtractor()
+    # Default to DeterministicLocalExtractor when no Gemini key is configured
+    det = DeterministicLocalExtractor()
+    det.last_error_code = "provider_not_configured"
+    det.last_error = "No Gemini API key configured in AI_API_KEY or GEMINI_API_KEY."
+    return det
 

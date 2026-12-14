@@ -20,10 +20,10 @@ class Settings(BaseSettings):
     MAX_LOGIN_ATTEMPTS: int = 5
     LOCKOUT_MINUTES: int = 15
 
-    # AI & Embedding Configuration
-    AI_PROVIDER: str = "demo"  # options: demo, gemini, openai, anthropic, groq, ollama
+    # AI & Embedding Configuration (Google Gemini exclusive live LLM)
+    AI_PROVIDER: str = "gemini"  # gemini | demo (extractive fallback only when unconfigured)
     AI_API_KEY: str = ""
-    AI_MODEL: str = "gemini-1.5-flash"
+    AI_MODEL: str = "gemini-2.5-flash"
     EMBEDDING_MODEL: str = "all-MiniLM-L6-v2"
     LOW_MEMORY_MODE: bool = False  # Set true on <=512MB RAM plans to avoid PyTorch OOM
     AUTO_SEED_DEMO: bool = True    # Background-seeds baseline demo account/project when DB is empty

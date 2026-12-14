@@ -336,15 +336,17 @@ def test_multimodal_pdf_17_regression_and_followup_and_isolation():
             assert "dual-branch" in clean_next["answer"].lower()
             assert "not documented" not in clean_next["answer"].lower()
 
-            # Auto-detect provider from API key prefix even if AI_PROVIDER defaulted to 'demo'
+            # Enforce Google Gemini exclusively whenever an API key is configured
             from app.core.config import settings as _cfg
             from app.services.ai_engine.provider import resolve_ai_configuration
             _cfg.AI_PROVIDER = "demo"
             _cfg.AI_API_KEY = "AIzaTestPrefixKey12345"
             assert resolve_ai_configuration()["provider"] == "gemini"
-            _cfg.AI_API_KEY = "gsk_TestPrefixKey12345"
-            assert resolve_ai_configuration()["provider"] == "groq"
+            _cfg.AI_PROVIDER = "gemini"
+            _cfg.AI_API_KEY = "another-gemini-test-key"
+            assert resolve_ai_configuration()["provider"] == "gemini"
             _cfg.AI_API_KEY = ""
+            _cfg.AI_PROVIDER = "demo"
 
             # Live LLM provider verification (mocked Gemini REST endpoint + persisted PlatformSetting)
             with patch("app.services.ai_engine.provider.httpx.Client") as mock_http_cls:
