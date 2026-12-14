@@ -114,12 +114,53 @@ class GeminiProvider(BaseLLMProvider):
             return (None, "empty_api_response", f"Gemini returned empty text (finishReason={fin_reason}).")
         return (joined, None, None)
 
+    def list_available_models(self) -> List[str]:
+        """Dynamically queries Google Gemini v1beta/models for generateContent-capable models."""
+        if not self.api_key:
+            return []
+        url = "https://generativelanguage.googleapis.com/v1beta/models"
+        try:
+            with httpx.Client(timeout=httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0)) as client:
+                resp = client.get(url, headers={"x-goog-api-key": self.api_key})
+            if resp.status_code != 200:
+                return []
+            data = resp.json()
+            models = data.get("models") if isinstance(data, dict) else []
+            out: List[str] = []
+            for m in models or []:
+                if not isinstance(m, dict):
+                    continue
+                methods = m.get("supportedGenerationMethods") or []
+                if "generateContent" not in methods:
+                    continue
+                name = str(m.get("name") or "")
+                if name.startswith("models/"):
+                    name = name[len("models/"):]
+                if name and "embedding" not in name.lower() and "aqa" not in name.lower():
+                    out.append(name)
+            return out
+        except Exception:
+            return []
+
+    def _pick_dynamic_fallback_model(self, excluded_model: str) -> Optional[str]:
+        candidates = [m for m in self.list_available_models() if m != excluded_model]
+        if not candidates:
+            return None
+        flash = sorted([m for m in candidates if "flash" in m.lower() and "lite" not in m.lower()], reverse=True)
+        if flash:
+            return flash[0]
+        flash_any = sorted([m for m in candidates if "flash" in m.lower()], reverse=True)
+        if flash_any:
+            return flash_any[0]
+        return candidates[0]
+
     def synthesize_chat(
         self,
         system_prompt: str,
         messages: List[Dict[str, str]],
         temperature: float = 0.15,
         max_tokens: int = 1200,
+        allow_dynamic_model_discovery: bool = False,
     ) -> Optional[str]:
         if not self.api_key:
             self.last_call_status = "error"
@@ -220,6 +261,18 @@ class GeminiProvider(BaseLLMProvider):
         self.last_http_status = last_http
         self.fallback_reason = f"{last_code}: {last_detail}"
         self.analysis_mode = "deterministic_fallback"
+
+        if allow_dynamic_model_discovery and last_code == "model_unavailable":
+            alt_model = self._pick_dynamic_fallback_model(self.model)
+            if alt_model:
+                self.model = alt_model
+                return self.synthesize_chat(
+                    system_prompt=system_prompt,
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    allow_dynamic_model_discovery=False,
+                )
         return None
 
     def test_connection(self) -> Dict[str, Any]:
@@ -241,8 +294,12 @@ class GeminiProvider(BaseLLMProvider):
             messages=[{"role": "user", "content": "Reply with OK."}],
             temperature=0.0,
             max_tokens=16,
+            allow_dynamic_model_discovery=False,
         )
         connected = bool(reply and self.last_call_status == "success")
+        available_models: Optional[List[str]] = None
+        if not connected and self.last_error_code == "model_unavailable":
+            available_models = self.list_available_models()[:15]
         return {
             "connected": connected,
             "provider": "gemini",
@@ -253,6 +310,7 @@ class GeminiProvider(BaseLLMProvider):
             "error_detail": None if connected else self.last_error,
             "http_status": self.last_http_status,
             "latency_ms": self.last_latency_ms,
+            "available_models": available_models,
         }
 
     def generate_structured_reconstruction(

@@ -373,6 +373,30 @@ def test_wesad_acceptance_gemini_rag_dedup_and_fallback(monkeypatch):
         assert "not configured" not in (fb["missing_evidence_notice"] or "").lower()
         assert "quota_exceeded" in (fb["missing_evidence_notice"] or "").lower()
         assert "17 subjects" in fb["answer"]
+        assert fb["citations"] and fb["citations"][0]["title"] == "final_report.pdf"
+        assert any(c["reference"] == "Page 25" for c in fb["citations"])
+
+        # Part C: 404 model_unavailable triggers live v1beta/models discovery cleanly
+        with patch("app.services.ai_engine.provider.httpx.Client") as mock_cls:
+            inst = mock_cls.return_value.__enter__.return_value
+            inst.post.side_effect = [
+                httpx.Response(404, json={"error": {"message": "models/gemini-2.5-flash is not found"}}),
+                httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "WESAD has **17 subjects** (15 usable: S2–S11 and S13–S17) (Source: final_report.pdf, p. 25)."}]}}]}),
+            ]
+            inst.get.return_value = httpx.Response(
+                200,
+                json={"models": [{"name": "models/gemini-3.8-flash", "supportedGenerationMethods": ["generateContent"]}]},
+            )
+            res_disc = client.post(
+                "/api/ai/ask",
+                json={"project_id": pid, "question": wesad_q, "role_scope": "ALL"},
+                headers=headers,
+            )
+        assert res_disc.status_code == 200
+        disc = res_disc.json()
+        assert disc["evidence_coverage"]["llm_request_status"] == "success"
+        assert disc["evidence_coverage"]["llm_model"] == "gemini-3.8-flash"
+        assert "17 subjects" in disc["answer"]
     finally:
         settings.AI_PROVIDER, settings.AI_API_KEY, settings.AI_MODEL = orig_prov, orig_key, orig_model
         if os.path.exists(tmp_pdf_path):

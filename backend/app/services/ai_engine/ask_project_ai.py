@@ -907,7 +907,17 @@ class AskProjectAIService:
             )
             chat_messages.append({"role": "user", "content": current_user_turn})
 
-            llm_answer = ai_engine.synthesize_chat(sys_prompt, chat_messages, temperature=0.15, max_tokens=1200)
+            if hasattr(ai_engine, "list_available_models"):
+                llm_answer = ai_engine.synthesize_chat(
+                    sys_prompt,
+                    chat_messages,
+                    temperature=0.15,
+                    max_tokens=1200,
+                    allow_dynamic_model_discovery=True,
+                )
+            else:
+                llm_answer = ai_engine.synthesize_chat(sys_prompt, chat_messages, temperature=0.15, max_tokens=1200)
+            active_model = getattr(ai_engine, "model", None) or active_model
             llm_status = getattr(ai_engine, "last_call_status", "unknown")
             llm_error_code = getattr(ai_engine, "last_error_code", None)
             fallback_reason = getattr(ai_engine, "fallback_reason", None) or getattr(ai_engine, "last_error", None)
@@ -944,6 +954,7 @@ class AskProjectAIService:
                 )
 
             citations = []
+            seen_cite_refs.clear()
             answer, confidence, ext_cites, missing_notice = self._synthesize_question_driven_fallback(
                 question=raw_question,
                 intents=intents,

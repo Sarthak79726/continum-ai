@@ -214,6 +214,7 @@ def _run_gemini_connection_probe(db_sess: Optional[Session], verify: bool = True
         "error_detail": err_detail,
         "http_status": probe.get("http_status"),
         "latency_ms": probe.get("latency_ms"),
+        "available_models": probe.get("available_models"),
         "response_preview": probe.get("response_preview") if ok else None,
         "env_vars_detected": env_flags,
     }

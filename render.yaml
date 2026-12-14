@@ -36,7 +36,7 @@ services:
       - key: AI_API_KEY
         sync: false  # Required for live Gemini synthesis: set Google Gemini API key in Render Dashboard
       - key: AI_MODEL
-        value: gemini-2.5-flash
+        sync: false  # Configured in Render Dashboard (or falls back to runtime default)
       - key: CHROMA_PERSIST_DIRECTORY
         value: ./chroma_data
       - key: UPLOAD_DIRECTORY
