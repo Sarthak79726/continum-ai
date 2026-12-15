@@ -37,6 +37,14 @@ services:
         sync: false  # Required for live Gemini synthesis: set Google Gemini API key in Render Dashboard
       - key: AI_MODEL
         sync: false  # Configured in Render Dashboard (or falls back to runtime default)
+      - key: GITHUB_APP_ID
+        sync: false  # GitHub App numeric ID
+      - key: GITHUB_APP_SLUG
+        sync: false  # GitHub App URL slug (e.g. continuum-ai-knowledge)
+      - key: GITHUB_APP_PRIVATE_KEY
+        sync: false  # PEM private key for signing GitHub App JWTs
+      - key: GITHUB_WEBHOOK_SECRET
+        sync: false  # HMAC-SHA256 webhook verification secret
       - key: CHROMA_PERSIST_DIRECTORY
         value: ./chroma_data
       - key: UPLOAD_DIRECTORY

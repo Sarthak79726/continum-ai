@@ -569,10 +569,40 @@ export interface SourceConnection {
   repository_url: string | null;
   branch: string;
   auth_token_preview: string | null;
-  sync_status: 'connected' | 'queued' | 'syncing' | 'synced' | 'partial' | 'failed' | 'synthetic_demo';
+  installation_id?: number | null;
+  auth_method?: 'github_app' | 'pat' | 'public' | 'synthetic_demo';
+  retention_policy?: 'preserve_snapshots' | 'purge_on_revoke';
+  sync_status: 'connected' | 'queued' | 'syncing' | 'synced' | 'partial' | 'failed' | 'access_revoked' | 'auth_failed' | 'rate_limited' | 'synthetic_demo';
   last_synced_at: string | null;
   metadata_json: Record<string, any>;
   created_at: string;
+}
+
+export interface GitHubAppInstallationItem {
+  id: number;
+  installation_id: number;
+  account_login: string;
+  account_type: string;
+  account_avatar_url?: string | null;
+  repository_selection: string;
+  status: string;
+  repo_count: number;
+  permissions: Record<string, string>;
+  last_webhook_at?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface GitHubAppRepoCandidate {
+  id: number;
+  name: string;
+  full_name: string;
+  owner: string;
+  private: boolean;
+  default_branch: string;
+  html_url: string;
+  description?: string;
+  language?: string | null;
 }
 
 export interface EmployeePassportData {

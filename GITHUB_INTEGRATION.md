@@ -147,3 +147,50 @@ Triggers an incremental delta fetch, indexing only commits merged since the prev
    - `backend/tests/*` → Flags commit as `has_tests = True`
 3. **Debt Extraction:** Analyzes commit messages matching patterns like `WIP:`, `FIXME:`, `TODO:`, or `broken:`, transforming them into tracked `BugDebtItem` entities requiring Day-1 successor review.
 
+---
+
+## 6. Production GitHub App Architecture & Onboarding
+
+Continuum AI uses a GitHub App (`app.services.sources.github_app_service`) so users never need to manually create Personal Access Tokens during normal onboarding.
+
+### 6.1 Required Least-Privilege GitHub App Permissions
+Configure **Read-only** repository permissions when creating the GitHub App:
+- **Repository permissions**:
+  - **Contents**: `Read-only` (fetch source trees, README, AST files)
+  - **Metadata**: `Read-only` (mandatory, repo & branch listing)
+  - **Pull requests**: `Read-only` (PR titles, files, reviews)
+  - **Issues**: `Read-only` (open issues, bug/blocker classification)
+  - **Commit statuses** *(optional)*: `Read-only`
+- **Subscribe to webhook events**:
+  - `Push`
+  - `Pull request`
+  - `Issues`
+  - `Repository`
+  - *(Installation & `installation_repositories` lifecycle events are delivered automatically by GitHub.)*
+
+### 6.2 GitHub App Creation Instructions (GitHub Developer Settings)
+1. Go to **GitHub → Settings → Developer settings → GitHub Apps → New GitHub App** (or organization settings for org ownership).
+2. Set **GitHub App name** (the URL-safe form becomes `GITHUB_APP_SLUG`, e.g. `continuum-ai-knowledge`).
+3. Set **Homepage URL**: `https://continum-ai-phi.vercel.app`
+4. Set **Callback URL**: `https://continum-ai-phi.vercel.app/sources` *(or `https://continuum-ai-api.onrender.com/api/sources/github-app/callback`, which safely bridges query parameters to `FRONTEND_URL/sources`)*.
+5. Check **Redirect on update** and optionally **Request user authorization (OAuth) during installation** (if enabled, also configure `GITHUB_APP_CLIENT_ID` and `GITHUB_APP_CLIENT_SECRET`).
+6. Set **Setup URL (optional)**: `https://continum-ai-phi.vercel.app/sources`
+7. Set **Webhook URL**: `https://continuum-ai-api.onrender.com/api/sources/webhooks/github`
+8. Generate a high-entropy **Webhook secret** (e.g., `openssl rand -hex 32`) and paste into **Webhook secret** + Render's `GITHUB_WEBHOOK_SECRET`.
+9. Save the App, copy the **App ID** (`GITHUB_APP_ID`), generate a **Private key** (`.pem`), and set **Where can this GitHub App be installed?** to **Any account** (so both personal accounts and customer organizations can install it).
+
+### 6.3 Render & Vercel Environment Variables
+Set the following server-side secrets in **Render Dashboard → Environment** (never commit credentials or expose private keys to Vercel):
+- `GITHUB_APP_ID`: Numeric GitHub App ID
+- `GITHUB_APP_SLUG`: App slug from `https://github.com/apps/<slug>`
+- `GITHUB_APP_PRIVATE_KEY`: Full `.pem` private key (supports multiline or `\n`-escaped single-line strings)
+- `GITHUB_WEBHOOK_SECRET`: HMAC-SHA256 secret matching GitHub App Webhook settings
+- `FRONTEND_URL`: `https://continum-ai-phi.vercel.app`
+- *(Optional if OAuth during installation is checked)*: `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`
+
+### 6.4 Database Migration & Deployment Steps
+1. Backend migration `h2b3c4d5e6f7_add_github_app_installations.py` creates `github_app_installations` and `github_oauth_states` and adds nullable `installation_id`, `auth_method`, and `retention_policy` columns to `source_connections`.
+2. Render's Docker command (`Dockerfile.backend`) runs `alembic upgrade head` automatically prior to launching Uvicorn (`uvicorn app.main:app --app-dir ./backend --host 0.0.0.0 --port ${PORT:-8000} --workers 1`).
+3. On Vercel, `VITE_API_BASE_URL` points to `https://continuum-ai-api.onrender.com/api`, and deploying `main` serves the updated `SourceIntegrationsPage` (`/sources`) supporting GitHub App install callbacks, multi-repo selection, revocation retention policies, and optional advanced PAT fallback.
+
+

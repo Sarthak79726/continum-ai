@@ -1026,6 +1026,9 @@ class SourceConnectionResponse(BaseModel):
     repository_url: Optional[str] = None
     branch: str = "main"
     auth_token_preview: Optional[str] = None
+    installation_id: Optional[int] = None
+    auth_method: str = "public"
+    retention_policy: str = "preserve_snapshots"
     sync_status: str = "connected"
     last_synced_at: Optional[datetime] = None
     metadata_json: Dict[str, Any] = {}

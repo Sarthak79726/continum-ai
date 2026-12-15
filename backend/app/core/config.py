@@ -40,6 +40,15 @@ class Settings(BaseSettings):
     UPLOAD_DIRECTORY: str = "./uploads"
     MAX_UPLOAD_SIZE: int = 20 * 1024 * 1024  # 20 MB
 
+    # GitHub App Integration (production repository onboarding & webhooks)
+    GITHUB_APP_ID: str = ""
+    GITHUB_APP_SLUG: str = ""
+    GITHUB_APP_PRIVATE_KEY: str = ""
+    GITHUB_WEBHOOK_SECRET: str = ""
+    GITHUB_APP_CLIENT_ID: str = ""
+    GITHUB_APP_CLIENT_SECRET: str = ""
+    GITHUB_APP_CALLBACK_URL: str = ""
+
     FRONTEND_URL: str = ""
     CORS_ORIGIN_REGEX: str = ""
     CORS_ORIGINS: Union[List[str], str] = [
@@ -102,6 +111,13 @@ class Settings(BaseSettings):
         self.FRONTEND_URL = _clean_env_str(self.FRONTEND_URL)
         self.AI_API_KEY = _clean_env_str(self.AI_API_KEY)
         self.CORS_ORIGIN_REGEX = _clean_env_str(self.CORS_ORIGIN_REGEX)
+        self.GITHUB_APP_ID = _clean_env_str(self.GITHUB_APP_ID)
+        self.GITHUB_APP_SLUG = _clean_env_str(self.GITHUB_APP_SLUG)
+        self.GITHUB_APP_PRIVATE_KEY = _clean_env_str(self.GITHUB_APP_PRIVATE_KEY).replace("\\n", "\n")
+        self.GITHUB_WEBHOOK_SECRET = _clean_env_str(self.GITHUB_WEBHOOK_SECRET)
+        self.GITHUB_APP_CLIENT_ID = _clean_env_str(self.GITHUB_APP_CLIENT_ID)
+        self.GITHUB_APP_CLIENT_SECRET = _clean_env_str(self.GITHUB_APP_CLIENT_SECRET)
+        self.GITHUB_APP_CALLBACK_URL = _clean_env_str(self.GITHUB_APP_CALLBACK_URL)
 
         # 1. Normalize PostgreSQL URLs for SQLAlchemy 2.0 + psycopg2 (Neon / Render)
         if self.DATABASE_URL.startswith("postgres://"):

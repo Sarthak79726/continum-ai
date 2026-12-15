@@ -162,7 +162,16 @@ def create_project(
 
             def _sync_worker(job_db: Session, progress_cb):
                 progress_cb(25, f"Fetching {owner_name}/{repo_name} from GitHub...")
-                svc = GitHubService(token=raw_tok)
+                from app.api.sources import _resolve_github_service_for_connection
+                c_row = job_db.query(SourceConnection).filter(SourceConnection.project_id == captured_proj_id, SourceConnection.connection_name == f"{owner_name}/{repo_name}").first()
+                svc, auth_mode, inst_db_id = _resolve_github_service_for_connection(
+                    job_db,
+                    conn=c_row,
+                    explicit_token=raw_tok,
+                    owner=owner_name,
+                    repo=repo_name,
+                    acting_user_id=captured_user_id,
+                )
                 res = svc.sync_repository_to_db(
                     project_id=captured_proj_id,
                     owner=owner_name,
@@ -171,6 +180,8 @@ def create_project(
                     employee_mapping={},
                     branch=branch,
                     user_id=captured_user_id,
+                    installation_db_id=inst_db_id,
+                    auth_method=auth_mode,
                 )
                 progress_cb(95, "Synchronized repository and rebuilt Knowledge Graph")
                 return res

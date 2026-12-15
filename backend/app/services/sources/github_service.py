@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 import logging
 import os
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote, urlparse
 
 import time
@@ -416,14 +416,25 @@ class GitHubService:
     pagination, rate-limit handling, idempotent sync, and demo-only fallback isolation.
     """
 
-    def __init__(self, token: Optional[str] = None):
+    def __init__(
+        self,
+        token: Optional[str] = None,
+        *,
+        token_refresher: Optional[Callable[[], Optional[str]]] = None,
+        auth_method: Optional[str] = None,
+        installation_db_id: Optional[int] = None,
+    ):
         explicit_tok = (token or "").strip()
         allow_env_fallback = os.environ.get("ALLOW_GLOBAL_GITHUB_TOKEN_FALLBACK", "false").lower() == "true"
         env_tok = os.environ.get("GITHUB_TOKEN", "").strip() if allow_env_fallback else ""
         self.token = (explicit_tok or env_tok) or None
+        self.token_refresher = token_refresher
+        self.installation_db_id = installation_db_id
+        self.auth_method = auth_method or ("pat" if self.token else "public")
         self.headers = {
-            "Accept": "application/vnd.github.v3+json",
+            "Accept": "application/vnd.github+json",
             "User-Agent": "Continuum-AI-Handover-Platform",
+            "X-GitHub-Api-Version": "2022-11-28",
         }
         if self.token:
             self.headers["Authorization"] = f"Bearer {self.token}"
@@ -431,27 +442,35 @@ class GitHubService:
     def _raise_for_github_status(self, res: httpx.Response, context: str) -> None:
         remaining = res.headers.get("X-RateLimit-Remaining")
         reset_at = _format_reset_timestamp(res.headers.get("X-RateLimit-Reset"))
+        retry_after = res.headers.get("Retry-After")
+        body_low = (res.text or "").lower()
+        is_secondary_limit = "secondary rate limit" in body_low or "abuse" in body_low
+
         if res.status_code == 401:
-            raise GitHubSyncError(
-                "GitHub authentication failed (HTTP 401). Please provide a valid GitHub access token.",
-                status_code=401,
+            msg = (
+                "GitHub App installation token expired or was rejected (HTTP 401). Reconnect GitHub or re-run sync."
+                if self.auth_method == "github_app"
+                else "GitHub authentication failed (HTTP 401). Please connect via GitHub App or provide a valid GitHub access token."
             )
-        if res.status_code == 429 or (res.status_code == 403 and remaining == "0"):
-            reset_note = f" Rate limit resets around {reset_at}." if reset_at else ""
+            raise GitHubSyncError(msg, status_code=401)
+        if res.status_code == 429 or (res.status_code == 403 and (remaining == "0" or is_secondary_limit or retry_after)):
+            reset_note = f" Rate limit resets around {reset_at}." if reset_at else (f" Retry after ~{retry_after}s." if retry_after else "")
+            hint = "Re-sync after quota reset." if self.auth_method == "github_app" else "Connect via GitHub App for higher 5,000 req/hr authenticated rate limits."
+            kind = "secondary rate limit" if is_secondary_limit else "API rate limit"
             raise GitHubSyncError(
-                f"GitHub API rate limit exceeded while {context}.{reset_note} Provide a GitHub Personal Access Token for higher limits.",
+                f"GitHub {kind} exceeded while {context}.{reset_note} {hint}",
                 status_code=429,
                 is_rate_limit=True,
                 reset_at=reset_at,
             )
         if res.status_code == 403:
             raise GitHubSyncError(
-                f"GitHub access forbidden (HTTP 403) while {context}. Repository may require a valid token.",
+                f"GitHub access forbidden (HTTP 403) while {context}. Repository may require installation authorization or updated permissions.",
                 status_code=403,
             )
         if res.status_code == 404:
             raise GitHubSyncError(
-                f"GitHub resource not found (HTTP 404) while {context}. Verify repository owner, name, and branch.",
+                f"GitHub resource not found (HTTP 404) while {context}. Verify repository owner, name, branch, and App installation permissions.",
                 status_code=404,
             )
         if res.status_code >= 400:
@@ -462,20 +481,37 @@ class GitHubService:
 
     def _get_json(self, client: httpx.Client, url: str, context: str) -> Tuple[Any, httpx.Response]:
         last_exc: Optional[Exception] = None
-        for attempt in range(2):
+        token_refreshed = False
+        for attempt in range(3):
             try:
                 res = client.get(url, headers=self.headers)
             except httpx.RequestError as exc:
                 last_exc = exc
-                if attempt == 0:
-                    time.sleep(0.35)
+                if attempt < 2:
+                    time.sleep(0.35 * (attempt + 1))
                     continue
                 raise GitHubSyncError(
                     f"Network error connecting to GitHub while {context}: {type(exc).__name__}",
                     status_code=502,
                 ) from exc
-            if res.status_code in (500, 502, 503, 504) and attempt == 0:
-                time.sleep(0.35)
+
+            if res.status_code == 401 and self.token_refresher and not token_refreshed:
+                fresh_token = self.token_refresher()
+                token_refreshed = True
+                if fresh_token:
+                    self.token = fresh_token
+                    self.headers["Authorization"] = f"Bearer {fresh_token}"
+                    continue
+
+            retry_after_raw = res.headers.get("Retry-After")
+            if res.status_code in (403, 429) and retry_after_raw and retry_after_raw.isdigit():
+                wait_sec = int(retry_after_raw)
+                if 0 < wait_sec <= 3 and attempt < 2:
+                    time.sleep(wait_sec)
+                    continue
+
+            if res.status_code in (500, 502, 503, 504) and attempt < 2:
+                time.sleep(0.35 * (attempt + 1))
                 continue
             self._raise_for_github_status(res, context)
             return res.json(), res
@@ -806,6 +842,8 @@ class GitHubService:
         branch: Optional[str] = None,
         user_id: Optional[int] = None,
         allow_synthetic_demo: bool = False,
+        installation_db_id: Optional[int] = None,
+        auth_method: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Synchronize real GitHub repository metadata, branches, contributors, paginated commits,
@@ -843,7 +881,14 @@ class GitHubService:
 
         requested_branch = (branch or (conn.branch if conn else None) or "").strip() or None
         repo_url = f"https://github.com/{owner}/{repo}"
-        token_preview = f"{self.token[:4]}_***" if self.token else "PUBLIC_NO_TOKEN"
+        effective_auth_method = auth_method or self.auth_method or (conn.auth_method if conn else None) or ("pat" if self.token else "public")
+        effective_inst_id = installation_db_id if installation_db_id is not None else (self.installation_db_id if self.installation_db_id is not None else (conn.installation_id if conn else None))
+        if effective_auth_method == "github_app":
+            token_preview = "GITHUB_APP"
+        elif self.token:
+            token_preview = f"***{self.token[-4:]}" if len(self.token) >= 4 else "***"
+        else:
+            token_preview = "PUBLIC_NO_TOKEN"
 
         if not conn:
             conn = SourceConnection(
@@ -853,6 +898,8 @@ class GitHubService:
                 repository_url=repo_url,
                 branch=requested_branch or "main",
                 auth_token_preview=token_preview,
+                installation_id=effective_inst_id,
+                auth_method=effective_auth_method,
                 sync_status="fetching_metadata",
                 metadata_json={"owner": owner, "repo": repo},
             )
@@ -862,9 +909,13 @@ class GitHubService:
             conn.connection_name = f"{owner}/{repo}"
             conn.repository_url = repo_url
             conn.auth_token_preview = token_preview
+            conn.auth_method = effective_auth_method
+            if effective_inst_id is not None:
+                conn.installation_id = effective_inst_id
             conn.sync_status = "fetching_metadata"
             db.flush()
 
+        rate_limit_limit: Optional[int] = None
         rate_remaining: Optional[int] = None
         rate_reset: Optional[str] = None
         sync_warnings: List[str] = []
@@ -876,6 +927,9 @@ class GitHubService:
                 repo_meta, meta_res = self._get_json(
                     client, f"https://api.github.com/repos/{owner}/{repo}", "fetching repository metadata"
                 )
+                lim_hdr = meta_res.headers.get("X-RateLimit-Limit")
+                if lim_hdr and lim_hdr.isdigit():
+                    rate_limit_limit = int(lim_hdr)
                 rem_hdr = meta_res.headers.get("X-RateLimit-Remaining")
                 if rem_hdr and rem_hdr.isdigit():
                     rate_remaining = int(rem_hdr)
@@ -1608,8 +1662,11 @@ class GitHubService:
                 "coverage_pct": coverage_pct,
                 "resumable": diffs_remaining > 0,
             },
+            "rate_limit_limit": rate_limit_limit,
             "rate_limit_remaining": rate_remaining,
             "rate_limit_reset": rate_reset,
+            "last_synced_sha": (commits_raw[0].get("sha") if commits_raw else None),
+            "auth_method": effective_auth_method,
             "partial_sync": is_partial,
             "sync_warning": " ".join(sync_warnings) if sync_warnings else None,
             "last_error": None,
@@ -1647,9 +1704,10 @@ class GitHubService:
             "commit_diffs_fetched": diffs_fetched,
             "commit_diff_coverage": conn.metadata_json.get("commit_diff_coverage"),
             "decisions_extracted": len(code_inventory.get("decisions", [])),
+            "rate_limit_limit": rate_limit_limit,
             "rate_limit_remaining": rate_remaining,
             "warning": " ".join(sync_warnings) if sync_warnings else None,
-            "mode": "github_authenticated" if self.token else "github_public",
+            "mode": "github_app" if effective_auth_method == "github_app" else ("github_authenticated" if self.token else "github_public"),
         }
 
     def _sync_synthetic_demo(

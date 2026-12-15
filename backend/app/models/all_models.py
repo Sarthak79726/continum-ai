@@ -629,12 +629,16 @@ class SourceConnection(Base):
     branch = Column(String(100), default="main")
     auth_token_preview = Column(String(50), nullable=True)
     encrypted_token = Column(Text, nullable=True)
-    sync_status = Column(String(50), default="connected")  # connected, syncing, synced, partial, failed, synthetic_demo
+    installation_id = Column(Integer, ForeignKey("github_app_installations.id", ondelete="SET NULL"), nullable=True, index=True)
+    auth_method = Column(String(32), default="public", nullable=False)  # github_app, pat, public, synthetic_demo
+    retention_policy = Column(String(40), default="preserve_snapshots", nullable=False)  # preserve_snapshots, purge_on_revoke
+    sync_status = Column(String(50), default="connected")  # connected, syncing, synced, partial, failed, access_revoked, synthetic_demo
     last_synced_at = Column(DateTime, nullable=True)
     metadata_json = Column(JSON, default=dict)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
     project = relationship("Project", back_populates="source_connections")
+    github_installation = relationship("GitHubAppInstallation", back_populates="source_connections")
 
 
 class KnowledgeGraphNode(Base):
@@ -781,5 +785,41 @@ class PlatformSetting(Base):
     is_secret = Column(Boolean, default=False, nullable=False)
     updated_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
+
+
+class GitHubAppInstallation(Base):
+    __tablename__ = "github_app_installations"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    installation_id = Column(Integer, unique=True, nullable=False, index=True)
+    account_login = Column(String(150), nullable=False, index=True)
+    account_type = Column(String(40), default="User", nullable=False)  # User | Organization
+    account_avatar_url = Column(String(500), nullable=True)
+    repository_selection = Column(String(40), default="selected", nullable=False)  # all | selected
+    selected_repos_json = Column(JSON, default=list)
+    permissions_json = Column(JSON, default=dict)
+    encrypted_access_token = Column(Text, nullable=True)
+    token_expires_at = Column(DateTime, nullable=True)
+    status = Column(String(40), default="active", nullable=False, index=True)  # active, suspended, revoked, disconnected
+    last_webhook_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
+
+    user = relationship("User")
+    source_connections = relationship("SourceConnection", back_populates="github_installation")
+
+
+class GitHubOAuthState(Base):
+    __tablename__ = "github_oauth_states"
+
+    id = Column(Integer, primary_key=True, index=True)
+    state_token = Column(String(128), unique=True, nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id", ondelete="CASCADE"), nullable=True, index=True)
+    redirect_path = Column(String(255), default="/sources", nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+    used_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
 

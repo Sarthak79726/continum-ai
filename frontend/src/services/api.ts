@@ -587,9 +587,25 @@ export const employeeApi = {
 export const sourceApi = {
   listByProject: (projectId: number) =>
     api.get<SourceConnection[]>(`/sources/project/${projectId}`).then((res) => res.data),
+  getGitHubAppStatus: () =>
+    api.get<{ github_app: any; installations: any[] }>('/sources/github-app/status').then((res) => res.data),
+  createGitHubAppInstallUrl: (data: { project_id?: number; redirect_path?: string }) =>
+    api.post<{ install_url: string; state: string; expires_at: string; app_slug: string }>('/sources/github-app/install-url', data).then((res) => res.data),
+  completeGitHubAppCallback: (data: { installation_id: number; state: string; setup_action?: string; code?: string }) =>
+    api.post<any>('/sources/github-app/callback', data).then((res) => res.data),
+  listInstallationRepos: (installationDbId: number, refresh = true, page = 1) =>
+    api.get<any>(`/sources/github-app/installations/${installationDbId}/repositories`, { params: { refresh, page } }).then((res) => res.data),
+  disconnectGitHubAppInstallation: (installationDbId: number) =>
+    api.delete<{ status: string; installation_id: number; account_login: string }>(`/sources/github-app/installations/${installationDbId}`).then((res) => res.data),
+  importGitHubAppRepos: (
+    projectId: number,
+    data: { installation_db_id: number; repositories: Array<{ owner: string; repo: string; branch?: string }>; retention_policy?: string },
+    asyncJob = true
+  ) =>
+    api.post<any>(`/sources/project/${projectId}/github-app/import`, data, { params: { async_job: asyncJob } }).then((res) => res.data),
   connectGitHub: (
     projectId: number,
-    data: { owner?: string; repo?: string; repo_url?: string; branch?: string; token?: string },
+    data: { owner?: string; repo?: string; repo_url?: string; branch?: string; token?: string; installation_db_id?: number; retention_policy?: string },
     asyncJob = false
   ) =>
     api.post<any>(`/sources/project/${projectId}/github/connect`, data, {
@@ -607,6 +623,8 @@ export const sourceApi = {
     api.put<{ status: string; source_id: number; branch: string }>(`/sources/${sourceId}/branch`, { branch }).then((res) => res.data),
   updateToken: (sourceId: number, token: string | null) =>
     api.put<{ status: string; source_id: number; auth_token_preview: string | null }>(`/sources/${sourceId}/token`, { token }).then((res) => res.data),
+  updateRetentionPolicy: (sourceId: number, retention_policy: string) =>
+    api.put<{ status: string; source_id: number; retention_policy: string }>(`/sources/${sourceId}/retention-policy`, { retention_policy }).then((res) => res.data),
   disconnect: (sourceId: number) =>
     api.delete<{ status: string; message: string }>(`/sources/${sourceId}`).then((res) => res.data),
   getInventory: (projectId: number, sourceId?: number) =>

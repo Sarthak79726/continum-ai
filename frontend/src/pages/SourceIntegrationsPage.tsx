@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   GitBranch,
   FileText,
@@ -14,27 +14,58 @@ import {
   Database,
   KeyRound,
   FolderGit2,
+  ShieldCheck,
+  Lock,
+  Globe,
+  CheckSquare,
+  Square,
+  SlidersHorizontal,
+  Unlink,
+  Search,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
-import { Link, useNavigate } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { sourceApi, documentApi, employeeApi, taskApi, jobApi } from '../services/api';
 import { useProject } from '../context/ProjectContext';
 import { queryKeys, invalidateProjectScope } from '../lib/queryClient';
-import { BackgroundJobItem, SourceConnection } from '../types';
+import {
+  BackgroundJobItem,
+  GitHubAppInstallationItem,
+  GitHubAppRepoCandidate,
+  SourceConnection,
+} from '../types';
 import { EmptyState } from '../components/common/EmptyState';
 import { Modal } from '../components/common/Modal';
 import { SkeletonCardGrid } from '../components/common/Skeleton';
 
 export const SourceIntegrationsPage: React.FC = () => {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const queryClient = useQueryClient();
   const { projects, selectedProjectId, selectedProject, setSelectedProjectId, loadingProjects } = useProject();
 
   const [activeJobId, setActiveJobId] = useState<number | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  // Connect Modal
+  // GitHub App Onboarding & Repo Selector State
+  const [launchingGitHubApp, setLaunchingGitHubApp] = useState(false);
+  const [completingCallback, setCompletingCallback] = useState(false);
+  const [selectorInstallation, setSelectorInstallation] = useState<GitHubAppInstallationItem | null>(null);
+  const [availableRepos, setAvailableRepos] = useState<GitHubAppRepoCandidate[]>([]);
+  const [loadingRepos, setLoadingRepos] = useState(false);
+  const [repoSearch, setRepoSearch] = useState('');
+  const [selectedRepoNames, setSelectedRepoNames] = useState<Record<string, boolean>>({});
+  const [importRetentionPolicy, setImportRetentionPolicy] = useState<'preserve_snapshots' | 'purge_on_revoke'>('preserve_snapshots');
+  const [importingRepos, setImportingRepos] = useState(false);
+  const [disconnectAppTarget, setDisconnectAppTarget] = useState<GitHubAppInstallationItem | null>(null);
+  const [disconnectingApp, setDisconnectingApp] = useState(false);
+
+  // Public URL / Optional Advanced PAT Connect Modal
   const [showConnectModal, setShowConnectModal] = useState(false);
+  const [showAdvancedPat, setShowAdvancedPat] = useState(false);
   const [repoUrl, setRepoUrl] = useState('');
   const [repoOwner, setRepoOwner] = useState('');
   const [repoName, setRepoName] = useState('');
@@ -43,14 +74,23 @@ export const SourceIntegrationsPage: React.FC = () => {
   const [connectError, setConnectError] = useState<string | null>(null);
   const [isConnecting, setIsConnecting] = useState(false);
 
-  // PAT Token Update Modal
+  // Optional PAT Token Update Modal (Advanced fallback)
   const [tokenTarget, setTokenTarget] = useState<SourceConnection | null>(null);
   const [newToken, setNewToken] = useState('');
   const [savingToken, setSavingToken] = useState(false);
 
-  // Disconnect Confirmation Modal
+  // Disconnect Repository Confirmation Modal
   const [disconnectTarget, setDisconnectTarget] = useState<SourceConnection | null>(null);
   const [disconnecting, setDisconnecting] = useState(false);
+
+  const {
+    data: githubAppData,
+    refetch: refetchGitHubApp,
+  } = useQuery({
+    queryKey: ['github-app-status'],
+    queryFn: () => sourceApi.getGitHubAppStatus(),
+    staleTime: 20_000,
+  });
 
   const { data: sources = [], isLoading: loadingSources, error: sourcesErr, refetch: refetchSources } = useQuery({
     queryKey: queryKeys.sources(selectedProjectId),
@@ -120,6 +160,151 @@ export const SourceIntegrationsPage: React.FC = () => {
     }
   }, [activeJob, selectedProjectId, refetchSources]);
 
+  const openRepositorySelector = async (inst: GitHubAppInstallationItem, preloadedRepos?: GitHubAppRepoCandidate[]) => {
+    setSelectorInstallation(inst);
+    setSelectedRepoNames({});
+    setRepoSearch('');
+    if (preloadedRepos && preloadedRepos.length > 0) {
+      setAvailableRepos(preloadedRepos);
+      return;
+    }
+    try {
+      setLoadingRepos(true);
+      const data = await sourceApi.listInstallationRepos(inst.id, true, 1);
+      setAvailableRepos(data.repositories || []);
+    } catch (err: any) {
+      setErrorMessage(err?.response?.data?.detail || 'Failed to load repositories from GitHub App installation.');
+      setSelectorInstallation(null);
+    } finally {
+      setLoadingRepos(false);
+    }
+  };
+
+  // Handle GitHub App installation callback query params (?installation_id=...&state=...)
+  useEffect(() => {
+    const instIdRaw = searchParams.get('installation_id');
+    const stateTok = searchParams.get('state');
+    const setupAction = searchParams.get('setup_action') || undefined;
+    const code = searchParams.get('code') || undefined;
+    if (!instIdRaw || !stateTok || completingCallback) return;
+
+    const instIdNum = Number(instIdRaw);
+    if (!Number.isFinite(instIdNum) || instIdNum <= 0) return;
+
+    let cancelled = false;
+    setCompletingCallback(true);
+    setErrorMessage(null);
+
+    sourceApi
+      .completeGitHubAppCallback({
+        installation_id: instIdNum,
+        state: stateTok,
+        setup_action: setupAction,
+        code,
+      })
+      .then(async (res) => {
+        if (cancelled) return;
+        setSearchParams({}, { replace: true });
+        if (res.project_id && res.project_id !== selectedProjectId) {
+          setSelectedProjectId(res.project_id);
+        }
+        await queryClient.invalidateQueries({ queryKey: ['github-app-status'] });
+        setStatusMessage(
+          `Connected GitHub ${res.installation?.account_type === 'Organization' ? 'organization' : 'account'} '${res.installation?.account_login}'. Select repositories below to import.`
+        );
+        if (res.installation) {
+          await openRepositorySelector(res.installation, res.repositories || []);
+        }
+      })
+      .catch((err: any) => {
+        if (cancelled) return;
+        setSearchParams({}, { replace: true });
+        setErrorMessage(err?.response?.data?.detail || 'GitHub App authorization verification failed.');
+      })
+      .finally(() => {
+        if (!cancelled) setCompletingCallback(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [searchParams]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handleConnectGitHubApp = async () => {
+    try {
+      setLaunchingGitHubApp(true);
+      setErrorMessage(null);
+      const res = await sourceApi.createGitHubAppInstallUrl({
+        project_id: selectedProjectId || undefined,
+        redirect_path: '/sources',
+      });
+      if (res.install_url) {
+        window.location.assign(res.install_url);
+      }
+    } catch (err: any) {
+      setErrorMessage(
+        err?.response?.data?.detail ||
+          'GitHub App is not configured on the backend yet. Configure GITHUB_APP_ID, GITHUB_APP_SLUG, and GITHUB_APP_PRIVATE_KEY, or use Import Repository URL below.'
+      );
+      setLaunchingGitHubApp(false);
+    }
+  };
+
+  const handleImportSelectedRepos = async () => {
+    if (!selectorInstallation || !selectedProjectId) return;
+    const chosen = availableRepos.filter((r) => selectedRepoNames[r.full_name]);
+    if (chosen.length === 0) return;
+
+    try {
+      setImportingRepos(true);
+      setErrorMessage(null);
+      const res = await sourceApi.importGitHubAppRepos(
+        selectedProjectId,
+        {
+          installation_db_id: selectorInstallation.id,
+          repositories: chosen.map((r) => ({
+            owner: r.owner,
+            repo: r.name,
+            branch: r.default_branch || 'main',
+          })),
+          retention_policy: importRetentionPolicy,
+        },
+        true
+      );
+      setSelectorInstallation(null);
+      setSelectedRepoNames({});
+      if (res.job_id) {
+        setActiveJobId(res.job_id);
+      }
+      setStatusMessage(
+        `Queued GitHub App import for ${res.imported_count} repository(ies) under '${selectorInstallation.account_login}'.`
+      );
+      invalidateProjectScope(selectedProjectId);
+      await refetchSources();
+    } catch (err: any) {
+      setErrorMessage(err?.response?.data?.detail || 'Failed to import selected GitHub repositories.');
+    } finally {
+      setImportingRepos(false);
+    }
+  };
+
+  const handleDisconnectAppInstallation = async () => {
+    if (!disconnectAppTarget) return;
+    try {
+      setDisconnectingApp(true);
+      await sourceApi.disconnectGitHubAppInstallation(disconnectAppTarget.id);
+      setStatusMessage(`Disconnected GitHub App installation '${disconnectAppTarget.account_login}'.`);
+      setDisconnectAppTarget(null);
+      await refetchGitHubApp();
+      invalidateProjectScope(selectedProjectId);
+      await refetchSources();
+    } catch (err: any) {
+      setErrorMessage(err?.response?.data?.detail || 'Failed to disconnect GitHub App installation.');
+    } finally {
+      setDisconnectingApp(false);
+    }
+  };
+
   const handleSyncSource = async (sourceId: number, targetBranch?: string) => {
     if (!selectedProjectId) return;
     try {
@@ -148,6 +333,17 @@ export const SourceIntegrationsPage: React.FC = () => {
     }
   };
 
+  const handleRetentionChange = async (sourceId: number, nextPolicy: string) => {
+    if (!selectedProjectId) return;
+    try {
+      await sourceApi.updateRetentionPolicy(sourceId, nextPolicy);
+      setStatusMessage(`Updated revocation retention policy to '${nextPolicy}'.`);
+      await refetchSources();
+    } catch (err: any) {
+      setErrorMessage(err?.response?.data?.detail || 'Failed to update retention policy.');
+    }
+  };
+
   const handleConfirmDisconnect = async () => {
     if (!disconnectTarget || !selectedProjectId) return;
     try {
@@ -172,7 +368,7 @@ export const SourceIntegrationsPage: React.FC = () => {
       const res = await sourceApi.updateToken(tokenTarget.id, newToken.trim() || null);
       setStatusMessage(
         res.auth_token_preview
-          ? `Updated PAT credentials (${res.auth_token_preview}) for ${tokenTarget.connection_name}.`
+          ? `Updated optional PAT credentials (${res.auth_token_preview}) for ${tokenTarget.connection_name}.`
           : `Cleared PAT credentials for ${tokenTarget.connection_name}.`
       );
       setTokenTarget(null);
@@ -205,6 +401,7 @@ export const SourceIntegrationsPage: React.FC = () => {
         true
       );
       setShowConnectModal(false);
+      setShowAdvancedPat(false);
       setRepoUrl('');
       setRepoOwner('');
       setRepoName('');
@@ -222,30 +419,47 @@ export const SourceIntegrationsPage: React.FC = () => {
     }
   };
 
+  const filteredCandidateRepos = useMemo(() => {
+    const q = repoSearch.trim().toLowerCase();
+    if (!q) return availableRepos;
+    return availableRepos.filter(
+      (r) =>
+        r.full_name.toLowerCase().includes(q) ||
+        (r.description || '').toLowerCase().includes(q) ||
+        (r.language || '').toLowerCase().includes(q)
+    );
+  }, [availableRepos, repoSearch]);
+
+  const selectedRepoCount = Object.values(selectedRepoNames).filter(Boolean).length;
+  const appConfig = githubAppData?.github_app;
+  const installations: GitHubAppInstallationItem[] = githubAppData?.installations || [];
+
   const processedDocs = documents.filter((d) => d.processing_status === 'processed');
   const openTasksCount = tasks.filter((t) => t.status !== 'completed').length;
   const blockedTasksCount = tasks.filter((t) => t.status === 'blocked').length;
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div>
           <div className="flex items-center gap-2">
             <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-teal-50 text-teal-800 border border-teal-200">
-              Multi-Source Ingestion
+              GitHub App & AST Ingestion
             </span>
-            <span className="text-xs text-slate-600 font-mono">Background Repository Sync</span>
+            <span className="text-xs text-slate-600 font-mono">
+              {appConfig?.configured ? 'Short-Lived Installation Tokens' : 'Public URL & Optional Fallback'}
+            </span>
           </div>
           <h1 className="text-xl font-bold text-slate-900 tracking-tight mt-1 flex items-center gap-2">
             <GitBranch className="w-6 h-6 text-teal-700" />
-            Source Integrations & AST Discovery
+            Source Integrations & Repository Onboarding
           </h1>
           <p className="text-xs text-slate-600 mt-0.5">
-            Connect GitHub repositories with non-blocking sync, server-side encrypted PATs, and AST inventory extraction.
+            Authorize your personal account or GitHub organization via the GitHub App to import public or private repositories with automatic webhooks and short-lived tokens.
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
           {projects.length > 0 && (
             <select
               aria-label="Active workspace project"
@@ -260,17 +474,158 @@ export const SourceIntegrationsPage: React.FC = () => {
           )}
           <button
             type="button"
+            onClick={() => void handleConnectGitHubApp()}
+            disabled={launchingGitHubApp || completingCallback}
+            className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg flex items-center gap-1.5 transition-all shadow-xs disabled:opacity-50"
+          >
+            <ShieldCheck className="w-4 h-4 text-teal-400" />
+            {launchingGitHubApp ? 'Redirecting to GitHub...' : 'Connect GitHub'}
+          </button>
+          <button
+            type="button"
             onClick={() => {
               setConnectError(null);
+              setShowAdvancedPat(false);
               setShowConnectModal(true);
             }}
             disabled={!selectedProjectId}
             className="px-3.5 py-2 bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold rounded-lg flex items-center gap-1.5 transition-all shadow-xs disabled:opacity-50"
           >
             <Plus className="w-4 h-4" />
-            Connect Source
+            Import Repository URL
           </button>
         </div>
+      </div>
+
+      {/* GitHub App Connected Accounts & Organizations */}
+      <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-xs space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-teal-700" />
+              GitHub App Installations
+            </h2>
+            <p className="text-xs text-slate-600 mt-0.5">
+              Read-only repository permissions, automatic token renewal, and real-time webhook synchronization without manual PAT setup.
+            </p>
+          </div>
+          {appConfig && (
+            <span
+              className={`text-[11px] font-mono px-2.5 py-1 rounded-full border font-semibold ${
+                appConfig.configured
+                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                  : 'bg-amber-50 text-amber-800 border-amber-200'
+              }`}
+            >
+              {appConfig.configured ? `App Ready (${appConfig.app_slug})` : 'GitHub App Env Unconfigured'}
+            </span>
+          )}
+        </div>
+
+        {completingCallback && (
+          <div className="p-3 bg-teal-50 border border-teal-200 rounded-xl text-teal-900 text-xs flex items-center gap-2">
+            <RefreshCw className="w-4 h-4 animate-spin text-teal-700" />
+            Verifying GitHub App installation and loading accessible repositories...
+          </div>
+        )}
+
+        {installations.length > 0 ? (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {installations.map((inst) => (
+              <div
+                key={inst.id}
+                className="p-4 bg-slate-50 border border-slate-200 rounded-xl flex flex-col justify-between gap-3"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    {inst.account_avatar_url ? (
+                      <img
+                        src={inst.account_avatar_url}
+                        alt={inst.account_login}
+                        className="w-9 h-9 rounded-lg border border-slate-300 shrink-0"
+                      />
+                    ) : (
+                      <div className="w-9 h-9 rounded-lg bg-slate-200 flex items-center justify-center text-slate-700 font-bold text-xs shrink-0">
+                        {inst.account_login.slice(0, 2).toUpperCase()}
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <div className="text-sm font-bold text-slate-900 truncate">{inst.account_login}</div>
+                      <div className="text-[11px] text-slate-600 flex items-center gap-1.5">
+                        <span>{inst.account_type === 'Organization' ? 'GitHub Organization' : 'Personal Account'}</span>
+                        <span>·</span>
+                        <span className="font-mono">
+                          {inst.repository_selection === 'all' ? 'All repositories' : `${inst.repo_count} selected repo(s)`}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                  <span
+                    className={`text-[10px] font-mono font-bold uppercase px-2 py-0.5 rounded-full border shrink-0 ${
+                      inst.status === 'active'
+                        ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                        : 'bg-rose-50 text-rose-800 border-rose-200'
+                    }`}
+                  >
+                    {inst.status}
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200">
+                  <button
+                    type="button"
+                    disabled={!selectedProjectId || inst.status !== 'active'}
+                    onClick={() => void openRepositorySelector(inst)}
+                    className="px-3 py-1.5 bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold rounded-lg flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    <CheckSquare className="w-3.5 h-3.5" />
+                    Select Repositories
+                  </button>
+                  <a
+                    href={
+                      inst.account_type === 'Organization'
+                        ? `https://github.com/organizations/${inst.account_login}/settings/installations/${inst.installation_id}`
+                        : `https://github.com/settings/installations/${inst.installation_id}`
+                    }
+                    target="_blank"
+                    rel="noreferrer"
+                    className="px-3 py-1.5 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-xs font-semibold rounded-lg flex items-center gap-1.5"
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5" />
+                    Manage Repository Access
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => setDisconnectAppTarget(inst)}
+                    className="ml-auto px-2.5 py-1.5 text-rose-700 hover:bg-rose-50 rounded-lg text-xs font-semibold flex items-center gap-1"
+                  >
+                    <Unlink className="w-3.5 h-3.5" />
+                    Disconnect GitHub
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="p-4 bg-slate-50 border border-dashed border-slate-300 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="text-xs text-slate-700 space-y-0.5">
+              <div className="font-semibold text-slate-900">No GitHub App installation connected to your account yet.</div>
+              <p className="text-slate-600">
+                Click <strong>Connect GitHub</strong> to authorize private or organization repositories via GitHub&apos;s official installer — no manual PAT required. Public repositories can also be imported directly by URL.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleConnectGitHubApp()}
+              disabled={launchingGitHubApp}
+              className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg shrink-0 flex items-center gap-1.5 disabled:opacity-50"
+            >
+              <ShieldCheck className="w-4 h-4 text-teal-400" />
+              Connect GitHub
+            </button>
+          </div>
+        )}
       </div>
 
       {activeJob && (activeJob.status === 'queued' || activeJob.status === 'running') && (
@@ -338,7 +693,10 @@ export const SourceIntegrationsPage: React.FC = () => {
                 const filesTotal = typeof meta.tree_file_count === 'number' ? meta.tree_file_count : 0;
                 const syncWarning = meta.sync_warning || meta.last_error;
                 const isCardSyncing = Boolean(activeJobId && activeJob?.target_id === src.id);
-                const isFailureStatus = ['failed', 'rate_limited', 'auth_failed'].includes(src.sync_status);
+                const isFailureStatus = ['failed', 'rate_limited', 'auth_failed', 'access_revoked'].includes(src.sync_status);
+                const authMethod = src.auth_method || meta.auth_method || (src.installation_id ? 'github_app' : (src.auth_token_preview && src.auth_token_preview !== 'PUBLIC_NO_TOKEN' ? 'pat' : 'public'));
+                const rateRemaining = meta.rate_limit_remaining;
+                const rateLimit = meta.rate_limit_limit;
 
                 return (
                   <div key={src.id} className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4 shadow-xs">
@@ -349,7 +707,7 @@ export const SourceIntegrationsPage: React.FC = () => {
                         </div>
                         <div className="min-w-0">
                           <h3 className="text-sm font-bold text-white truncate">{src.connection_name}</h3>
-                          <div className="flex items-center gap-1.5 mt-0.5">
+                          <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
                             <select
                               aria-label="Target branch"
                               value={src.branch || 'main'}
@@ -363,9 +721,17 @@ export const SourceIntegrationsPage: React.FC = () => {
                                 <option key={b} value={b}>{b}</option>
                               ))}
                             </select>
-                            {src.auth_token_preview && (
-                              <span className="text-[10px] font-mono text-teal-300">PAT {src.auth_token_preview}</span>
-                            )}
+                            <span
+                              className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${
+                                authMethod === 'github_app'
+                                  ? 'bg-teal-500/15 text-teal-300 border-teal-500/30'
+                                  : authMethod === 'pat'
+                                  ? 'bg-sky-500/15 text-sky-300 border-sky-500/30'
+                                  : 'bg-slate-800 text-slate-300 border-slate-700'
+                              }`}
+                            >
+                              {authMethod === 'github_app' ? 'GitHub App' : authMethod === 'pat' ? `PAT ${src.auth_token_preview || ''}` : 'Public API'}
+                            </span>
                           </div>
                         </div>
                       </div>
@@ -416,6 +782,23 @@ export const SourceIntegrationsPage: React.FC = () => {
                       </div>
                     </div>
 
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                      {typeof rateRemaining === 'number' && (
+                        <span className="font-mono">
+                          Rate limit: {rateRemaining}{rateLimit ? `/${rateLimit}` : ''}
+                        </span>
+                      )}
+                      <select
+                        aria-label="Revocation retention policy"
+                        value={src.retention_policy || 'preserve_snapshots'}
+                        onChange={(e) => void handleRetentionChange(src.id, e.target.value)}
+                        className="bg-slate-950 text-[10px] text-slate-300 border border-slate-800 rounded px-2 py-0.5"
+                      >
+                        <option value="preserve_snapshots">Retain verified snapshots on revoke</option>
+                        <option value="purge_on_revoke">Purge repo artifacts on revoke</option>
+                      </select>
+                    </div>
+
                     {syncWarning && (
                       <div
                         className={`p-2 rounded-lg text-[11px] leading-relaxed border ${
@@ -437,8 +820,8 @@ export const SourceIntegrationsPage: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => { setTokenTarget(src); setNewToken(''); }}
-                          title="Update GitHub PAT"
-                          aria-label="Update GitHub PAT"
+                          title="Advanced: Optional GitHub PAT fallback"
+                          aria-label="Optional GitHub PAT fallback"
                           className="p-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg"
                         >
                           <KeyRound className="w-3 h-3" />
@@ -450,7 +833,7 @@ export const SourceIntegrationsPage: React.FC = () => {
                           className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-teal-300 rounded-lg font-semibold flex items-center gap-1 disabled:opacity-50"
                         >
                           <RefreshCw className={`w-3 h-3 ${isCardSyncing ? 'animate-spin' : ''}`} />
-                          {isCardSyncing ? 'Syncing...' : 'Sync Now'}
+                          {isCardSyncing ? 'Syncing...' : 'Synchronize Now'}
                         </button>
                         <button
                           type="button"
@@ -479,17 +862,27 @@ export const SourceIntegrationsPage: React.FC = () => {
                     </div>
                   </div>
                   <p className="text-xs text-slate-300 leading-relaxed">
-                    Connect a public or private repository to ingest commit history, contributors, PRs, issues, APIs, and schemas.
+                    Connect via GitHub App to select personal or organization repositories cleanly, or import any public repository URL.
                   </p>
                 </div>
-                <button
-                  type="button"
-                  disabled={!selectedProjectId}
-                  onClick={() => { setConnectError(null); setShowConnectModal(true); }}
-                  className="w-full py-2 bg-teal-700 hover:bg-teal-600 text-white rounded-lg text-xs font-semibold transition-colors disabled:opacity-50"
-                >
-                  Connect GitHub Repository
-                </button>
+                <div className="flex flex-col gap-2">
+                  <button
+                    type="button"
+                    disabled={!selectedProjectId || launchingGitHubApp}
+                    onClick={() => void handleConnectGitHubApp()}
+                    className="w-full py-2 bg-teal-700 hover:bg-teal-600 text-white rounded-lg text-xs font-semibold transition-colors disabled:opacity-50"
+                  >
+                    Connect GitHub App
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!selectedProjectId}
+                    onClick={() => { setConnectError(null); setShowConnectModal(true); }}
+                    className="w-full py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-medium transition-colors disabled:opacity-50"
+                  >
+                    Import Public Repository URL
+                  </button>
+                </div>
               </div>
             )}
 
@@ -550,7 +943,7 @@ export const SourceIntegrationsPage: React.FC = () => {
             </div>
           </div>
 
-          {/* Static Code & AST Intelligence Inventory (rendered once cleanly) */}
+          {/* Static Code & AST Intelligence Inventory */}
           {inventory && (sources.length > 0 || inventory.endpoints?.length > 0 || inventory.schemas?.length > 0) && (
             <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -671,11 +1064,132 @@ export const SourceIntegrationsPage: React.FC = () => {
         </>
       )}
 
-      {/* Connect GitHub Repository Modal */}
+      {/* GitHub App Multi-Repository Selector Modal */}
+      <Modal
+        isOpen={!!selectorInstallation}
+        onClose={() => !importingRepos && setSelectorInstallation(null)}
+        title={`Select Repositories — ${selectorInstallation?.account_login || ''}`}
+      >
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+            <span>
+              Importing into project: <strong className="text-slate-900">{selectedProject?.name || `#${selectedProjectId}`}</strong>
+            </span>
+            <span className="font-mono text-[11px]">
+              {availableRepos.length} authorized repo(s)
+            </span>
+          </div>
+
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
+            <input
+              type="text"
+              value={repoSearch}
+              onChange={(e) => setRepoSearch(e.target.value)}
+              placeholder="Filter repositories by name, language, or description..."
+              className="w-full pl-8 pr-3 py-2 text-xs border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/40"
+            />
+          </div>
+
+          <div className="max-h-72 overflow-y-auto border border-slate-200 rounded-xl divide-y divide-slate-100">
+            {loadingRepos ? (
+              <div className="p-6 text-center text-xs text-slate-500">Loading authorized repositories...</div>
+            ) : filteredCandidateRepos.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-500">
+                No matching repositories found for this installation.
+              </div>
+            ) : (
+              filteredCandidateRepos.map((repoItem) => {
+                const checked = !!selectedRepoNames[repoItem.full_name];
+                return (
+                  <button
+                    key={repoItem.full_name}
+                    type="button"
+                    onClick={() =>
+                      setSelectedRepoNames((prev) => ({ ...prev, [repoItem.full_name]: !checked }))
+                    }
+                    className={`w-full text-left p-3 flex items-start gap-3 transition-colors ${
+                      checked ? 'bg-teal-50/70' : 'hover:bg-slate-50'
+                    }`}
+                  >
+                    {checked ? (
+                      <CheckSquare className="w-4 h-4 text-teal-700 mt-0.5 shrink-0" />
+                    ) : (
+                      <Square className="w-4 h-4 text-slate-400 mt-0.5 shrink-0" />
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-xs font-bold text-slate-900 font-mono">{repoItem.full_name}</span>
+                        <span
+                          className={`inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded font-medium ${
+                            repoItem.private
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-slate-100 text-slate-700'
+                          }`}
+                        >
+                          {repoItem.private ? <Lock className="w-2.5 h-2.5" /> : <Globe className="w-2.5 h-2.5" />}
+                          {repoItem.private ? 'Private' : 'Public'}
+                        </span>
+                        {repoItem.language && (
+                          <span className="text-[10px] text-slate-500 font-mono">{repoItem.language}</span>
+                        )}
+                      </div>
+                      {repoItem.description && (
+                        <p className="text-[11px] text-slate-600 mt-0.5 truncate">{repoItem.description}</p>
+                      )}
+                    </div>
+                    <span className="text-[10px] font-mono text-slate-500 shrink-0">
+                      {repoItem.default_branch || 'main'}
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </div>
+
+          <div>
+            <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+              Revocation Retention Policy
+            </label>
+            <select
+              value={importRetentionPolicy}
+              onChange={(e) => setImportRetentionPolicy(e.target.value as 'preserve_snapshots' | 'purge_on_revoke')}
+              className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
+            >
+              <option value="preserve_snapshots">Preserve verified handover snapshots if GitHub access is revoked</option>
+              <option value="purge_on_revoke">Purge synced repository files & commits automatically upon revocation</option>
+            </select>
+          </div>
+
+          <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100">
+            <span className="text-xs text-slate-600">{selectedRepoCount} selected</span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={importingRepos}
+                onClick={() => setSelectorInstallation(null)}
+                className="px-3.5 py-1.5 text-xs text-slate-700 hover:bg-slate-100 rounded-lg"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={importingRepos || selectedRepoCount === 0}
+                onClick={() => void handleImportSelectedRepos()}
+                className="px-4 py-1.5 bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold rounded-lg disabled:opacity-50"
+              >
+                {importingRepos ? 'Importing...' : `Import ${selectedRepoCount || ''} Selected`}
+              </button>
+            </div>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Import Public Repository URL / Optional PAT Fallback Modal */}
       <Modal
         isOpen={showConnectModal}
         onClose={() => !isConnecting && setShowConnectModal(false)}
-        title="Connect GitHub Repository"
+        title="Import GitHub Repository by URL"
       >
         <form onSubmit={handleConnectGitHub} className="space-y-4">
           {connectError && (
@@ -683,6 +1197,9 @@ export const SourceIntegrationsPage: React.FC = () => {
               {connectError}
             </div>
           )}
+          <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-[11px] text-slate-700">
+            Public repositories import cleanly without a token. If you connected your GitHub App above, private repositories matching that installation also authenticate automatically.
+          </div>
           <div>
             <label className="text-xs font-semibold text-slate-700 block mb-1">GitHub Repository URL</label>
             <input
@@ -693,14 +1210,14 @@ export const SourceIntegrationsPage: React.FC = () => {
               className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/40"
             />
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
               <label className="text-xs font-semibold text-slate-700 block mb-1">Repo Owner</label>
               <input
                 type="text"
                 value={repoOwner}
                 onChange={(e) => setRepoOwner(e.target.value)}
-                placeholder="e.g. surajsingh4507-del"
+                placeholder="e.g. Sarthak79726"
                 required={!repoUrl.trim()}
                 className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg"
               />
@@ -711,13 +1228,11 @@ export const SourceIntegrationsPage: React.FC = () => {
                 type="text"
                 value={repoName}
                 onChange={(e) => setRepoName(e.target.value)}
-                placeholder="e.g. Smart-Review-Analyzer"
+                placeholder="e.g. continum-ai"
                 required={!repoUrl.trim()}
                 className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg"
               />
             </div>
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="text-xs font-semibold text-slate-700 block mb-1">Branch</label>
               <input
@@ -728,20 +1243,36 @@ export const SourceIntegrationsPage: React.FC = () => {
                 className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg"
               />
             </div>
-            <div>
-              <label className="text-xs font-semibold text-slate-700 block mb-1">GitHub PAT (Optional)</label>
-              <input
-                type="password"
-                value={githubToken}
-                onChange={(e) => setGithubToken(e.target.value)}
-                placeholder="ghp_..."
-                className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg"
-              />
-            </div>
           </div>
-          <p className="text-[11px] text-slate-600">
-            Tokens are encrypted server-side and never returned in API responses or logs. Sync runs asynchronously in the background.
-          </p>
+
+          <div className="border border-slate-200 rounded-lg overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setShowAdvancedPat((prev) => !prev)}
+              className="w-full px-3 py-2 bg-slate-50 text-left text-[11px] font-semibold text-slate-700 flex items-center justify-between hover:bg-slate-100"
+            >
+              <span className="flex items-center gap-1.5">
+                <KeyRound className="w-3.5 h-3.5 text-slate-500" />
+                Advanced Fallback: Optional Manual Personal Access Token
+              </span>
+              {showAdvancedPat ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+            </button>
+            {showAdvancedPat && (
+              <div className="p-3 bg-white space-y-1.5 border-t border-slate-200">
+                <input
+                  type="password"
+                  value={githubToken}
+                  onChange={(e) => setGithubToken(e.target.value)}
+                  placeholder="Optional fallback PAT (ghp_...)"
+                  className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg"
+                />
+                <p className="text-[11px] text-slate-500">
+                  Only needed if accessing a private repository outside your authorized GitHub App installation. Encrypted server-side.
+                </p>
+              </div>
+            )}
+          </div>
+
           <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
             <button
               type="button"
@@ -756,22 +1287,22 @@ export const SourceIntegrationsPage: React.FC = () => {
               disabled={isConnecting}
               className="px-4 py-1.5 bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold rounded-lg disabled:opacity-50"
             >
-              {isConnecting ? 'Queueing Sync...' : 'Connect & Sync'}
+              {isConnecting ? 'Queueing Sync...' : 'Import & Sync'}
             </button>
           </div>
         </form>
       </Modal>
 
-      {/* PAT Update Modal */}
+      {/* Optional PAT Update Modal (Advanced Fallback) */}
       <Modal
         isOpen={!!tokenTarget}
         onClose={() => !savingToken && setTokenTarget(null)}
-        title={`Update GitHub Token: ${tokenTarget?.connection_name || ''}`}
+        title={`Optional PAT Fallback: ${tokenTarget?.connection_name || ''}`}
         maxWidth="sm"
       >
         <form onSubmit={handleSaveToken} className="space-y-4">
           <p className="text-xs text-slate-600">
-            Enter a new Personal Access Token (stored encrypted server-side) or leave blank to clear saved credentials.
+            Advanced fallback only: enter a Personal Access Token (stored encrypted server-side) or leave blank to clear saved PAT credentials.
           </p>
           <input
             type="password"
@@ -794,13 +1325,13 @@ export const SourceIntegrationsPage: React.FC = () => {
               disabled={savingToken}
               className="px-4 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg disabled:opacity-50"
             >
-              {savingToken ? 'Saving...' : 'Save Token'}
+              {savingToken ? 'Saving...' : 'Save Fallback PAT'}
             </button>
           </div>
         </form>
       </Modal>
 
-      {/* Disconnect Confirmation Modal */}
+      {/* Disconnect Repository Modal */}
       <Modal
         isOpen={!!disconnectTarget}
         onClose={() => !disconnecting && setDisconnectTarget(null)}
@@ -827,6 +1358,38 @@ export const SourceIntegrationsPage: React.FC = () => {
               className="px-4 py-1.5 text-xs font-semibold text-white bg-rose-700 hover:bg-rose-800 rounded-lg disabled:opacity-50"
             >
               {disconnecting ? 'Disconnecting...' : 'Disconnect'}
+            </button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Disconnect GitHub App Installation Modal */}
+      <Modal
+        isOpen={!!disconnectAppTarget}
+        onClose={() => !disconnectingApp && setDisconnectAppTarget(null)}
+        title="Disconnect GitHub App Installation"
+        maxWidth="sm"
+      >
+        <div className="space-y-4">
+          <p className="text-xs text-slate-700">
+            Disconnect <strong>{disconnectAppTarget?.account_login}</strong> from Continuum AI? Stored installation tokens will be cleared immediately and linked repositories will respect their configured retention policy.
+          </p>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              disabled={disconnectingApp}
+              onClick={() => setDisconnectAppTarget(null)}
+              className="px-3 py-1.5 text-xs text-slate-700 bg-slate-100 rounded-lg"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={disconnectingApp}
+              onClick={() => void handleDisconnectAppInstallation()}
+              className="px-4 py-1.5 text-xs font-semibold text-white bg-rose-700 hover:bg-rose-800 rounded-lg disabled:opacity-50"
+            >
+              {disconnectingApp ? 'Disconnecting...' : 'Disconnect GitHub'}
             </button>
           </div>
         </div>

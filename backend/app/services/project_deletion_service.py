@@ -29,6 +29,7 @@ from app.models.all_models import (
     EmployeeProfile,
     Evidence,
     ExtractedKnowledge,
+    GitHubOAuthState,
     HandoverReport,
     HandoverReviewComment,
     HandoverSnapshot,
@@ -433,6 +434,7 @@ def _delete_single_project_in_tx(
         ("risks", Risk),
         ("conflict_items", ConflictItem),
         ("source_connections", SourceConnection),
+        ("github_oauth_states", GitHubOAuthState),
         ("background_jobs", BackgroundJob),
         ("project_memberships", ProjectMembership),
     ):

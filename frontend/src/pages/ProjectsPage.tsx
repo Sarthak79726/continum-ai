@@ -461,12 +461,12 @@ export const ProjectsPage: React.FC = () => {
                     />
                   </div>
                   <div>
-                    <label className="block text-[11px] font-medium text-slate-600 mb-1">GitHub PAT (Optional)</label>
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">Optional PAT Fallback</label>
                     <input
                       type="password"
                       value={githubToken}
                       onChange={(e) => setGithubToken(e.target.value)}
-                      placeholder="ghp_..."
+                      placeholder="Not needed if GitHub App connected"
                       className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
                     />
                   </div>

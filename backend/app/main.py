@@ -146,7 +146,13 @@ def _run_background_startup_tasks() -> None:
         from sqlalchemy import inspect as sa_inspect
         inspector = sa_inspect(engine)
         existing_tables = set(inspector.get_table_names())
-        if "alembic_version" in existing_tables and "users" in existing_tables and "background_jobs" in existing_tables and "platform_settings" in existing_tables:
+        if (
+            "alembic_version" in existing_tables
+            and "users" in existing_tables
+            and "background_jobs" in existing_tables
+            and "platform_settings" in existing_tables
+            and "github_app_installations" in existing_tables
+        ):
             _startup_state["schema"] = "ready_migrated"
         else:
             Base.metadata.create_all(bind=engine)
@@ -178,6 +184,17 @@ async def lifespan(app: FastAPI):
         # In local development / test suites, run synchronously so test DB & demo user are immediately ready
         try:
             Base.metadata.create_all(bind=engine)
+            from sqlalchemy import inspect as sa_inspect
+            insp = sa_inspect(engine)
+            if "source_connections" in insp.get_table_names():
+                sc_cols = {c["name"] for c in insp.get_columns("source_connections")}
+                with engine.begin() as conn:
+                    if "installation_id" not in sc_cols:
+                        conn.execute(text("ALTER TABLE source_connections ADD COLUMN installation_id INTEGER"))
+                    if "auth_method" not in sc_cols:
+                        conn.execute(text("ALTER TABLE source_connections ADD COLUMN auth_method VARCHAR(32) NOT NULL DEFAULT 'public'"))
+                    if "retention_policy" not in sc_cols:
+                        conn.execute(text("ALTER TABLE source_connections ADD COLUMN retention_policy VARCHAR(40) NOT NULL DEFAULT 'preserve_snapshots'"))
             _startup_state["schema"] = "ready"
         except Exception as exc:
             _startup_state["schema"] = f"error:{type(exc).__name__}"
