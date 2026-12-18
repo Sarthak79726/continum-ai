@@ -619,6 +619,10 @@ export const sourceApi = {
     api.post<any>(`/sources/${sourceId}/sync`, data || {}, {
       params: asyncJob ? { async_job: true } : undefined,
     }).then((res) => res.data),
+  resumeSync: (sourceId: number, asyncJob = true) =>
+    api.post<any>(`/sources/${sourceId}/resume`, {}, {
+      params: { async_job: asyncJob },
+    }).then((res) => res.data),
   updateBranch: (sourceId: number, branch: string) =>
     api.put<{ status: string; source_id: number; branch: string }>(`/sources/${sourceId}/branch`, { branch }).then((res) => res.data),
   updateToken: (sourceId: number, token: string | null) =>

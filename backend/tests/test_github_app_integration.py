@@ -123,9 +123,11 @@ def test_github_app_jwt_install_csrf_multitenant_import_and_token_renewal(monkey
             issued_tokens = ["ghs_initial_short_token_001", "ghs_renewed_short_token_002"]
             token_call_idx = {"n": 0}
             force_401_once = {"flag": False}
+            seen_urls: list[str] = []
 
             def _gh_transport(request: httpx.Request) -> httpx.Response:
                 url = str(request.url)
+                seen_urls.append(url)
                 auth = request.headers.get("Authorization", "")
                 hdrs = {"X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "4990", "X-RateLimit-Reset": "1893456000"}
 
@@ -258,11 +260,19 @@ def test_github_app_jwt_install_csrf_multitenant_import_and_token_renewal(monkey
                 assert sync_res["endpoints_discovered"] >= 1
                 src_id = imp_res["imports"][0]["source_id"]
 
-                # 6. Simulate mid-sync expired installation token (401 -> automatic token renewal -> success!)
+                # 6. Simulate mid-sync expired installation token (401 -> automatic token renewal + incremental since=!)
+                seen_urls.clear()
                 force_401_once["flag"] = True
                 resync = client.post(f"/api/sources/{src_id}/sync?async_job=false", headers=hdr_a)
                 assert resync.status_code == 200, resync.text
                 assert token_call_idx["n"] >= 2
+                assert any("/commits?" in u and "since=" in u for u in seen_urls)
+
+                # Explicit resume forces non-incremental full backfill cleanly
+                seen_urls.clear()
+                resume_res = client.post(f"/api/sources/{src_id}/resume?async_job=false", headers=hdr_a)
+                assert resume_res.status_code == 200, resume_res.text
+                assert any("/commits?" in u and "since=" not in u for u in seen_urls)
 
                 # 7. Public repo URL import without personal authentication works cleanly
                 pub_conn = client.post(

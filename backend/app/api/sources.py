@@ -850,6 +850,67 @@ def sync_github_source(
 
     explicit_tok = (req.token or "").strip() if req and req.token else None
     allow_demo = bool(project.is_demo and owner == "continuum-campus" and repo == "smart-campus-core")
+    use_incremental = bool(
+        conn
+        and conn.last_synced_at
+        and conn.sync_status == "synced"
+        and not (req and req.branch and req.branch != conn.branch)
+    )
+
+    def _queue_continuation_if_needed(
+        job_db: Session,
+        *,
+        res: Dict[str, Any],
+        conn_id: Optional[int],
+        uid: Optional[int],
+        hop: int = 0,
+    ) -> Optional[int]:
+        cov = res.get("commit_diff_coverage") or {}
+        rem = res.get("rate_limit_remaining")
+        if hop >= 1 or not conn_id or not cov.get("resumable") or (rem is not None and int(rem) <= 25):
+            return None
+        cont_job = create_job(
+            job_db,
+            job_type="github_sync",
+            user_id=uid,
+            project_id=project_id,
+            target_id=conn_id,
+            current_step=f"Queued continuation sync for {owner}/{repo} ({cov.get('remaining', 0)} commits left)",
+        )
+
+        def _cont_worker(next_db: Session, next_cb):
+            next_cb(30, f"Resuming remaining commits for {owner}/{repo}...")
+            c_row = next_db.query(SourceConnection).filter(SourceConnection.id == conn_id).first()
+            if not c_row or c_row.sync_status == "access_revoked":
+                return {"status": "skipped", "message": "Source access revoked or disconnected."}
+            emps = next_db.query(EmployeeProfile).filter(EmployeeProfile.project_id == project_id).all()
+            emp_map = {e.name: e.id for e in emps if e.name}
+            svc, auth_mode, inst_db_id = _resolve_github_service_for_connection(
+                next_db,
+                conn=c_row,
+                explicit_token=explicit_tok,
+                owner=owner,
+                repo=repo,
+                acting_user_id=uid,
+            )
+            next_res = svc.sync_repository_to_db(
+                project_id=project_id,
+                owner=owner,
+                repo=repo,
+                db=next_db,
+                employee_mapping=emp_map,
+                branch=branch,
+                user_id=uid,
+                allow_synthetic_demo=allow_demo,
+                installation_db_id=inst_db_id,
+                auth_method=auth_mode,
+                incremental=False,
+            )
+            next_cb(95, "Continuation sync complete")
+            return next_res
+
+        submit_background_job(job_id=cont_job.id, worker_fn=_cont_worker)
+        return cont_job.id
 
     if async_job:
         if conn:
@@ -865,13 +926,13 @@ def sync_github_source(
             user_id=current_user.id,
             project_id=project_id,
             target_id=conn.id if conn else None,
-            current_step=f"Queued incremental sync for {owner}/{repo}",
+            current_step=f"Queued {'incremental ' if use_incremental else ''}sync for {owner}/{repo}",
         )
         captured_user_id = current_user.id
         captured_conn_id = conn.id if conn else None
 
         def _inc_sync_worker(job_db: Session, progress_cb):
-            progress_cb(25, f"Fetching incremental updates for {owner}/{repo}...")
+            progress_cb(25, f"Fetching {'incremental updates' if use_incremental else 'repository data'} for {owner}/{repo}...")
             emps = job_db.query(EmployeeProfile).filter(EmployeeProfile.project_id == project_id).all()
             emp_map = {e.name: e.id for e in emps if e.name}
             c_row = job_db.query(SourceConnection).filter(SourceConnection.id == captured_conn_id).first() if captured_conn_id else None
@@ -894,9 +955,19 @@ def sync_github_source(
                 allow_synthetic_demo=allow_demo,
                 installation_db_id=inst_db_id,
                 auth_method=auth_mode,
+                incremental=use_incremental,
             )
             if c_row and explicit_tok:
                 c_row.encrypted_token = encrypt_secret(explicit_tok)
+            cont_id = _queue_continuation_if_needed(
+                job_db,
+                res=res,
+                conn_id=captured_conn_id or res.get("source_id"),
+                uid=captured_user_id,
+                hop=0,
+            )
+            if cont_id:
+                res["continuation_job_id"] = cont_id
             job_db.add(
                 AuditLog(
                     user_id=captured_user_id,
@@ -915,7 +986,7 @@ def sync_github_source(
             "job_id": job.id,
             "source_id": conn.id if conn else None,
             "connection_name": f"{owner}/{repo}",
-            "message": f"Incremental synchronization queued for {owner}/{repo}.",
+            "message": f"{'Incremental' if use_incremental else 'Full'} synchronization queued for {owner}/{repo}.",
         }
 
     employees = db.query(EmployeeProfile).filter(EmployeeProfile.project_id == project_id).all()
@@ -941,6 +1012,7 @@ def sync_github_source(
             allow_synthetic_demo=allow_demo,
             installation_db_id=inst_db_id,
             auth_method=auth_mode,
+            incremental=use_incremental,
         )
     except GitHubSyncError as sync_err:
         db.add(
@@ -991,6 +1063,29 @@ def sync_specific_source(
         source_id=source_id,
     )
     return sync_github_source(conn.project_id, req=sync_req, async_job=async_job, db=db, current_user=current_user)
+
+
+@router.post("/{source_id}/resume")
+def resume_partial_source_sync(
+    source_id: int,
+    async_job: bool = Query(default=True),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Queues continuation sync for partially synchronized repositories with uninspected commit diffs."""
+    conn = db.query(SourceConnection).filter(SourceConnection.id == source_id).first()
+    if not conn:
+        raise HTTPException(status_code=404, detail="Source connection not found.")
+    if conn.sync_status == "synced":
+        conn.sync_status = "partial"
+        db.commit()
+    return sync_github_source(
+        conn.project_id,
+        req=GitHubSyncRequest(branch=conn.branch, source_id=source_id),
+        async_job=async_job,
+        db=db,
+        current_user=current_user,
+    )
 
 
 @router.put("/{source_id}/token")
@@ -1429,6 +1524,13 @@ async def github_webhook_receiver(request: Request, db: Session = Depends(get_db
                     owner = (conn.metadata_json or {}).get("owner") or full_name.split("/", 1)[0]
                     repo = (conn.metadata_json or {}).get("repo") or (full_name.split("/", 1)[1] if "/" in full_name else full_name)
                     target_branch = conn.branch or repo_info.get("default_branch") or "main"
+                    changed_paths: List[str] = []
+                    if event_name == "push":
+                        for wc in (payload.get("commits") or [])[:40]:
+                            for key in ("added", "modified"):
+                                for fp in (wc.get(key) or []):
+                                    if fp and fp not in changed_paths:
+                                        changed_paths.append(fp)
                     job = create_job(
                         db,
                         job_type="github_sync",
@@ -1443,6 +1545,7 @@ async def github_webhook_receiver(request: Request, db: Session = Depends(get_db
                     cap_owner = owner
                     cap_repo = repo
                     cap_branch = target_branch
+                    cap_changed_paths = changed_paths[:60]
 
                     def _webhook_sync_worker(job_db: Session, progress_cb):
                         progress_cb(25, f"Running webhook incremental sync for {cap_owner}/{cap_repo}...")
@@ -1469,6 +1572,8 @@ async def github_webhook_receiver(request: Request, db: Session = Depends(get_db
                             user_id=None,
                             installation_db_id=inst_db_id,
                             auth_method=auth_mode,
+                            incremental=True,
+                            changed_paths_hint=cap_changed_paths or None,
                         )
                         job_db.add(
                             AuditLog(

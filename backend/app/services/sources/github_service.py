@@ -1,5 +1,5 @@
 import base64
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import logging
 import os
 import re
@@ -844,6 +844,8 @@ class GitHubService:
         allow_synthetic_demo: bool = False,
         installation_db_id: Optional[int] = None,
         auth_method: Optional[str] = None,
+        incremental: bool = False,
+        changed_paths_hint: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """
         Synchronize real GitHub repository metadata, branches, contributors, paginated commits,
@@ -922,6 +924,14 @@ class GitHubService:
         tags_raw: List[Dict[str, Any]] = []
         releases_raw: List[Dict[str, Any]] = []
 
+        since_iso: Optional[str] = None
+        if incremental and conn and conn.last_synced_at and conn.branch == (requested_branch or conn.branch):
+            last_dt = conn.last_synced_at
+            if last_dt.tzinfo is None:
+                last_dt = last_dt.replace(tzinfo=timezone.utc)
+            since_dt = last_dt.astimezone(timezone.utc) - timedelta(minutes=5)
+            since_iso = since_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
         try:
             with httpx.Client(timeout=15.0, follow_redirects=False) as client:
                 repo_meta, meta_res = self._get_json(
@@ -987,21 +997,27 @@ class GitHubService:
 
                 conn.sync_status = "importing_commits"
                 db.flush()
+                commits_base_url = f"https://api.github.com/repos/{owner}/{repo}/commits?sha={quote(target_branch, safe='')}&per_page=100"
+                if since_iso:
+                    commits_base_url += f"&since={quote(since_iso, safe='')}"
                 try:
                     commits_raw, r3, rs3 = self._get_paginated(
                         client,
-                        f"https://api.github.com/repos/{owner}/{repo}/commits?sha={quote(target_branch, safe='')}&per_page=100",
+                        commits_base_url,
                         f"fetching commits for branch '{target_branch}'",
-                        max_pages=10,
+                        max_pages=2 if since_iso else 10,
                     )
                 except GitHubSyncError as commit_err:
                     if commit_err.status_code == 404 and target_branch != default_branch and not requested_branch:
                         target_branch = default_branch
+                        commits_fallback_url = f"https://api.github.com/repos/{owner}/{repo}/commits?sha={quote(target_branch, safe='')}&per_page=100"
+                        if since_iso:
+                            commits_fallback_url += f"&since={quote(since_iso, safe='')}"
                         commits_raw, r3, rs3 = self._get_paginated(
                             client,
-                            f"https://api.github.com/repos/{owner}/{repo}/commits?sha={quote(target_branch, safe='')}&per_page=100",
+                            commits_fallback_url,
                             f"fetching commits for branch '{target_branch}'",
-                            max_pages=10,
+                            max_pages=2 if since_iso else 10,
                         )
                     else:
                         raise
@@ -1010,22 +1026,30 @@ class GitHubService:
 
                 conn.sync_status = "importing_pull_requests"
                 db.flush()
+                pulls_url = (
+                    f"https://api.github.com/repos/{owner}/{repo}/pulls?state=all&sort=updated&direction=desc&per_page=30"
+                    if since_iso
+                    else f"https://api.github.com/repos/{owner}/{repo}/pulls?state=all&per_page=100"
+                )
                 pulls_raw, r4, rs4 = self._get_paginated(
                     client,
-                    f"https://api.github.com/repos/{owner}/{repo}/pulls?state=all&per_page=100",
+                    pulls_url,
                     "fetching pull requests",
-                    max_pages=5,
+                    max_pages=1 if since_iso else 5,
                 )
                 rate_remaining = r4 if r4 is not None else rate_remaining
                 rate_reset = rs4 or rate_reset
 
                 conn.sync_status = "importing_issues"
                 db.flush()
+                issues_url = f"https://api.github.com/repos/{owner}/{repo}/issues?state=all&per_page=100"
+                if since_iso:
+                    issues_url += f"&since={quote(since_iso, safe='')}"
                 issues_and_prs_raw, r5, rs5 = self._get_paginated(
                     client,
-                    f"https://api.github.com/repos/{owner}/{repo}/issues?state=all&per_page=100",
+                    issues_url,
                     "fetching repository issues",
-                    max_pages=5,
+                    max_pages=2 if since_iso else 5,
                 )
                 rate_remaining = r5 if r5 is not None else rate_remaining
                 rate_reset = rs5 or rate_reset
@@ -1182,11 +1206,28 @@ class GitHubService:
                             break
 
                 # Fetch lightweight documentation + source files for code intelligence & RAG
+                # On incremental webhook/re-sync runs, prioritize only changed paths when prior AST inventory exists
                 conn.sync_status = "indexing_evidence"
                 db.flush()
                 doc_paths, code_paths = _select_candidate_files_for_indexing(tree_blobs)
+                all_candidates = [*doc_paths, *code_paths]
+                prior_inventory = (conn.metadata_json or {}).get("code_inventory") if conn else None
+                incremental_paths: Optional[List[str]] = None
+                if since_iso and isinstance(prior_inventory, dict) and prior_inventory:
+                    changed_set = {str(p).strip() for p in (changed_paths_hint or []) if p}
+                    for d_item in commit_diff_map.values():
+                        for cf in d_item.get("changed_files") or []:
+                            if cf:
+                                changed_set.add(str(cf).strip())
+                    if changed_set:
+                        candidate_lookup = set(all_candidates)
+                        incremental_paths = [p for p in changed_set if p in candidate_lookup or p.lower().endswith((".py", ".ts", ".tsx", ".js", ".jsx", ".md", ".sql", ".go", ".java"))]
+                    elif not commits_raw:
+                        incremental_paths = []
+
+                files_to_fetch = incremental_paths if incremental_paths is not None else all_candidates
                 files_content: Dict[str, str] = {}
-                for path in [*doc_paths, *code_paths]:
+                for path in files_to_fetch[:75]:
                     text = self._fetch_file_text(client, owner, repo, target_branch, path, is_private, rate_remaining)
                     if text is not None:
                         files_content[path] = text
@@ -1564,7 +1605,23 @@ class GitHubService:
             issues_synced += 1
 
         # Analyze fetched code & synthesize repository architecture intelligence before indexing chunks
-        code_inventory = extract_static_code_signals(files_content, tree_paths)
+        prior_inv_meta = (conn.metadata_json or {}).get("code_inventory") if conn else None
+        if since_iso and not files_content and isinstance(prior_inv_meta, dict) and prior_inv_meta:
+            code_inventory = prior_inv_meta
+        else:
+            code_inventory = extract_static_code_signals(files_content, tree_paths)
+            if since_iso and isinstance(prior_inv_meta, dict) and prior_inv_meta:
+                # Merge incremental AST discoveries into cached repository inventory
+                for list_key in ("endpoints", "schemas", "decisions", "todos", "env_vars", "dependencies", "architecture_layers", "analyzed_languages"):
+                    prev_vals = prior_inv_meta.get(list_key) or []
+                    new_vals = code_inventory.get(list_key) or []
+                    if isinstance(prev_vals, list) and isinstance(new_vals, list):
+                        if list_key in ("env_vars", "dependencies", "architecture_layers", "analyzed_languages"):
+                            code_inventory[list_key] = list(dict.fromkeys([*new_vals, *prev_vals]))
+                        elif not new_vals and prev_vals:
+                            code_inventory[list_key] = prev_vals
+                if prior_inv_meta.get("analyzed_files_count", 0) > code_inventory.get("analyzed_files_count", 0):
+                    code_inventory["analyzed_files_count"] = prior_inv_meta["analyzed_files_count"]
         total_commits_pre = db.query(CommitRecord).filter(CommitRecord.project_id == project_id).count()
         total_prs_pre = db.query(PullRequestRecord).filter(PullRequestRecord.project_id == project_id).count()
 
@@ -1665,7 +1722,8 @@ class GitHubService:
             "rate_limit_limit": rate_limit_limit,
             "rate_limit_remaining": rate_remaining,
             "rate_limit_reset": rate_reset,
-            "last_synced_sha": (commits_raw[0].get("sha") if commits_raw else None),
+            "last_synced_sha": (commits_raw[0].get("sha") if commits_raw else (conn.metadata_json or {}).get("last_synced_sha")),
+            "incremental": bool(since_iso),
             "auth_method": effective_auth_method,
             "partial_sync": is_partial,
             "sync_warning": " ".join(sync_warnings) if sync_warnings else None,
@@ -1677,6 +1735,22 @@ class GitHubService:
             graph_builder.rebuild_project_graph(project_id, db)
         except Exception as graph_err:
             logger.warning("Knowledge Graph rebuild notice after sync: %s", type(graph_err).__name__)
+        # Refresh non-approved handover intelligence when new commits/PRs arrive (never alters approved snapshots)
+        if new_commits > 0 or new_prs > 0:
+            try:
+                from app.models.all_models import EmployeeHandover
+                active_handovers = (
+                    db.query(EmployeeHandover)
+                    .filter(
+                        EmployeeHandover.project_id == project_id,
+                        EmployeeHandover.status.notin_(["completed", "approved"]),
+                    )
+                    .all()
+                )
+                for ho in active_handovers:
+                    ho.updated_at = datetime.now(timezone.utc)
+            except Exception as ho_err:
+                logger.debug("Handover intelligence refresh notice: %s", type(ho_err).__name__)
         db.commit()
 
         return {

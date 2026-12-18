@@ -321,6 +321,22 @@ export const SourceIntegrationsPage: React.FC = () => {
     }
   };
 
+  const handleResumeSource = async (sourceId: number) => {
+    if (!selectedProjectId) return;
+    try {
+      setErrorMessage(null);
+      setStatusMessage(null);
+      const res = await sourceApi.resumeSync(sourceId, true);
+      if (res.job_id) {
+        setActiveJobId(res.job_id);
+        setStatusMessage(`Resumed unfinished synchronization (Job #${res.job_id}).`);
+      }
+      invalidateProjectScope(selectedProjectId);
+    } catch (err: any) {
+      setErrorMessage(err?.response?.data?.detail || 'Failed to resume GitHub synchronization.');
+    }
+  };
+
   const handleBranchChange = async (sourceId: number, newBranch: string) => {
     if (!selectedProjectId || !newBranch) return;
     try {
@@ -697,6 +713,7 @@ export const SourceIntegrationsPage: React.FC = () => {
                 const authMethod = src.auth_method || meta.auth_method || (src.installation_id ? 'github_app' : (src.auth_token_preview && src.auth_token_preview !== 'PUBLIC_NO_TOKEN' ? 'pat' : 'public'));
                 const rateRemaining = meta.rate_limit_remaining;
                 const rateLimit = meta.rate_limit_limit;
+                const diffCoverage = meta.commit_diff_coverage;
 
                 return (
                   <div key={src.id} className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4 shadow-xs">
@@ -799,6 +816,23 @@ export const SourceIntegrationsPage: React.FC = () => {
                       </select>
                     </div>
 
+                    {diffCoverage && typeof diffCoverage.coverage_pct === 'number' && (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[10px] font-mono text-slate-400">
+                          <span>Diff Evidence Coverage</span>
+                          <span>
+                            {diffCoverage.inspected}/{diffCoverage.total} commits ({diffCoverage.coverage_pct}%)
+                          </span>
+                        </div>
+                        <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                          <div
+                            className={`h-full transition-all ${diffCoverage.resumable ? 'bg-amber-400' : 'bg-emerald-400'}`}
+                            style={{ width: `${Math.min(100, Math.max(0, diffCoverage.coverage_pct))}%` }}
+                          />
+                        </div>
+                      </div>
+                    )}
+
                     {syncWarning && (
                       <div
                         className={`p-2 rounded-lg text-[11px] leading-relaxed border ${
@@ -826,6 +860,16 @@ export const SourceIntegrationsPage: React.FC = () => {
                         >
                           <KeyRound className="w-3 h-3" />
                         </button>
+                        {diffCoverage?.resumable && src.sync_status !== 'access_revoked' && (
+                          <button
+                            type="button"
+                            onClick={() => void handleResumeSource(src.id)}
+                            disabled={isCardSyncing}
+                            className="px-2.5 py-1 bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/30 rounded-lg font-semibold disabled:opacity-50"
+                          >
+                            Resume ({diffCoverage.remaining} left)
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => void handleSyncSource(src.id, src.branch)}
