@@ -1,9 +1,11 @@
 import base64
 from datetime import datetime, timedelta, timezone
 import logging
+import re
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlencode
 
+from cryptography.hazmat.primitives import serialization
 import httpx
 import jwt
 from sqlalchemy.orm import Session
@@ -51,21 +53,96 @@ def _ensure_aware_utc(dt: Optional[datetime]) -> Optional[datetime]:
     return dt.astimezone(timezone.utc)
 
 
-def _normalize_private_key(raw_key: str) -> str:
+def _load_private_key(raw_key: str) -> Tuple[Optional[Any], str]:
+    """
+    Normalizes and loads an RSA private key from common environment variable formats
+    (multi-line PEM, escaped \\n/\\r\\n, space-flattened PEM, base64-encoded PEM, or raw DER base64)
+    without ever exposing key material in diagnostics.
+    """
     cleaned = (raw_key or "").strip()
+    for _ in range(3):
+        if len(cleaned) >= 2 and (
+            (cleaned.startswith('"') and cleaned.endswith('"'))
+            or (cleaned.startswith("'") and cleaned.endswith("'"))
+        ):
+            cleaned = cleaned[1:-1].strip()
+        else:
+            break
+
     if not cleaned:
-        return ""
-    if (cleaned.startswith('"') and cleaned.endswith('"')) or (cleaned.startswith("'") and cleaned.endswith("'")):
-        cleaned = cleaned[1:-1].strip()
-    cleaned = cleaned.replace("\\n", "\n").strip()
-    if "BEGIN " not in cleaned and "KEY-----" not in cleaned:
+        return None, "missing"
+
+    cleaned = (
+        cleaned.replace("\\\\r\\\\n", "\n")
+        .replace("\\\\n", "\n")
+        .replace("\\r\\n", "\n")
+        .replace("\\n", "\n")
+        .replace("\\r", "\n")
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .strip()
+    )
+
+    if "PUBLIC KEY" in cleaned and "PRIVATE KEY" not in cleaned:
+        return None, "public_key_provided"
+
+    if "BEGIN " not in cleaned:
+        compact = re.sub(r"\s+", "", cleaned)
         try:
-            decoded = base64.b64decode(cleaned).decode("utf-8").strip()
-            if "BEGIN " in decoded:
-                cleaned = decoded.replace("\\n", "\n").strip()
+            raw_bytes = base64.b64decode(compact, validate=True)
+            try:
+                text = raw_bytes.decode("utf-8").strip()
+                if "BEGIN " in text:
+                    cleaned = (
+                        text.replace("\\r\\n", "\n")
+                        .replace("\\n", "\n")
+                        .replace("\r\n", "\n")
+                        .replace("\r", "\n")
+                        .strip()
+                    )
+            except UnicodeDecodeError:
+                pass
+            if "BEGIN " not in cleaned:
+                try:
+                    key_obj = serialization.load_der_private_key(raw_bytes, password=None)
+                    return key_obj, "ok"
+                except Exception:
+                    pass
         except Exception:
             pass
-    return cleaned
+
+    m = re.search(
+        r"-----BEGIN ([A-Z0-9 ]+)-----\s*([A-Za-z0-9+/=\s]+?)\s*-----END \1-----",
+        cleaned,
+    )
+    if m:
+        label = m.group(1).strip()
+        if "PUBLIC KEY" in label and "PRIVATE KEY" not in label:
+            return None, "public_key_provided"
+        b64_body = re.sub(r"\s+", "", m.group(2))
+        wrapped = "\n".join(b64_body[i : i + 64] for i in range(0, len(b64_body), 64))
+        canonical_pem = f"-----BEGIN {label}-----\n{wrapped}\n-----END {label}-----\n"
+        try:
+            key_obj = serialization.load_pem_private_key(canonical_pem.encode("utf-8"), password=None)
+            return key_obj, "ok"
+        except Exception:
+            return None, "non_pem_or_malformed"
+
+    return None, "non_pem_or_malformed"
+
+
+def _normalize_private_key(raw_key: str) -> str:
+    key_obj, _ = _load_private_key(raw_key)
+    if key_obj is not None:
+        return key_obj.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        ).decode("utf-8")
+    cleaned = (raw_key or "").strip()
+    if (cleaned.startswith('"') and cleaned.endswith('"')) or (cleaned.startswith("'") and cleaned.endswith("'")):
+        cleaned = cleaned[1:-1].strip()
+    return cleaned.replace("\\r\\n", "\n").replace("\\n", "\n").strip()
 
 
 def _parse_github_iso(ts_str: Optional[str]) -> Optional[datetime]:
@@ -90,14 +167,18 @@ class GitHubAppService:
     def get_config_status(self) -> Dict[str, Any]:
         app_id = (settings.GITHUB_APP_ID or "").strip()
         app_slug = (settings.GITHUB_APP_SLUG or "").strip()
-        private_key = _normalize_private_key(settings.GITHUB_APP_PRIVATE_KEY)
+        raw_private_key = (settings.GITHUB_APP_PRIVATE_KEY or "").strip()
+        key_obj, key_diagnostic = _load_private_key(raw_private_key)
         webhook_secret = (settings.GITHUB_WEBHOOK_SECRET or "").strip()
         client_id = (settings.GITHUB_APP_CLIENT_ID or "").strip()
         client_secret = (settings.GITHUB_APP_CLIENT_SECRET or "").strip()
 
-        configured = bool(app_id and app_slug and private_key)
+        configured = bool(app_id and app_slug and raw_private_key)
+        jwt_signing_ready = bool(app_id and key_obj is not None)
         return {
             "configured": configured,
+            "jwt_signing_ready": jwt_signing_ready,
+            "key_diagnostic": key_diagnostic,
             "app_id": app_id or None,
             "app_slug": app_slug or None,
             "webhook_secret_configured": bool(webhook_secret),
@@ -109,7 +190,7 @@ class GitHubAppService:
                 for name, val in (
                     ("GITHUB_APP_ID", app_id),
                     ("GITHUB_APP_SLUG", app_slug),
-                    ("GITHUB_APP_PRIVATE_KEY", private_key),
+                    ("GITHUB_APP_PRIVATE_KEY", raw_private_key),
                 )
                 if not val
             ],
@@ -117,12 +198,24 @@ class GitHubAppService:
 
     def create_app_jwt(self) -> str:
         app_id = (settings.GITHUB_APP_ID or "").strip()
-        private_key = _normalize_private_key(settings.GITHUB_APP_PRIVATE_KEY)
-        if not app_id or not private_key:
+        raw_private_key = (settings.GITHUB_APP_PRIVATE_KEY or "").strip()
+        if not app_id or not raw_private_key:
             raise GitHubAppError(
                 "GitHub App credentials are not configured on the backend (GITHUB_APP_ID / GITHUB_APP_PRIVATE_KEY).",
                 status_code=503,
                 error_code="github_app_not_configured",
+            )
+        key_obj, key_diagnostic = _load_private_key(raw_private_key)
+        if key_obj is None:
+            hint = (
+                "A public key was provided instead of the GitHub App private key."
+                if key_diagnostic == "public_key_provided"
+                else "GITHUB_APP_PRIVATE_KEY must be the full RSA .pem private key generated under GitHub App -> General -> Private keys (beginning with -----BEGIN RSA PRIVATE KEY-----)."
+            )
+            raise GitHubAppError(
+                f"Failed to load GitHub App private key ({key_diagnostic}). {hint}",
+                status_code=503,
+                error_code="github_app_invalid_private_key",
             )
         now = int(_utc_now().timestamp())
         payload = {
@@ -131,7 +224,7 @@ class GitHubAppService:
             "iss": str(app_id),
         }
         try:
-            token = jwt.encode(payload, private_key, algorithm="RS256")
+            token = jwt.encode(payload, key_obj, algorithm="RS256")
             if isinstance(token, bytes):
                 token = token.decode("utf-8")
             return token
@@ -164,6 +257,12 @@ class GitHubAppService:
                 f"GitHub App onboarding is not configured yet (missing: {', '.join(cfg['missing_fields'])}).",
                 status_code=503,
                 error_code="github_app_not_configured",
+            )
+        if not cfg.get("jwt_signing_ready"):
+            raise GitHubAppError(
+                f"GitHub App private key is invalid ({cfg.get('key_diagnostic')}). Update GITHUB_APP_PRIVATE_KEY on the backend with the full .pem private key from GitHub App settings before installing.",
+                status_code=503,
+                error_code="github_app_invalid_private_key",
             )
 
         safe_path = redirect_path if (redirect_path or "").startswith("/") else "/sources"

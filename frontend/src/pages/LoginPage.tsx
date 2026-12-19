@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Navigate, useNavigate } from 'react-router-dom';
+import { Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import {
   BackendHealthStatus,
@@ -11,7 +11,33 @@ import { BrandLogo, ContinuumSymbol } from '../components/common/BrandLogo';
 
 export const LoginPage: React.FC = () => {
   const navigate = useNavigate();
+  const location = useLocation();
   const { user, login, register, loginDemo } = useAuth();
+
+  const getPostLoginTarget = useCallback(() => {
+    const fromState = (location.state as { from?: string } | null)?.from;
+    let stored: string | null = null;
+    try {
+      stored = sessionStorage.getItem('continuum_post_login_redirect');
+    } catch {
+      stored = null;
+    }
+    const candidate = fromState || stored || '/';
+    if (candidate.startsWith('/') && !candidate.startsWith('//') && !candidate.startsWith('/login')) {
+      return candidate;
+    }
+    return '/';
+  }, [location.state]);
+
+  const consumePostLoginTarget = useCallback(() => {
+    const target = getPostLoginTarget();
+    try {
+      sessionStorage.removeItem('continuum_post_login_redirect');
+    } catch {
+      // ignore
+    }
+    return target;
+  }, [getPostLoginTarget]);
 
   const [isSignUp, setIsSignUp] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
@@ -68,7 +94,7 @@ export const LoginPage: React.FC = () => {
   }, [checkBackend]);
 
   if (user) {
-    return <Navigate to="/" replace />;
+    return <Navigate to={getPostLoginTarget()} replace />;
   }
 
   const handleAuthFailure = (err: any) => {
@@ -117,7 +143,7 @@ export const LoginPage: React.FC = () => {
         await login(email.trim(), password);
       }
       setBackendStatus('online');
-      navigate('/');
+      navigate(consumePostLoginTarget(), { replace: true });
     } catch (err: any) {
       handleAuthFailure(err);
     } finally {
@@ -135,7 +161,7 @@ export const LoginPage: React.FC = () => {
     try {
       await loginDemo();
       setBackendStatus('online');
-      navigate('/');
+      navigate(consumePostLoginTarget(), { replace: true });
     } catch (err: any) {
       handleAuthFailure(err);
     } finally {

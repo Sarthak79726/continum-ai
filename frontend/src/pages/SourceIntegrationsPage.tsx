@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   GitBranch,
   FileText,
@@ -138,10 +138,17 @@ export const SourceIntegrationsPage: React.FC = () => {
     },
   });
 
+  const prevProjectIdRef = useRef<number | null>(selectedProjectId);
+  const processedCallbackRef = useRef<string | null>(null);
+
   useEffect(() => {
-    setActiveJobId(null);
-    setStatusMessage(null);
-    setErrorMessage(null);
+    const prev = prevProjectIdRef.current;
+    prevProjectIdRef.current = selectedProjectId;
+    if (prev !== null && selectedProjectId !== null && prev !== selectedProjectId) {
+      setActiveJobId(null);
+      setStatusMessage(null);
+      setErrorMessage(null);
+    }
   }, [selectedProjectId]);
 
   useEffect(() => {
@@ -186,12 +193,37 @@ export const SourceIntegrationsPage: React.FC = () => {
     const stateTok = searchParams.get('state');
     const setupAction = searchParams.get('setup_action') || undefined;
     const code = searchParams.get('code') || undefined;
-    if (!instIdRaw || !stateTok || completingCallback) return;
+    if (!instIdRaw) return;
 
     const instIdNum = Number(instIdRaw);
     if (!Number.isFinite(instIdNum) || instIdNum <= 0) return;
 
-    let cancelled = false;
+    const callbackKey = `${instIdNum}:${stateTok || 'nostate'}:${setupAction || ''}`;
+
+    // If GitHub redirected without CSRF state (e.g. Setup URL triggered directly from GitHub Settings),
+    // wait for installation status to load: refresh if already owned, or show actionable relink instructions.
+    if (!stateTok) {
+      if (!githubAppData) return;
+      if (processedCallbackRef.current === callbackKey) return;
+      processedCallbackRef.current = callbackKey;
+      setSearchParams({}, { replace: true });
+      const existing = (githubAppData.installations || []).find(
+        (i: GitHubAppInstallationItem) => Number(i.installation_id) === instIdNum
+      );
+      if (existing) {
+        setStatusMessage(`Refreshed repositories for GitHub installation '${existing.account_login}'.`);
+        void openRepositorySelector(existing);
+      } else {
+        setErrorMessage(
+          `GitHub redirected back with installation #${instIdNum}, but no Continuum security state token was present. Click "Connect GitHub" above and click "Save" on GitHub to securely verify and link your selected repositories.`
+        );
+      }
+      return;
+    }
+
+    if (processedCallbackRef.current === callbackKey || completingCallback) return;
+    processedCallbackRef.current = callbackKey;
+
     setCompletingCallback(true);
     setErrorMessage(null);
 
@@ -203,12 +235,13 @@ export const SourceIntegrationsPage: React.FC = () => {
         code,
       })
       .then(async (res) => {
-        if (cancelled) return;
         setSearchParams({}, { replace: true });
         if (res.project_id && res.project_id !== selectedProjectId) {
+          prevProjectIdRef.current = res.project_id;
           setSelectedProjectId(res.project_id);
         }
         await queryClient.invalidateQueries({ queryKey: ['github-app-status'] });
+        await refetchGitHubApp();
         setStatusMessage(
           `Connected GitHub ${res.installation?.account_type === 'Organization' ? 'organization' : 'account'} '${res.installation?.account_login}'. Select repositories below to import.`
         );
@@ -217,18 +250,13 @@ export const SourceIntegrationsPage: React.FC = () => {
         }
       })
       .catch((err: any) => {
-        if (cancelled) return;
         setSearchParams({}, { replace: true });
         setErrorMessage(err?.response?.data?.detail || 'GitHub App authorization verification failed.');
       })
       .finally(() => {
-        if (!cancelled) setCompletingCallback(false);
+        setCompletingCallback(false);
       });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [searchParams]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [searchParams, githubAppData]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleConnectGitHubApp = async () => {
     try {
@@ -528,15 +556,33 @@ export const SourceIntegrationsPage: React.FC = () => {
           {appConfig && (
             <span
               className={`text-[11px] font-mono px-2.5 py-1 rounded-full border font-semibold ${
-                appConfig.configured
+                appConfig.configured && appConfig.jwt_signing_ready !== false
                   ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                  : appConfig.configured && appConfig.jwt_signing_ready === false
+                  ? 'bg-rose-50 text-rose-800 border-rose-200'
                   : 'bg-amber-50 text-amber-800 border-amber-200'
               }`}
             >
-              {appConfig.configured ? `App Ready (${appConfig.app_slug})` : 'GitHub App Env Unconfigured'}
+              {!appConfig.configured
+                ? 'GitHub App Env Unconfigured'
+                : appConfig.jwt_signing_ready === false
+                ? `Invalid Private Key (${appConfig.key_diagnostic || 'malformed'})`
+                : `App Ready (${appConfig.app_slug})`}
             </span>
           )}
         </div>
+
+        {appConfig?.configured && appConfig?.jwt_signing_ready === false && (
+          <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-rose-900 text-xs space-y-1">
+            <div className="font-semibold flex items-center gap-1.5">
+              <AlertTriangle className="w-4 h-4 text-rose-700 shrink-0" />
+              Backend GITHUB_APP_PRIVATE_KEY failed RSA PEM validation ({appConfig.key_diagnostic}).
+            </div>
+            <p className="text-rose-800">
+              In GitHub App Settings → General → Private keys, generate/download the <code>.pem</code> file and paste its full contents (beginning with <code>-----BEGIN RSA PRIVATE KEY-----</code>) into Render&apos;s <code>GITHUB_APP_PRIVATE_KEY</code> environment variable.
+            </p>
+          </div>
+        )}
 
         {completingCallback && (
           <div className="p-3 bg-teal-50 border border-teal-200 rounded-xl text-teal-900 text-xs flex items-center gap-2">

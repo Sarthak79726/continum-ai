@@ -60,6 +60,7 @@ const RouteTitleSync: React.FC = () => {
 // Protected Route Wrapper (light shell, non-blocking when cached session exists)
 const ProtectedRoute: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { isAuthenticated, isLoading } = useAuth();
+  const location = useLocation();
 
   if (isLoading) {
     return (
@@ -69,7 +70,19 @@ const ProtectedRoute: React.FC<{ children: React.ReactNode }> = ({ children }) =
     );
   }
 
-  return isAuthenticated ? <>{children}</> : <Navigate to="/login" replace />;
+  if (!isAuthenticated) {
+    const returnTo = `${location.pathname}${location.search || ''}`;
+    if (returnTo && returnTo !== '/login') {
+      try {
+        sessionStorage.setItem('continuum_post_login_redirect', returnTo);
+      } catch {
+        // ignore storage errors
+      }
+    }
+    return <Navigate to="/login" state={{ from: returnTo }} replace />;
+  }
+
+  return <>{children}</>;
 };
 
 const RoleRoute: React.FC<{ deniedRoles?: string[]; fallbackTo?: string; children: React.ReactNode }> = ({

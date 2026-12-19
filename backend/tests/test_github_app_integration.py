@@ -96,15 +96,24 @@ def test_github_app_jwt_install_csrf_multitenant_import_and_token_renewal(monkey
             assert st_resp.status_code == 200
             st_data = st_resp.json()
             assert st_data["github_app"]["configured"] is True
+            assert st_data["github_app"]["jwt_signing_ready"] is True
+            assert st_data["github_app"]["key_diagnostic"] == "ok"
             assert st_data["github_app"]["app_slug"] == "continuum-ai-test-app"
             assert "BEGIN PRIVATE KEY" not in json.dumps(st_data)
             assert "whsec_test_secret" not in json.dumps(st_data)
 
-            # 2. Verify RS256 App JWT signature with real public key
+            # 2. Verify RS256 App JWT signature with real public key & mangled PEM env tolerance
             from app.services.sources.github_app_service import github_app_service
             app_jwt = github_app_service.create_app_jwt()
             decoded_jwt = jwt.decode(app_jwt, pub_key, algorithms=["RS256"])
             assert decoded_jwt["iss"] == "998877"
+
+            # Escaped CRLF / space-flattened / quoted PEM values must still sign cleanly
+            monkeypatch.setattr(settings, "GITHUB_APP_PRIVATE_KEY", '"' + pem.replace("\n", "\\r\\n") + '"')
+            assert jwt.decode(github_app_service.create_app_jwt(), pub_key, algorithms=["RS256"])["iss"] == "998877"
+            monkeypatch.setattr(settings, "GITHUB_APP_PRIVATE_KEY", " ".join(pem.splitlines()))
+            assert jwt.decode(github_app_service.create_app_jwt(), pub_key, algorithms=["RS256"])["iss"] == "998877"
+            monkeypatch.setattr(settings, "GITHUB_APP_PRIVATE_KEY", pem)
 
             # 3. Generate install URL & test CSRF defenses
             url_resp = client.post(
