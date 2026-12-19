@@ -589,9 +589,9 @@ export const sourceApi = {
     api.get<SourceConnection[]>(`/sources/project/${projectId}`).then((res) => res.data),
   getGitHubAppStatus: () =>
     api.get<{ github_app: any; installations: any[] }>('/sources/github-app/status').then((res) => res.data),
-  createGitHubAppInstallUrl: (data: { project_id?: number; redirect_path?: string }) =>
-    api.post<{ install_url: string; state: string; expires_at: string; app_slug: string }>('/sources/github-app/install-url', data).then((res) => res.data),
-  completeGitHubAppCallback: (data: { installation_id: number; state: string; setup_action?: string; code?: string }) =>
+  createGitHubAppInstallUrl: (data: { project_id?: number; redirect_path?: string; mode?: 'auto' | 'install' | 'oauth' }) =>
+    api.post<{ install_url: string; app_install_url?: string; oauth_authorize_url?: string | null; flow?: string; state: string; expires_at: string; app_slug: string }>('/sources/github-app/install-url', data).then((res) => res.data),
+  completeGitHubAppCallback: (data: { installation_id?: number; state: string; setup_action?: string; code?: string }) =>
     api.post<any>('/sources/github-app/callback', data).then((res) => res.data),
   listInstallationRepos: (installationDbId: number, refresh = true, page = 1) =>
     api.get<any>(`/sources/github-app/installations/${installationDbId}/repositories`, { params: { refresh, page } }).then((res) => res.data),

@@ -187,35 +187,43 @@ export const SourceIntegrationsPage: React.FC = () => {
     }
   };
 
-  // Handle GitHub App installation callback query params (?installation_id=...&state=...)
+  // Handle GitHub App installation / OAuth callback query params (?installation_id=...&state=... or ?code=...&state=...)
   useEffect(() => {
     const instIdRaw = searchParams.get('installation_id');
     const stateTok = searchParams.get('state');
     const setupAction = searchParams.get('setup_action') || undefined;
     const code = searchParams.get('code') || undefined;
-    if (!instIdRaw) return;
+    if (!instIdRaw && !code) return;
 
-    const instIdNum = Number(instIdRaw);
-    if (!Number.isFinite(instIdNum) || instIdNum <= 0) return;
+    const instIdNum = instIdRaw ? Number(instIdRaw) : undefined;
+    if (instIdRaw && (!Number.isFinite(instIdNum) || (instIdNum ?? 0) <= 0)) return;
 
-    const callbackKey = `${instIdNum}:${stateTok || 'nostate'}:${setupAction || ''}`;
+    const callbackKey = `${instIdNum ?? 'nocid'}:${stateTok || 'nostate'}:${code ? 'hascode' : 'nocode'}:${setupAction || ''}`;
 
-    // If GitHub redirected without CSRF state (e.g. Setup URL triggered directly from GitHub Settings),
-    // wait for installation status to load: refresh if already owned, or show actionable relink instructions.
+    // If GitHub redirected without CSRF state (e.g. Setup URL triggered on installation update),
+    // never trust installation_id alone: refresh if already owned, trigger state-bound OAuth verification if enabled,
+    // or show actionable setup instructions.
     if (!stateTok) {
       if (!githubAppData) return;
       if (processedCallbackRef.current === callbackKey) return;
       processedCallbackRef.current = callbackKey;
       setSearchParams({}, { replace: true });
-      const existing = (githubAppData.installations || []).find(
-        (i: GitHubAppInstallationItem) => Number(i.installation_id) === instIdNum
-      );
+      const existing = instIdNum
+        ? (githubAppData.installations || []).find(
+            (i: GitHubAppInstallationItem) => Number(i.installation_id) === instIdNum
+          )
+        : undefined;
       if (existing) {
         setStatusMessage(`Refreshed repositories for GitHub installation '${existing.account_login}'.`);
         void openRepositorySelector(existing);
+      } else if (githubAppData.github_app?.oauth_user_verification_configured) {
+        setStatusMessage('Verifying your GitHub installation ownership via GitHub OAuth...');
+        void handleConnectGitHubApp('oauth');
       } else {
         setErrorMessage(
-          `GitHub redirected back with installation #${instIdNum}, but no Continuum security state token was present. Click "Connect GitHub" above and click "Save" on GitHub to securely verify and link your selected repositories.`
+          instIdNum
+            ? `GitHub redirected back with installation #${instIdNum} (${setupAction || 'update'}) without a security state token, and GitHub User OAuth verification (GITHUB_APP_CLIENT_ID / GITHUB_APP_CLIENT_SECRET) is not configured on the backend. Continuum AI will not trust an unverified installation_id. Enable OAuth credentials on the backend or check "Redirect on update" on GitHub.`
+            : 'GitHub redirected back without a security state token. Please start again from Connect GitHub.'
         );
       }
       return;
@@ -242,8 +250,11 @@ export const SourceIntegrationsPage: React.FC = () => {
         }
         await queryClient.invalidateQueries({ queryKey: ['github-app-status'] });
         await refetchGitHubApp();
+        const linkedCount = Array.isArray(res.installations) ? res.installations.length : 1;
         setStatusMessage(
-          `Connected GitHub ${res.installation?.account_type === 'Organization' ? 'organization' : 'account'} '${res.installation?.account_login}'. Select repositories below to import.`
+          linkedCount > 1
+            ? `Connected ${linkedCount} GitHub App installations. Select repositories below to import.`
+            : `Connected GitHub ${res.installation?.account_type === 'Organization' ? 'organization' : 'account'} '${res.installation?.account_login}'. Select repositories below to import.`
         );
         if (res.installation) {
           await openRepositorySelector(res.installation, res.repositories || []);
@@ -258,13 +269,14 @@ export const SourceIntegrationsPage: React.FC = () => {
       });
   }, [searchParams, githubAppData]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const handleConnectGitHubApp = async () => {
+  const handleConnectGitHubApp = async (mode: 'auto' | 'install' | 'oauth' = 'auto') => {
     try {
       setLaunchingGitHubApp(true);
       setErrorMessage(null);
       const res = await sourceApi.createGitHubAppInstallUrl({
         project_id: selectedProjectId || undefined,
         redirect_path: '/sources',
+        mode,
       });
       if (res.install_url) {
         window.location.assign(res.install_url);
@@ -671,21 +683,41 @@ export const SourceIntegrationsPage: React.FC = () => {
           </div>
         ) : (
           <div className="p-4 bg-slate-50 border border-dashed border-slate-300 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="text-xs text-slate-700 space-y-0.5">
+            <div className="text-xs text-slate-700 space-y-1">
               <div className="font-semibold text-slate-900">No GitHub App installation connected to your account yet.</div>
               <p className="text-slate-600">
-                Click <strong>Connect GitHub</strong> to authorize private or organization repositories via GitHub&apos;s official installer — no manual PAT required. Public repositories can also be imported directly by URL.
+                Click <strong>Connect GitHub</strong> to install the app and select repositories — no manual PAT required. Public repositories can also be imported directly by URL.
               </p>
+              {appConfig?.configured && appConfig?.jwt_signing_ready !== false && (
+                <p className="text-[11px] text-slate-600">
+                  {appConfig?.oauth_user_verification_configured
+                    ? 'Already installed the app on GitHub? Click Link Existing Installation to verify ownership via GitHub OAuth and sync your selected repositories.'
+                    : 'Already installed on GitHub? If clicking Save on GitHub Configure does not redirect back, enable "Redirect on update" with Setup URL in GitHub App settings, or configure GITHUB_APP_CLIENT_ID and GITHUB_APP_CLIENT_SECRET on the backend for OAuth linking.'}
+                </p>
+              )}
             </div>
-            <button
-              type="button"
-              onClick={() => void handleConnectGitHubApp()}
-              disabled={launchingGitHubApp}
-              className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg shrink-0 flex items-center gap-1.5 disabled:opacity-50"
-            >
-              <ShieldCheck className="w-4 h-4 text-teal-400" />
-              Connect GitHub
-            </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {appConfig?.oauth_user_verification_configured && (
+                <button
+                  type="button"
+                  onClick={() => void handleConnectGitHubApp('oauth')}
+                  disabled={launchingGitHubApp || completingCallback}
+                  className="px-3 py-2 bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 text-xs font-semibold rounded-lg flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  <RefreshCw className="w-3.5 h-3.5 text-teal-700" />
+                  Link Existing Installation
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void handleConnectGitHubApp('install')}
+                disabled={launchingGitHubApp || completingCallback}
+                className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <ShieldCheck className="w-4 h-4 text-teal-400" />
+                Connect GitHub
+              </button>
+            </div>
           </div>
         )}
       </div>

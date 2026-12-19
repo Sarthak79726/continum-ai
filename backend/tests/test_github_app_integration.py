@@ -145,6 +145,14 @@ def test_github_app_jwt_install_csrf_multitenant_import_and_token_renewal(monkey
                 auth = request.headers.get("Authorization", "")
                 hdrs = {"X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "4990", "X-RateLimit-Reset": "1893456000"}
 
+                if url == "https://github.com/login/oauth/access_token":
+                    return httpx.Response(200, json={"access_token": "gho_user_verified_token_123", "token_type": "bearer"})
+                if "/user/installations" in url:
+                    return httpx.Response(
+                        200,
+                        json={"total_count": 1, "installations": [{"id": inst_id_num, "app_id": 998877}]},
+                        headers=hdrs,
+                    )
                 if url.endswith(f"/app/installations/{inst_id_num}"):
                     return httpx.Response(
                         200,
@@ -240,6 +248,49 @@ def test_github_app_jwt_install_csrf_multitenant_import_and_token_renewal(monkey
                     headers=hdr_a,
                 )
                 assert replay.status_code == 403
+
+                # Missing state on installation_id update must be rejected (never trust installation_id alone)
+                no_state = client.post(
+                    "/api/sources/github-app/callback",
+                    json={"installation_id": inst_id_num, "state": "", "setup_action": "update"},
+                    headers=hdr_a,
+                )
+                assert no_state.status_code == 400
+
+                # Update flow with valid state updates existing installation without duplicating rows
+                upd_url = client.post(
+                    "/api/sources/github-app/install-url",
+                    json={"project_id": proj_a, "redirect_path": "/sources", "mode": "install"},
+                    headers=hdr_a,
+                )
+                assert upd_url.status_code == 200
+                upd_cb = client.post(
+                    "/api/sources/github-app/callback",
+                    json={"installation_id": inst_id_num, "state": upd_url.json()["state"], "setup_action": "update"},
+                    headers=hdr_a,
+                )
+                assert upd_cb.status_code == 200
+                assert upd_cb.json()["installation"]["id"] == inst_db_id
+
+                # Already-installed GitHub OAuth flow (mode='oauth', ?code=...&state=... without installation_id)
+                monkeypatch.setattr(settings, "GITHUB_APP_CLIENT_ID", "Iv1.testclientid")
+                monkeypatch.setattr(settings, "GITHUB_APP_CLIENT_SECRET", "test_client_secret_xyz")
+                oauth_url_resp = client.post(
+                    "/api/sources/github-app/install-url",
+                    json={"project_id": proj_a, "redirect_path": "/sources", "mode": "oauth"},
+                    headers=hdr_a,
+                )
+                assert oauth_url_resp.status_code == 200
+                assert "https://github.com/login/oauth/authorize" in oauth_url_resp.json()["install_url"]
+                oauth_cb = client.post(
+                    "/api/sources/github-app/callback",
+                    json={"state": oauth_url_resp.json()["state"], "code": "gh_oauth_code_123"},
+                    headers=hdr_a,
+                )
+                assert oauth_cb.status_code == 200, oauth_cb.text
+                assert oauth_cb.json()["installation"]["id"] == inst_db_id
+                assert len(oauth_cb.json()["installations"]) == 1
+                assert db.query(GitHubAppInstallation).filter(GitHubAppInstallation.installation_id == inst_id_num).count() == 1
 
                 # Cross-tenant guard: User B cannot list User A's installation repos or import from it
                 b_list = client.get(f"/api/sources/github-app/installations/{inst_db_id}/repositories", headers=hdr_b)

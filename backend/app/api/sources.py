@@ -67,10 +67,11 @@ class SourceRetentionUpdateRequest(BaseModel):
 class GitHubAppInstallUrlRequest(BaseModel):
     project_id: Optional[int] = None
     redirect_path: str = "/sources"
+    mode: str = "auto"
 
 
 class GitHubAppCallbackRequest(BaseModel):
-    installation_id: int
+    installation_id: Optional[int] = None
     state: str
     setup_action: Optional[str] = None
     code: Optional[str] = None
@@ -252,6 +253,7 @@ def create_github_app_install_url(
             user_id=current_user.id,
             project_id=req.project_id,
             redirect_path=req.redirect_path,
+            mode=req.mode,
         )
     except GitHubAppError as gae:
         raise HTTPException(status_code=gae.status_code, detail=gae.detail)
@@ -293,7 +295,7 @@ def complete_github_app_installation(
 ):
     """Validates CSRF state and completes GitHub App installation binding for the signed-in user."""
     try:
-        inst, proj_id = github_app_service.complete_installation_callback(
+        inst, proj_id, all_insts = github_app_service.complete_installation_callback(
             db,
             user_id=current_user.id,
             installation_id=req.installation_id,
@@ -308,6 +310,7 @@ def complete_github_app_installation(
         "status": "connected",
         "project_id": proj_id,
         "installation": _serialize_installation(inst),
+        "installations": [_serialize_installation(x) for x in all_insts],
         "repositories": inst.selected_repos_json or [],
     }
 

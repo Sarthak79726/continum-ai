@@ -250,6 +250,7 @@ class GitHubAppService:
         user_id: int,
         project_id: Optional[int] = None,
         redirect_path: str = "/sources",
+        mode: str = "auto",
     ) -> Dict[str, Any]:
         cfg = self.get_config_status()
         if not cfg["configured"]:
@@ -263,6 +264,17 @@ class GitHubAppService:
                 f"GitHub App private key is invalid ({cfg.get('key_diagnostic')}). Update GITHUB_APP_PRIVATE_KEY on the backend with the full .pem private key from GitHub App settings before installing.",
                 status_code=503,
                 error_code="github_app_invalid_private_key",
+            )
+
+        requested_mode = (mode or "auto").strip().lower()
+        client_id = (settings.GITHUB_APP_CLIENT_ID or "").strip()
+        client_secret = (settings.GITHUB_APP_CLIENT_SECRET or "").strip()
+        oauth_ready = bool(client_id and client_secret)
+        if requested_mode == "oauth" and not oauth_ready:
+            raise GitHubAppError(
+                "GitHub user authorization fallback requires GITHUB_APP_CLIENT_ID and GITHUB_APP_CLIENT_SECRET on the backend.",
+                status_code=503,
+                error_code="github_oauth_not_configured",
             )
 
         safe_path = redirect_path if (redirect_path or "").startswith("/") else "/sources"
@@ -280,23 +292,42 @@ class GitHubAppService:
         db.commit()
 
         params = urlencode({"state": state_token})
-        install_url = f"https://github.com/apps/{cfg['app_slug']}/installations/new?{params}"
+        app_install_url = f"https://github.com/apps/{cfg['app_slug']}/installations/new?{params}"
+
+        oauth_authorize_url: Optional[str] = None
+        if oauth_ready:
+            oauth_params: Dict[str, str] = {
+                "client_id": client_id,
+                "state": state_token,
+            }
+            cb_url = (settings.GITHUB_APP_CALLBACK_URL or "").strip()
+            if cb_url:
+                oauth_params["redirect_uri"] = cb_url
+            oauth_authorize_url = f"https://github.com/login/oauth/authorize?{urlencode(oauth_params)}"
+
+        chosen_url = oauth_authorize_url if (requested_mode == "oauth" and oauth_authorize_url) else app_install_url
         return {
-            "install_url": install_url,
+            "install_url": chosen_url,
+            "app_install_url": app_install_url,
+            "oauth_authorize_url": oauth_authorize_url,
+            "flow": "oauth" if (requested_mode == "oauth" and oauth_authorize_url) else "install",
             "state": state_token,
             "expires_at": expires_at.isoformat(),
             "app_slug": cfg["app_slug"],
         }
 
-    def _verify_user_oauth_installation_access(
-        self,
-        code: str,
-        target_installation_id: int,
-    ) -> None:
+    def _exchange_user_oauth_installations(self, code: str) -> List[Dict[str, Any]]:
         client_id = (settings.GITHUB_APP_CLIENT_ID or "").strip()
         client_secret = (settings.GITHUB_APP_CLIENT_SECRET or "").strip()
-        if not client_id or not client_secret or not code:
-            return
+        if not client_id or not client_secret:
+            raise GitHubAppError(
+                "GitHub user authorization requires GITHUB_APP_CLIENT_ID and GITHUB_APP_CLIENT_SECRET on the backend.",
+                status_code=503,
+                error_code="github_oauth_not_configured",
+            )
+        if not code or not code.strip():
+            raise GitHubAppError("Missing GitHub authorization code.", status_code=400, error_code="missing_code")
+
         with httpx.Client(timeout=15.0) as client:
             tok_res = client.post(
                 "https://github.com/login/oauth/access_token",
@@ -304,7 +335,7 @@ class GitHubAppService:
                 data={
                     "client_id": client_id,
                     "client_secret": client_secret,
-                    "code": code,
+                    "code": code.strip(),
                 },
             )
             if tok_res.status_code != 200:
@@ -320,63 +351,56 @@ class GitHubAppService:
                     status_code=401,
                     error_code="github_oauth_missing_token",
                 )
-            inst_res = client.get(
-                f"{GITHUB_API_BASE}/user/installations?per_page=100",
-                headers={
-                    "Authorization": f"Bearer {user_tok}",
-                    "Accept": "application/vnd.github+json",
-                    "User-Agent": "Continuum-AI-GitHub-App",
-                },
-            )
-            if inst_res.status_code != 200:
-                raise GitHubAppError(
-                    "Unable to verify user access to the GitHub App installation.",
-                    status_code=403,
-                    error_code="github_oauth_installation_check_failed",
-                )
-            installations = (inst_res.json() or {}).get("installations") or []
-            allowed_ids = {int(item.get("id")) for item in installations if item.get("id") is not None}
-            if int(target_installation_id) not in allowed_ids:
-                raise GitHubAppError(
-                    "Authenticated GitHub account does not have access to this installation.",
-                    status_code=403,
-                    error_code="github_installation_ownership_mismatch",
-                )
 
-    def complete_installation_callback(
+            all_installations: List[Dict[str, Any]] = []
+            for page_num in range(1, 4):
+                inst_res = client.get(
+                    f"{GITHUB_API_BASE}/user/installations?per_page=100&page={page_num}",
+                    headers={
+                        "Authorization": f"Bearer {user_tok}",
+                        "Accept": "application/vnd.github+json",
+                        "User-Agent": "Continuum-AI-GitHub-App",
+                    },
+                )
+                if inst_res.status_code != 200:
+                    raise GitHubAppError(
+                        "Unable to verify user access to GitHub App installations.",
+                        status_code=403,
+                        error_code="github_oauth_installation_check_failed",
+                    )
+                batch = (inst_res.json() or {}).get("installations") or []
+                all_installations.extend(batch)
+                if len(batch) < 100:
+                    break
+            return all_installations
+
+    def _verify_user_oauth_installation_access(
+        self,
+        code: str,
+        target_installation_id: int,
+    ) -> None:
+        client_id = (settings.GITHUB_APP_CLIENT_ID or "").strip()
+        client_secret = (settings.GITHUB_APP_CLIENT_SECRET or "").strip()
+        if not client_id or not client_secret or not code:
+            return
+        installations = self._exchange_user_oauth_installations(code)
+        allowed_ids = {int(item.get("id")) for item in installations if item.get("id") is not None}
+        if int(target_installation_id) not in allowed_ids:
+            raise GitHubAppError(
+                "Authenticated GitHub account does not have access to this installation.",
+                status_code=403,
+                error_code="github_installation_ownership_mismatch",
+            )
+
+    def _upsert_verified_installation(
         self,
         db: Session,
         *,
         user_id: int,
         installation_id: int,
-        state_token: str,
-        setup_action: Optional[str] = None,
-        code: Optional[str] = None,
-    ) -> Tuple[GitHubAppInstallation, Optional[int]]:
-        if not state_token or not state_token.strip():
-            raise GitHubAppError("Missing authorization state token.", status_code=400, error_code="missing_state")
-
-        state_row = (
-            db.query(GitHubOAuthState)
-            .filter(GitHubOAuthState.state_token == state_token.strip())
-            .first()
-        )
-        if not state_row:
-            raise GitHubAppError("Invalid GitHub authorization state token.", status_code=403, error_code="invalid_state")
-        if state_row.used_at is not None:
-            raise GitHubAppError("GitHub authorization state token has already been used.", status_code=403, error_code="replayed_state")
-        exp = _ensure_aware_utc(state_row.expires_at)
-        if exp is None or exp < _utc_now():
-            raise GitHubAppError("GitHub authorization state token has expired. Please start again.", status_code=403, error_code="expired_state")
-        if int(state_row.user_id) != int(user_id):
-            raise GitHubAppError(
-                "Cross-user GitHub authorization callback rejected (CSRF/tenant check failed).",
-                status_code=403,
-                error_code="csrf_user_mismatch",
-            )
-
-        state_row.used_at = _utc_now()
-
+        project_id: Optional[int],
+        setup_action: Optional[str],
+    ) -> GitHubAppInstallation:
         # Prevent cross-tenant hijacking if another active Continuum user already owns this installation ID
         existing = (
             db.query(GitHubAppInstallation)
@@ -389,9 +413,6 @@ class GitHubAppService:
                 status_code=403,
                 error_code="installation_owned_by_another_user",
             )
-
-        if code:
-            self._verify_user_oauth_installation_access(code, installation_id)
 
         # Fetch authoritative installation metadata from GitHub using App JWT
         with httpx.Client(timeout=15.0) as client:
@@ -454,7 +475,7 @@ class GitHubAppService:
         db.add(
             AuditLog(
                 user_id=user_id,
-                project_id=state_row.project_id,
+                project_id=project_id,
                 action="GITHUB_APP_CONNECTED",
                 details=(
                     f"Connected GitHub App installation #{installation_id} "
@@ -464,7 +485,92 @@ class GitHubAppService:
         )
         db.commit()
         db.refresh(existing)
-        return existing, state_row.project_id
+        return existing
+
+    def complete_installation_callback(
+        self,
+        db: Session,
+        *,
+        user_id: int,
+        installation_id: Optional[int] = None,
+        state_token: str = "",
+        setup_action: Optional[str] = None,
+        code: Optional[str] = None,
+    ) -> Tuple[GitHubAppInstallation, Optional[int], List[GitHubAppInstallation]]:
+        if not state_token or not state_token.strip():
+            raise GitHubAppError("Missing authorization state token.", status_code=400, error_code="missing_state")
+
+        state_row = (
+            db.query(GitHubOAuthState)
+            .filter(GitHubOAuthState.state_token == state_token.strip())
+            .first()
+        )
+        if not state_row:
+            raise GitHubAppError("Invalid GitHub authorization state token.", status_code=403, error_code="invalid_state")
+        if state_row.used_at is not None:
+            raise GitHubAppError("GitHub authorization state token has already been used.", status_code=403, error_code="replayed_state")
+        exp = _ensure_aware_utc(state_row.expires_at)
+        if exp is None or exp < _utc_now():
+            raise GitHubAppError("GitHub authorization state token has expired. Please start again.", status_code=403, error_code="expired_state")
+        if int(state_row.user_id) != int(user_id):
+            raise GitHubAppError(
+                "Cross-user GitHub authorization callback rejected (CSRF/tenant check failed).",
+                status_code=403,
+                error_code="csrf_user_mismatch",
+            )
+
+        state_row.used_at = _utc_now()
+
+        if installation_id is not None:
+            if code:
+                self._verify_user_oauth_installation_access(code, int(installation_id))
+            inst = self._upsert_verified_installation(
+                db,
+                user_id=user_id,
+                installation_id=int(installation_id),
+                project_id=state_row.project_id,
+                setup_action=setup_action,
+            )
+            return inst, state_row.project_id, [inst]
+
+        # No installation_id provided (e.g. GitHub User OAuth / already-installed app linking flow)
+        if not code:
+            raise GitHubAppError(
+                "Missing installation_id and GitHub authorization code.",
+                status_code=400,
+                error_code="missing_installation_and_code",
+            )
+        user_installations = self._exchange_user_oauth_installations(code)
+        configured_app_id = (settings.GITHUB_APP_ID or "").strip()
+        candidate_ids: List[int] = []
+        for item in user_installations:
+            item_id = item.get("id")
+            if item_id is None:
+                continue
+            item_app_id = item.get("app_id")
+            if configured_app_id and item_app_id is not None and str(item_app_id) != configured_app_id:
+                continue
+            candidate_ids.append(int(item_id))
+
+        if not candidate_ids:
+            raise GitHubAppError(
+                "No existing installation of this GitHub App was found on your authorized GitHub account. Use Connect GitHub to install it and select repositories.",
+                status_code=404,
+                error_code="no_github_app_installations",
+            )
+
+        linked: List[GitHubAppInstallation] = []
+        for cid in candidate_ids:
+            inst = self._upsert_verified_installation(
+                db,
+                user_id=user_id,
+                installation_id=cid,
+                project_id=state_row.project_id,
+                setup_action=setup_action or "oauth_link",
+            )
+            linked.append(inst)
+
+        return linked[0], state_row.project_id, linked
 
     def get_installation_access_token(
         self,
