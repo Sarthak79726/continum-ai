@@ -158,10 +158,11 @@ def submit_background_job(
 def recover_stale_jobs_on_startup() -> int:
     """
     Marks any queued/running jobs left behind by a container restart or crash as failed
-    so the frontend never polls an orphaned job indefinitely.
+    and resets interrupted SourceConnection sync statuses so the frontend can safely retry.
     """
     db = SessionLocal()
     try:
+        from app.models.all_models import SourceConnection
         stale = (
             db.query(BackgroundJob)
             .filter(BackgroundJob.status.in_(["queued", "running"]))
@@ -173,7 +174,25 @@ def recover_stale_jobs_on_startup() -> int:
             job.current_step = "Interrupted by server restart"
             job.error_message = "Worker restarted before job completion; safe to retry."
             job.completed_at = now
-        if stale:
+
+        stuck_sources = (
+            db.query(SourceConnection)
+            .filter(
+                SourceConnection.sync_status.in_([
+                    "queued", "syncing", "fetching_metadata", "importing_contributors",
+                    "importing_commits", "importing_pull_requests", "importing_issues",
+                    "analyzing_source_files", "indexing_evidence",
+                ])
+            )
+            .all()
+        )
+        for conn in stuck_sources:
+            conn.sync_status = "failed"
+            meta = dict(conn.metadata_json or {})
+            meta["last_error"] = "Synchronization interrupted by server restart; click Synchronize Now or Resume to retry."
+            conn.metadata_json = meta
+
+        if stale or stuck_sources:
             db.commit()
         return len(stale)
     except Exception as exc:

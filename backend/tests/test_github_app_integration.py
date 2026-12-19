@@ -38,12 +38,17 @@ def _generate_test_rsa_pem() -> tuple[str, object]:
     return pem, private_key.public_key()
 
 
-def _create_user_and_project(client: TestClient, db, name_prefix: str = "GHAppUser"):
+def _create_user_and_project(
+    client: TestClient,
+    db,
+    name_prefix: str = "GHAppUser",
+    role: str = UserRole.PROJECT_MANAGER.value,
+):
     user = User(
         name=f"{name_prefix} {uuid.uuid4().hex[:4]}",
         email=f"{name_prefix.lower()}_{uuid.uuid4().hex[:6]}@continuum.ai",
         password_hash=get_password_hash("StrongPass123!"),
-        role=UserRole.ADMIN.value,
+        role=role,
         is_active=True,
     )
     db.add(user)
@@ -274,6 +279,40 @@ def test_github_app_jwt_install_csrf_multitenant_import_and_token_renewal(monkey
                 assert resume_res.status_code == 200, resume_res.text
                 assert any("/commits?" in u and "since=" not in u for u in seen_urls)
 
+                # Cross-tenant isolation on source status & background job retry
+                b_src_st = client.get(f"/api/sources/{src_id}/status", headers=hdr_b)
+                assert b_src_st.status_code == 403
+                from app.models.all_models import BackgroundJob
+                from app.services.job_runner import recover_stale_jobs_on_startup
+                stuck_job = BackgroundJob(
+                    project_id=proj_a,
+                    user_id=user_a.id,
+                    job_type="github_sync",
+                    target_id=src_id,
+                    status="running",
+                    progress_pct=40,
+                    current_step="Syncing before simulated crash",
+                )
+                db.add(stuck_job)
+                db.commit()
+                db.refresh(stuck_job)
+                recovered = recover_stale_jobs_on_startup()
+                assert recovered >= 1
+                db.expire_all()
+                stuck_after = db.query(BackgroundJob).filter(BackgroundJob.id == stuck_job.id).first()
+                assert stuck_after.status == "failed"
+
+                # Tenant B must be blocked from viewing or retrying Tenant A's job
+                assert client.get(f"/api/jobs/{stuck_job.id}", headers=hdr_b).status_code == 403
+                assert client.post(f"/api/jobs/{stuck_job.id}/retry", headers=hdr_b).status_code == 403
+
+                # Tenant A can safely retry the failed job
+                with patch("app.api.sources.submit_background_job") as mock_retry_submit:
+                    retry_resp = client.post(f"/api/jobs/{stuck_job.id}/retry", headers=hdr_a)
+                assert retry_resp.status_code == 200
+                assert retry_resp.json()["status"] == "queued"
+                assert mock_retry_submit.call_count == 1
+
                 # 7. Public repo URL import without personal authentication works cleanly
                 pub_conn = client.post(
                     f"/api/sources/project/{proj_a}/github/connect",
@@ -290,13 +329,14 @@ def test_github_app_jwt_install_csrf_multitenant_import_and_token_renewal(monkey
                         client.delete(f"/api/projects/{pid}", headers=hdr)
                     except Exception:
                         pass
+            db.expire_all()
             db.query(GitHubOAuthState).delete()
             db.query(GitHubAppInstallation).filter(GitHubAppInstallation.installation_id == inst_id_num).delete()
             for u in (user_a, user_b):
                 if u:
                     try:
                         db.query(AuditLog).filter(AuditLog.user_id == u.id).delete()
-                        db.delete(u)
+                        db.query(User).filter(User.id == u.id).delete()
                     except Exception:
                         pass
             db.commit()
@@ -332,13 +372,15 @@ def test_github_webhooks_revocation_retention_and_rate_limits(monkeypatch):
         try:
             owner, hdr, proj_id = _create_user_and_project(client, db, "WebhookTester")
 
+            wh_org = f"wh-org-{uuid.uuid4().hex[:6]}"
+            wh_full_repo = f"{wh_org}/service-a"
             inst = GitHubAppInstallation(
                 user_id=owner.id,
                 installation_id=gh_inst_id,
-                account_login="wh-org",
+                account_login=wh_org,
                 account_type="Organization",
                 repository_selection="selected",
-                selected_repos_json=[{"full_name": "wh-org/service-a", "private": True}],
+                selected_repos_json=[{"full_name": wh_full_repo, "private": True}],
                 status="active",
             )
             db.add(inst)
@@ -348,15 +390,15 @@ def test_github_webhooks_revocation_retention_and_rate_limits(monkeypatch):
             conn = SourceConnection(
                 project_id=proj_id,
                 source_type="github",
-                connection_name="wh-org/service-a",
-                repository_url="https://github.com/wh-org/service-a",
+                connection_name=wh_full_repo,
+                repository_url=f"https://github.com/{wh_full_repo}",
                 branch="main",
                 auth_token_preview="GITHUB_APP",
                 installation_id=inst.id,
                 auth_method="github_app",
                 retention_policy="purge_on_revoke",
                 sync_status="synced",
-                metadata_json={"owner": "wh-org", "repo": "service-a", "branch": "main"},
+                metadata_json={"owner": wh_org, "repo": "service-a", "branch": "main"},
             )
             db.add(conn)
             gh_doc = Document(
@@ -385,7 +427,7 @@ def test_github_webhooks_revocation_retention_and_rate_limits(monkeypatch):
             db.commit()
 
             # 1. Invalid signature must be rejected with 401
-            bad_payload = json.dumps({"repository": {"full_name": "wh-org/service-a"}}).encode("utf-8")
+            bad_payload = json.dumps({"repository": {"full_name": wh_full_repo}}).encode("utf-8")
             bad_wh = client.post(
                 "/api/sources/webhooks/github",
                 content=bad_payload,
@@ -397,7 +439,7 @@ def test_github_webhooks_revocation_retention_and_rate_limits(monkeypatch):
             push_body = json.dumps({
                 "ref": "refs/heads/main",
                 "installation": {"id": gh_inst_id},
-                "repository": {"full_name": "wh-org/service-a", "default_branch": "main"},
+                "repository": {"full_name": wh_full_repo, "default_branch": "main"},
             }).encode("utf-8")
             with patch("app.api.sources.submit_background_job") as mock_submit:
                 push_wh = client.post(
@@ -411,11 +453,40 @@ def test_github_webhooks_revocation_retention_and_rate_limits(monkeypatch):
             assert len(push_data["jobs_queued"]) == 1
             assert mock_submit.call_count == 1
 
+            # 2b. Duplicate X-GitHub-Delivery replay must be idempotent (no duplicate job queued)
+            with patch("app.api.sources.submit_background_job") as mock_dup_submit:
+                dup_wh = client.post(
+                    "/api/sources/webhooks/github",
+                    content=push_body,
+                    headers={"X-GitHub-Event": "push", "X-GitHub-Delivery": "del-1", "X-Hub-Signature-256": _sign(push_body)},
+                )
+            assert dup_wh.status_code == 200
+            assert dup_wh.json()["status"] == "duplicate_ignored"
+            assert dup_wh.json()["jobs_queued"] == []
+            assert mock_dup_submit.call_count == 0
+
+            # 2c. Add an uploaded PDF and verify purge_on_revoke + deleted-file pruning never wipes uploaded PDFs!
+            pdf_doc = Document(
+                project_id=proj_id,
+                uploaded_by=owner.id,
+                filename="architecture_spec.pdf",
+                file_type="pdf",
+                storage_path="/uploads/architecture_spec.pdf",
+                processing_status="processed",
+            )
+            db.add(pdf_doc)
+            db.commit()
+            db.refresh(pdf_doc)
+
+            # Test deleted-file pruning directly
+            from app.services.sources.github_service import github_service as _gh_svc
+            assert _gh_svc._remove_deleted_repository_documents(db, proj_id, ["NON_EXISTENT.py"]) == 0
+
             # 3. Repository removal webhook enforces retention_policy="purge_on_revoke"
             rm_body = json.dumps({
                 "action": "removed",
                 "installation": {"id": gh_inst_id},
-                "repositories_removed": [{"full_name": "wh-org/service-a"}],
+                "repositories_removed": [{"full_name": wh_full_repo}],
                 "repositories_added": [],
             }).encode("utf-8")
             rm_wh = client.post(
@@ -430,6 +501,8 @@ def test_github_webhooks_revocation_retention_and_rate_limits(monkeypatch):
             conn_after = db.query(SourceConnection).filter(SourceConnection.id == conn.id).first()
             assert conn_after.sync_status == "access_revoked"
             assert db.query(Document).filter(Document.project_id == proj_id, Document.storage_path.like("github://%")).count() == 0
+            # Uploaded project PDFs must remain preserved when repo is purged on revoke
+            assert db.query(Document).filter(Document.id == pdf_doc.id).count() == 1
 
             # 4. Installation deleted webhook marks installation revoked & rejects subsequent syncs cleanly
             del_inst_body = json.dumps({"action": "deleted", "installation": {"id": gh_inst_id}}).encode("utf-8")
@@ -467,6 +540,14 @@ def test_github_webhooks_revocation_retention_and_rate_limits(monkeypatch):
                     headers=hdr,
                 )
             assert rl_resp.status_code == 429
+
+            # 6. Dedicated ENCRYPTION_KEY keeps encrypted tokens decryptable even across JWT_SECRET_KEY rotation
+            from app.core.security import encrypt_secret, decrypt_secret
+            monkeypatch.setattr(settings, "ENCRYPTION_KEY", "stable_dedicated_enc_key_32_bytes_min")
+            monkeypatch.setattr(settings, "JWT_SECRET_KEY", "jwt_key_generation_1_min_32_bytes_padding")
+            cipher = encrypt_secret("ghs_super_secret_token_999")
+            monkeypatch.setattr(settings, "JWT_SECRET_KEY", "jwt_key_generation_2_rotated_min_32_bytes")
+            assert decrypt_secret(cipher) == "ghs_super_secret_token_999"
         finally:
             db.rollback()
             if proj_id:
@@ -474,11 +555,12 @@ def test_github_webhooks_revocation_retention_and_rate_limits(monkeypatch):
                     client.delete(f"/api/projects/{proj_id}", headers=hdr)
                 except Exception:
                     pass
+            db.expire_all()
             db.query(GitHubAppInstallation).filter(GitHubAppInstallation.installation_id == gh_inst_id).delete()
             if owner:
                 try:
                     db.query(AuditLog).filter(AuditLog.user_id == owner.id).delete()
-                    db.delete(owner)
+                    db.query(User).filter(User.id == owner.id).delete()
                 except Exception:
                     pass
             db.commit()

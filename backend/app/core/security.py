@@ -132,9 +132,10 @@ def decode_refresh_token(token: str) -> Optional[Dict[str, Any]]:
 
 
 def _derive_secret_key(purpose: bytes) -> bytes:
-    """Derives a 32-byte key from JWT_SECRET_KEY using HMAC-SHA256."""
+    """Derives a 32-byte key from ENCRYPTION_KEY (if set) or JWT_SECRET_KEY using HMAC-SHA256."""
+    secret_material = (settings.ENCRYPTION_KEY or settings.JWT_SECRET_KEY or "continuum-fallback").encode("utf-8")
     return hmac.new(
-        (settings.JWT_SECRET_KEY or "continuum-fallback").encode("utf-8"),
+        secret_material,
         purpose,
         hashlib.sha256,
     ).digest()

@@ -1363,7 +1363,7 @@ async def github_webhook_receiver(request: Request, db: Session = Depends(get_db
     gh_inst_obj = payload.get("installation") or {}
     gh_installation_id = gh_inst_obj.get("id")
 
-    # 1. Handle installation-level lifecycle & repository permission changes
+    # 1. Handle installation-level lifecycle & repository permission changes (delivery-idempotent)
     if event_name == "installation" and gh_installation_id is not None:
         inst_row = (
             db.query(GitHubAppInstallation)
@@ -1372,6 +1372,20 @@ async def github_webhook_receiver(request: Request, db: Session = Depends(get_db
         )
         revocations = 0
         if inst_row:
+            perms_meta = dict(inst_row.permissions_json or {})
+            recent_dels = list(perms_meta.get("_recent_deliveries") or [])
+            if delivery_id and delivery_id in recent_dels:
+                return {
+                    "status": "duplicate_ignored",
+                    "event": event_name,
+                    "action": action,
+                    "delivery_id": delivery_id,
+                    "installation_id": gh_installation_id,
+                    "revocations_applied": 0,
+                }
+            if delivery_id:
+                perms_meta["_recent_deliveries"] = [*recent_dels[-49:], delivery_id]
+                inst_row.permissions_json = perms_meta
             if action in ("deleted", "suspend"):
                 reason = "suspended" if action == "suspend" else "installation_deleted"
                 revocations = github_app_service.handle_revocation(db, inst_row, reason=reason)
@@ -1387,6 +1401,7 @@ async def github_webhook_receiver(request: Request, db: Session = Depends(get_db
             "status": "accepted",
             "event": event_name,
             "action": action,
+            "delivery_id": delivery_id,
             "installation_id": gh_installation_id,
             "revocations_applied": revocations,
         }
@@ -1399,6 +1414,20 @@ async def github_webhook_receiver(request: Request, db: Session = Depends(get_db
         )
         revocations = 0
         if inst_row:
+            perms_meta = dict(inst_row.permissions_json or {})
+            recent_dels = list(perms_meta.get("_recent_deliveries") or [])
+            if delivery_id and delivery_id in recent_dels:
+                return {
+                    "status": "duplicate_ignored",
+                    "event": event_name,
+                    "action": action,
+                    "delivery_id": delivery_id,
+                    "installation_id": gh_installation_id,
+                    "revocations_applied": 0,
+                }
+            if delivery_id:
+                perms_meta["_recent_deliveries"] = [*recent_dels[-49:], delivery_id]
+                inst_row.permissions_json = perms_meta
             removed_list = [r.get("full_name") for r in (payload.get("repositories_removed") or []) if r.get("full_name")]
             added_list = payload.get("repositories_added") or []
             if removed_list:
@@ -1459,15 +1488,24 @@ async def github_webhook_receiver(request: Request, db: Session = Depends(get_db
                 .first()
             )
         for conn in candidates:
+            if conn.sync_status == "access_revoked":
+                continue
             if conn.installation_id is not None and gh_installation_id is not None:
                 if not payload_inst_row or int(conn.installation_id) != int(payload_inst_row.id):
                     continue
             matched_connections.append(conn)
 
+        duplicates_ignored = 0
         for conn in matched_connections:
             meta = dict(conn.metadata_json or {})
+            recent_deliveries = list(meta.get("recent_webhook_deliveries") or [])
+            if delivery_id and (delivery_id == meta.get("last_webhook_delivery") or delivery_id in recent_deliveries):
+                duplicates_ignored += 1
+                continue
             meta["webhook_event_pending"] = f"{event_name}:{action}" if action else event_name
             meta["last_webhook_delivery"] = delivery_id
+            if delivery_id:
+                meta["recent_webhook_deliveries"] = [*recent_deliveries[-49:], delivery_id]
             conn.metadata_json = meta
 
             if event_name == "repository" and action in ("deleted", "archived"):
@@ -1525,12 +1563,16 @@ async def github_webhook_receiver(request: Request, db: Session = Depends(get_db
                     repo = (conn.metadata_json or {}).get("repo") or (full_name.split("/", 1)[1] if "/" in full_name else full_name)
                     target_branch = conn.branch or repo_info.get("default_branch") or "main"
                     changed_paths: List[str] = []
+                    removed_paths: List[str] = []
                     if event_name == "push":
                         for wc in (payload.get("commits") or [])[:40]:
                             for key in ("added", "modified"):
                                 for fp in (wc.get(key) or []):
                                     if fp and fp not in changed_paths:
                                         changed_paths.append(fp)
+                            for fp in (wc.get("removed") or []):
+                                if fp and fp not in removed_paths:
+                                    removed_paths.append(fp)
                     job = create_job(
                         db,
                         job_type="github_sync",
@@ -1546,6 +1588,7 @@ async def github_webhook_receiver(request: Request, db: Session = Depends(get_db
                     cap_repo = repo
                     cap_branch = target_branch
                     cap_changed_paths = changed_paths[:60]
+                    cap_removed_paths = removed_paths[:60]
 
                     def _webhook_sync_worker(job_db: Session, progress_cb):
                         progress_cb(25, f"Running webhook incremental sync for {cap_owner}/{cap_repo}...")
@@ -1574,6 +1617,7 @@ async def github_webhook_receiver(request: Request, db: Session = Depends(get_db
                             auth_method=auth_mode,
                             incremental=True,
                             changed_paths_hint=cap_changed_paths or None,
+                            removed_paths_hint=cap_removed_paths or None,
                         )
                         job_db.add(
                             AuditLog(
@@ -1591,10 +1635,12 @@ async def github_webhook_receiver(request: Request, db: Session = Depends(get_db
         db.commit()
 
     return {
-        "status": "accepted",
+        "status": "duplicate_ignored" if matched_connections and duplicates_ignored == len(matched_connections) else "accepted",
         "event": event_name,
         "action": action or None,
+        "delivery_id": delivery_id,
         "repository": full_name or None,
         "matched_connections": len(matched_connections),
+        "duplicates_ignored": duplicates_ignored if full_name else 0,
         "jobs_queued": jobs_queued,
     }

@@ -17,6 +17,8 @@ services:
         sync: false  # Set to Neon PostgreSQL URL: postgresql://user:pass@ep-xxx.neon.tech/neondb?sslmode=require
       - key: JWT_SECRET_KEY
         generateValue: true
+      - key: ENCRYPTION_KEY
+        generateValue: true  # Dedicated encryption key for persisted tokens independent of JWT rotation
       - key: FRONTEND_URL
         sync: false  # Set to Vercel URL, e.g. https://continuum-ai.vercel.app
       - key: CORS_ORIGINS

@@ -110,3 +110,36 @@ def cancel_job(
     db.commit()
     db.refresh(job)
     return serialize_job(job)
+
+
+@router.post("/{job_id}/retry", response_model=Dict[str, Any])
+def retry_failed_job(
+    job_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Retries a failed or cancelled GitHub synchronization job safely with project authorization."""
+    job = db.query(BackgroundJob).filter(BackgroundJob.id == job_id).first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    if job.project_id is None:
+        raise HTTPException(status_code=400, detail="Only project-scoped jobs can be retried.")
+    check_project_access(
+        job.project_id,
+        current_user,
+        db,
+        allowed_roles=[UserRole.ADMIN.value, UserRole.PROJECT_MANAGER.value],
+    )
+    if job.status not in ("failed", "cancelled", "partial"):
+        raise HTTPException(status_code=409, detail=f"Job is '{job.status}' and cannot be retried yet.")
+    if job.job_type != "github_sync" or not job.target_id:
+        raise HTTPException(status_code=400, detail=f"Retry is not supported for job_type '{job.job_type}'.")
+
+    from app.api.sources import GitHubSyncRequest, sync_github_source
+    return sync_github_source(
+        job.project_id,
+        req=GitHubSyncRequest(source_id=job.target_id),
+        async_job=True,
+        db=db,
+        current_user=current_user,
+    )

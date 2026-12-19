@@ -832,6 +832,33 @@ class GitHubService:
 
         return docs_indexed
 
+    def _remove_deleted_repository_documents(
+        self,
+        db: Session,
+        project_id: int,
+        deleted_paths: List[str],
+    ) -> int:
+        if not deleted_paths:
+            return 0
+        storage_targets = [f"github://{p}"[:500] for p in deleted_paths if p and p != "__repo_architecture_intelligence.md"]
+        if not storage_targets:
+            return 0
+        stale_docs = (
+            db.query(Document)
+            .filter(Document.project_id == project_id, Document.storage_path.in_(storage_targets))
+            .all()
+        )
+        removed = 0
+        for doc in stale_docs:
+            try:
+                vector_store.delete_document_chunks(project_id, doc.id)
+            except Exception:
+                pass
+            db.query(DocumentChunk).filter(DocumentChunk.document_id == doc.id).delete(synchronize_session=False)
+            db.delete(doc)
+            removed += 1
+        return removed
+
     def sync_repository_to_db(
         self,
         project_id: int,
@@ -846,6 +873,7 @@ class GitHubService:
         auth_method: Optional[str] = None,
         incremental: bool = False,
         changed_paths_hint: Optional[List[str]] = None,
+        removed_paths_hint: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """
         Synchronize real GitHub repository metadata, branches, contributors, paginated commits,
@@ -1636,8 +1664,14 @@ class GitHubService:
         index_payload = dict(files_content)
         index_payload["__repo_architecture_intelligence.md"] = arch_md
 
-        # Index fetched docs + source files + synthesized architecture summary cleanly
+        # Index fetched docs + source files + synthesized architecture summary cleanly, and prune deleted files
         effective_uploader_id = user_id or project.owner_id
+        prev_tree_paths = set((conn.metadata_json or {}).get("tree_paths") or []) if conn else set()
+        deleted_paths = list(dict.fromkeys([
+            *(removed_paths_hint or []),
+            *([p for p in prev_tree_paths if p not in set(tree_paths)] if tree_paths else []),
+        ]))
+        docs_removed = self._remove_deleted_repository_documents(db, project_id, deleted_paths)
         docs_indexed = self._index_repository_documents(db, project_id, effective_uploader_id, index_payload)
 
         # Persist grounded architectural decisions idempotently (deduplicated by title per project)
@@ -1693,7 +1727,7 @@ class GitHubService:
             "tags_count": len(tag_names),
             "releases": release_tags[:20],
             "releases_count": len(release_tags),
-            "mode": "github_authenticated" if self.token else "github_public",
+            "mode": "github_app" if effective_auth_method == "github_app" else ("github_authenticated" if self.token else "github_public"),
             "commits_discovered": len(commits_raw),
             "commits_synced": total_commits,
             "new_commits_added": new_commits,
@@ -1707,11 +1741,12 @@ class GitHubService:
             "files_discovered": len(tree_paths),
             "files_indexed": len(files_content),
             "docs_indexed": docs_indexed,
+            "docs_removed": docs_removed,
             "code_files_analyzed": code_inventory.get("analyzed_files_count", 0),
             "tree_file_count": len(tree_paths),
             "tree_paths": tree_paths[:200],
             "commit_diffs_fetched": diffs_fetched,
-            "inspected_diff_shas": sorted(s for s in inspected_diff_shas if len(s) >= 8)[:600],
+            "inspected_diff_shas": sorted(s for s in inspected_diff_shas if len(s) >= 8)[:2000],
             "commit_diff_coverage": {
                 "inspected": inspected_full_count,
                 "total": total_commits,

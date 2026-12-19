@@ -617,22 +617,59 @@ class GitHubAppService:
         conn.metadata_json = meta
 
         if getattr(conn, "retention_policy", "preserve_snapshots") == "purge_on_revoke":
-            repo_name = conn.connection_name or ""
-            gh_docs = (
-                db.query(Document)
-                .filter(Document.project_id == conn.project_id, Document.storage_path.like("github://%"))
-                .all()
+            repo_name = (conn.connection_name or "").strip()
+            other_gh_conns = (
+                db.query(SourceConnection)
+                .filter(
+                    SourceConnection.project_id == conn.project_id,
+                    SourceConnection.source_type == "github",
+                    SourceConnection.id != conn.id,
+                )
+                .count()
             )
+            if other_gh_conns == 0 or not repo_name:
+                gh_docs = (
+                    db.query(Document)
+                    .filter(Document.project_id == conn.project_id, Document.storage_path.like("github://%"))
+                    .all()
+                )
+            else:
+                # Scope purged GitHub documents to paths known to belong to this connection
+                repo_paths = {f"github://{p}"[:500] for p in ((conn.metadata_json or {}).get("tree_paths") or []) if p}
+                gh_docs = (
+                    db.query(Document)
+                    .filter(
+                        Document.project_id == conn.project_id,
+                        Document.storage_path.in_(list(repo_paths)),
+                    )
+                    .all()
+                    if repo_paths
+                    else []
+                )
             doc_ids = [d.id for d in gh_docs]
+            for did in doc_ids:
+                try:
+                    vector_store.delete_document_chunks(conn.project_id, did)
+                except Exception:
+                    pass
             if doc_ids:
                 db.query(DocumentChunk).filter(DocumentChunk.document_id.in_(doc_ids)).delete(synchronize_session=False)
                 db.query(Document).filter(Document.id.in_(doc_ids)).delete(synchronize_session=False)
-            db.query(CommitRecord).filter(CommitRecord.project_id == conn.project_id).delete(synchronize_session=False)
-            db.query(PullRequestRecord).filter(PullRequestRecord.project_id == conn.project_id).delete(synchronize_session=False)
-            try:
-                vector_store.delete_project_collection(conn.project_id)
-            except Exception:
-                pass
+
+            if other_gh_conns == 0 or not repo_name:
+                db.query(CommitRecord).filter(CommitRecord.project_id == conn.project_id).delete(synchronize_session=False)
+                db.query(PullRequestRecord).filter(PullRequestRecord.project_id == conn.project_id).delete(synchronize_session=False)
+            else:
+                repo_url_prefix = f"https://github.com/{repo_name}/%"
+                db.query(CommitRecord).filter(
+                    CommitRecord.project_id == conn.project_id,
+                    CommitRecord.source_url.like(repo_url_prefix),
+                ).delete(synchronize_session=False)
+                db.query(PullRequestRecord).filter(
+                    PullRequestRecord.project_id == conn.project_id,
+                    PullRequestRecord.source_url.like(repo_url_prefix),
+                ).delete(synchronize_session=False)
+
             meta["retention_action"] = "purged_synced_repo_artifacts"
             conn.metadata_json = meta
             logger.info("Purged repo artifacts on revoke for project_id=%s repo=%s", conn.project_id, repo_name)

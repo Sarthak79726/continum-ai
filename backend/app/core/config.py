@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     DATABASE_URL: str = "sqlite:///./continuum_ai.db"
 
     JWT_SECRET_KEY: str = "continuum-ai-super-secret-key-change-in-production-2025"
+    ENCRYPTION_KEY: str = ""  # Optional dedicated secret for encrypting persisted GitHub tokens across JWT rotations
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30  # 30 minutes short-lived access token
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7      # 7 days rotating refresh session
@@ -109,6 +110,7 @@ class Settings(BaseSettings):
             self.QDRANT_API_KEY = self.QDRANT_API_KEY[7:].strip()
 
         self.FRONTEND_URL = _clean_env_str(self.FRONTEND_URL)
+        self.ENCRYPTION_KEY = _clean_env_str(self.ENCRYPTION_KEY)
         self.AI_API_KEY = _clean_env_str(self.AI_API_KEY)
         self.CORS_ORIGIN_REGEX = _clean_env_str(self.CORS_ORIGIN_REGEX)
         self.GITHUB_APP_ID = _clean_env_str(self.GITHUB_APP_ID)
