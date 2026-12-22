@@ -153,19 +153,18 @@ class GeminiProvider(BaseLLMProvider):
 
         def _score(name: str) -> tuple[int, int, str]:
             low = name.lower()
-            if "flash-lite" in low and low.endswith("-latest"):
-                return (0, 0, name)
-            if "flash" in low and low.endswith("-latest"):
-                return (0, 1, name)
-            if "flash-lite" in low and "preview" not in low:
-                return (1, 0, name)
-            if "flash" in low and "preview" not in low:
-                return (1, 1, name)
-            if "flash-lite" in low:
+            is_preview = 1 if "preview" in low else 0
+            if "2.5-flash" in low and "lite" not in low:
+                return (0, is_preview, name)
+            if "flash-latest" in low and "lite" not in low:
+                return (1, is_preview, name)
+            if "flash" in low and "lite" not in low and not is_preview:
                 return (2, 0, name)
+            if "flash-lite" in low and not is_preview:
+                return (3, 0, name)
             if "flash" in low:
-                return (2, 1, name)
-            return (3, 0 if "preview" not in low else 1, name)
+                return (4, is_preview, name)
+            return (5, is_preview, name)
 
         candidates.sort(key=_score)
         return candidates[:4]
@@ -177,8 +176,8 @@ class GeminiProvider(BaseLLMProvider):
         temperature: float = 0.15,
         max_tokens: int = 1200,
         allow_dynamic_model_discovery: bool = False,
-        _read_timeout: float = 25.0,
-        _max_attempts: int = 3,
+        _read_timeout: Optional[float] = None,
+        _max_attempts: Optional[int] = None,
     ) -> Optional[str]:
         if not self.api_key:
             self.last_call_status = "error"
@@ -203,8 +202,10 @@ class GeminiProvider(BaseLLMProvider):
             "contents": contents,
             "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens},
         }
-        timeout_cfg = httpx.Timeout(connect=5.0, read=float(_read_timeout), write=10.0, pool=5.0)
-        max_attempts = max(1, int(_max_attempts))
+        eff_read_timeout = float(_read_timeout) if _read_timeout is not None else (14.0 if allow_dynamic_model_discovery else 25.0)
+        eff_max_attempts = max(1, int(_max_attempts)) if _max_attempts is not None else (2 if allow_dynamic_model_discovery else 3)
+        timeout_cfg = httpx.Timeout(connect=5.0, read=eff_read_timeout, write=10.0, pool=5.0)
+        max_attempts = eff_max_attempts
         t0 = time.perf_counter()
 
         last_code = "provider_temporarily_unavailable"
@@ -280,8 +281,15 @@ class GeminiProvider(BaseLLMProvider):
         self.fallback_reason = f"{last_code}: {last_detail}"
         self.analysis_mode = "deterministic_fallback"
 
-        if allow_dynamic_model_discovery and last_code == "model_unavailable":
-            for alt_model in self._rank_fallback_models(self.model):
+        if allow_dynamic_model_discovery and last_code in (
+            "model_unavailable",
+            "provider_temporarily_unavailable",
+            "quota_exceeded",
+            "request_timeout",
+        ):
+            primary_model = self.model
+            primary_latency = self.last_latency_ms
+            for alt_model in self._rank_fallback_models(primary_model):
                 self.model = alt_model
                 alt_reply = self.synthesize_chat(
                     system_prompt=system_prompt,
@@ -294,8 +302,21 @@ class GeminiProvider(BaseLLMProvider):
                 )
                 if alt_reply is not None:
                     return alt_reply
-                if self.last_error_code not in ("model_unavailable", "quota_exceeded", "request_timeout"):
+                if self.last_error_code not in (
+                    "model_unavailable",
+                    "provider_temporarily_unavailable",
+                    "quota_exceeded",
+                    "request_timeout",
+                ):
                     break
+            self.model = primary_model
+            self.last_call_status = "error"
+            self.last_error_code = last_code
+            self.last_error = last_detail
+            self.last_http_status = last_http
+            self.last_latency_ms = primary_latency
+            self.fallback_reason = f"{last_code}: {last_detail}"
+            self.analysis_mode = "deterministic_fallback"
         return None
 
     def test_connection(self) -> Dict[str, Any]:

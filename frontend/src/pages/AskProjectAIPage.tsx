@@ -225,21 +225,39 @@ export const AskProjectAIPage: React.FC = () => {
       };
       setMessages((prev) => [...prev, aiMsg]);
 
-      // Refresh persisted threads to pick up newly created conversation ID
-      const updatedThreads = await queryClient.fetchQuery({
-        queryKey: queryKeys.askAiConversations(reqProjectId),
-        queryFn: () => askAiApi.listConversations(reqProjectId),
-      });
-      if (activeConversationId === null && updatedThreads && updatedThreads.length > 0) {
-        setActiveConversationId(updatedThreads[0].id);
-        setStartedFresh(false);
+      // Refresh persisted threads non-fatally so thread-list hiccups never hide a successful answer
+      try {
+        const updatedThreads = await queryClient.fetchQuery({
+          queryKey: queryKeys.askAiConversations(reqProjectId),
+          queryFn: () => askAiApi.listConversations(reqProjectId),
+        });
+        if (activeConversationId === null && updatedThreads && updatedThreads.length > 0) {
+          setActiveConversationId(updatedThreads[0].id);
+          setStartedFresh(false);
+        }
+      } catch {
+        // Answer is already rendered cleanly; sidebar thread sync can catch up on next visit
       }
     } catch (err: any) {
       if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') {
         return;
       }
       if (activeProjectRef.current === reqProjectId) {
-        setAskError(err?.response?.data?.detail || 'AI query failed. Please verify project evidence or AI settings.');
+        const backendDetail = err?.response?.data?.detail;
+        const status = err?.response?.status;
+        let friendlyError = backendDetail;
+        if (!friendlyError) {
+          if (err?.code === 'ECONNABORTED' || err?.code === 'ETIMEDOUT') {
+            friendlyError = 'AI request timed out waiting for the backend/Gemini API. Please try again.';
+          } else if (status && [502, 503, 504].includes(status)) {
+            friendlyError = `Backend AI service temporarily returned HTTP ${status}. Please retry in a moment.`;
+          } else if (!err?.response) {
+            friendlyError = 'Network error reaching the AI backend. Please verify connection and retry.';
+          } else {
+            friendlyError = `AI query failed (HTTP ${status || 'unknown'}). Please verify project evidence or AI settings.`;
+          }
+        }
+        setAskError(friendlyError);
       }
     } finally {
       if (activeProjectRef.current === reqProjectId) {

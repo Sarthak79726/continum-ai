@@ -376,8 +376,9 @@ def test_wesad_acceptance_gemini_rag_dedup_and_fallback(monkeypatch):
         assert fb["citations"] and fb["citations"][0]["title"] == "final_report.pdf"
         assert any(c["reference"] == "Page 25" for c in fb["citations"])
 
-        # Part C: 404 model_unavailable triggers live v1beta/models discovery cleanly
-        with patch("app.services.ai_engine.provider.httpx.Client") as mock_cls:
+        # Part C: 404 model_unavailable or 503 provider_temporarily_unavailable triggers live v1beta/models discovery cleanly
+        with patch("app.services.ai_engine.provider.time.sleep"), \
+             patch("app.services.ai_engine.provider.httpx.Client") as mock_cls:
             inst = mock_cls.return_value.__enter__.return_value
             inst.post.side_effect = [
                 httpx.Response(404, json={"error": {"message": "models/gemini-2.5-flash is not found"}}),
@@ -397,6 +398,36 @@ def test_wesad_acceptance_gemini_rag_dedup_and_fallback(monkeypatch):
         assert disc["evidence_coverage"]["llm_request_status"] == "success"
         assert disc["evidence_coverage"]["llm_model"] == "gemini-3.8-flash"
         assert "17 subjects" in disc["answer"]
+
+        # Part D: Configured model returning HTTP 503 discovers and succeeds on stable gemini-2.5-flash
+        monkeypatch.setenv("AI_MODEL", "gemini-3.8-flash")
+        with patch("app.services.ai_engine.provider.time.sleep"), \
+             patch("app.services.ai_engine.provider.httpx.Client") as mock_cls:
+            inst = mock_cls.return_value.__enter__.return_value
+            inst.post.side_effect = [
+                httpx.Response(503, json={"error": {"message": "Service temporarily unavailable"}}),
+                httpx.Response(503, json={"error": {"message": "Service temporarily unavailable"}}),
+                httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "WESAD includes **17 subjects**, with **15 usable** (Source: final_report.pdf, p. 25)."}]}}]}),
+            ]
+            inst.get.return_value = httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {"name": "models/gemini-3.8-flash", "supportedGenerationMethods": ["generateContent"]},
+                        {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
+                    ]
+                },
+            )
+            res_503_rec = client.post(
+                "/api/ai/ask",
+                json={"project_id": pid, "question": wesad_q, "role_scope": "ALL"},
+                headers=headers,
+            )
+        assert res_503_rec.status_code == 200
+        rec_503 = res_503_rec.json()
+        assert rec_503["evidence_coverage"]["llm_request_status"] == "success"
+        assert rec_503["evidence_coverage"]["llm_model"] == "gemini-2.5-flash"
+        assert "17 subjects" in rec_503["answer"]
     finally:
         settings.AI_PROVIDER, settings.AI_API_KEY, settings.AI_MODEL = orig_prov, orig_key, orig_model
         if os.path.exists(tmp_pdf_path):

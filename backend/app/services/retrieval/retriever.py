@@ -104,6 +104,22 @@ class ProjectRetriever:
         vector_scores_by_chunk: Dict[str, float] = {}
         candidates: Dict[str, Dict[str, Any]] = {}
 
+        # Batch-load matching DocumentChunk records in one SQL query to avoid N+1 Neon roundtrips
+        vec_int_ids: List[int] = []
+        for hit in vector_hits:
+            try:
+                vec_int_ids.append(int(str(hit.get("chunk_id") or "")))
+            except (TypeError, ValueError):
+                pass
+        vec_chunk_map: Dict[int, DocumentChunk] = {}
+        if vec_int_ids:
+            for ch_row in (
+                self.db.query(DocumentChunk)
+                .filter(DocumentChunk.id.in_(vec_int_ids), DocumentChunk.project_id == self.project_id)
+                .all()
+            ):
+                vec_chunk_map[ch_row.id] = ch_row
+
         for hit in vector_hits:
             hit_doc_id_raw = (hit.get("metadata") or {}).get("document_id")
             try:
@@ -118,10 +134,7 @@ class ProjectRetriever:
             v_score = max(0.0, min(1.0, float(hit.get("score") or 0.0)))
             chunk_record = None
             try:
-                chunk_record = self.db.query(DocumentChunk).filter(
-                    DocumentChunk.id == int(cid_str),
-                    DocumentChunk.project_id == self.project_id,
-                ).first()
+                chunk_record = vec_chunk_map.get(int(cid_str))
             except (TypeError, ValueError):
                 chunk_record = None
 
@@ -181,7 +194,10 @@ class ProjectRetriever:
         contrib_paths = [p.lower() for p in (contributor_files or []) if p]
         is_arch_query = any(
             k in q_low
-            for k in ("architect", "architecture", "decision", "tech stack", "migration", "database", "schema", "deploy", "component")
+            for k in (
+                "architect", "architecture", "decision", "tech stack", "migration", "database",
+                "schema", "deploy", "component", "purpose", "overview", "about", "summary", "main",
+            )
         )
         is_code_query = any(
             k in q_low

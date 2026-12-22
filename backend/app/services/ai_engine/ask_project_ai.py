@@ -224,19 +224,24 @@ class AskProjectAIService:
             )
             if gh_docs:
                 from app.services.code_analysis.analyzer import analyze_repository_files
+                gh_doc_ids = [d.id for d in gh_docs]
+                chunks_by_doc: Dict[int, List[str]] = {}
+                for ch in (
+                    db.query(DocumentChunk)
+                    .filter(DocumentChunk.project_id == project_id, DocumentChunk.document_id.in_(gh_doc_ids))
+                    .order_by(DocumentChunk.chunk_index.asc())
+                    .all()
+                ):
+                    if ch.extracted_text:
+                        chunks_by_doc.setdefault(ch.document_id, []).append(ch.extracted_text)
                 files_by_path: Dict[str, str] = {}
                 for doc in gh_docs:
                     rel_path = (doc.filename or "").replace("[GitHub] ", "", 1)
                     if rel_path.startswith("__repo_architecture"):
                         continue
-                    chunks = (
-                        db.query(DocumentChunk)
-                        .filter(DocumentChunk.document_id == doc.id)
-                        .order_by(DocumentChunk.chunk_index.asc())
-                        .all()
-                    )
-                    if chunks:
-                        files_by_path[rel_path] = "\n".join(ch.extracted_text for ch in chunks if ch.extracted_text)
+                    doc_texts = chunks_by_doc.get(doc.id)
+                    if doc_texts:
+                        files_by_path[rel_path] = "\n".join(doc_texts)
                 if files_by_path:
                     ast_res = analyze_repository_files(files_by_path, list(files_by_path.keys()))
                     code_inventory = {
@@ -769,10 +774,16 @@ class AskProjectAIService:
         seen_cite_refs: Set[Tuple[str, str]] = set()
 
         def _add_cite(c: Dict[str, Any]) -> None:
-            key = (str(c.get("title") or "")[:70], str(c.get("reference") or "")[:70])
+            safe_cite = {
+                "source_type": str(c.get("source_type") or "DOCUMENT"),
+                "title": str(c.get("title") or "Project Source"),
+                "reference": str(c.get("reference") or "Source Reference"),
+                "quote_snippet": str(c.get("quote_snippet") or "")[:200] or None,
+            }
+            key = (safe_cite["title"][:70], safe_cite["reference"][:70])
             if key not in seen_cite_refs and len(citations) < 8:
                 seen_cite_refs.add(key)
-                citations.append(c)
+                citations.append(safe_cite)
 
         # 5. Construct Dynamic Prompt & Call Configured Google Gemini Provider
         from app.services.ai_engine.provider import get_ai_engine, resolve_ai_configuration
