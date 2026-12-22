@@ -8,7 +8,6 @@ import {
   AlertTriangle,
   FileCheck2,
   ArrowUpRight,
-  Sparkles,
   Layers,
   Plus,
   GitBranch,
@@ -33,19 +32,17 @@ import {
   YAxis,
   Tooltip,
 } from 'recharts';
-import { analyticsApi, demoApi } from '../services/api';
+import { analyticsApi } from '../services/api';
 import { useProject } from '../context/ProjectContext';
-import { queryKeys, invalidateProjectScope } from '../lib/queryClient';
+import { queryKeys } from '../lib/queryClient';
 import { Badge } from '../components/common/Badge';
 import { EmptyState } from '../components/common/EmptyState';
 import { SkeletonDashboard } from '../components/common/Skeleton';
 
 export const DashboardPage: React.FC = () => {
   const navigate = useNavigate();
-  const { selectedProjectId, setSelectedProjectId, refreshProjects } = useProject();
+  const { selectedProjectId } = useProject();
   const [scopeSelectedOnly, setScopeSelectedOnly] = useState(false);
-  const [loadingDemo, setLoadingDemo] = useState(false);
-  const [demoErr, setDemoErr] = useState<string | null>(null);
 
   const effectiveScopeId = scopeSelectedOnly ? selectedProjectId : null;
 
@@ -60,22 +57,6 @@ export const DashboardPage: React.FC = () => {
     queryFn: () => analyticsApi.getStats(effectiveScopeId),
     staleTime: 45_000,
   });
-
-  const handleLoadDemo = async () => {
-    try {
-      setLoadingDemo(true);
-      setDemoErr(null);
-      const res = await demoApi.loadDemo();
-      await refreshProjects();
-      setSelectedProjectId(res.project_id);
-      invalidateProjectScope(res.project_id);
-      await refetch();
-    } catch (err: any) {
-      setDemoErr(err?.response?.data?.detail || 'Failed to initialize sample demo dataset.');
-    } finally {
-      setLoadingDemo(false);
-    }
-  };
 
   if (isLoading && !stats) {
     return <SkeletonDashboard />;
@@ -153,35 +134,16 @@ export const DashboardPage: React.FC = () => {
             <Plus className="w-3.5 h-3.5" />
             New Project
           </button>
-          {isWorkspaceEmpty && (
-            <button
-              type="button"
-              onClick={handleLoadDemo}
-              disabled={loadingDemo}
-              className="px-3.5 py-2 text-xs font-semibold text-teal-900 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg shadow-xs flex items-center gap-1.5 transition-colors disabled:opacity-50"
-            >
-              <Sparkles className="w-3.5 h-3.5 text-teal-700" />
-              {loadingDemo ? 'Initializing...' : 'Load Smart Campus Demo'}
-            </button>
-          )}
         </div>
       </div>
-
-      {demoErr && (
-        <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800">
-          {demoErr}
-        </div>
-      )}
 
       {isWorkspaceEmpty ? (
         <EmptyState
           icon={Layers}
           title="No projects in this workspace yet"
-          description="Create a project and optionally paste a GitHub repository URL to start automated extraction, or load the isolated Smart Campus sample dataset."
+          description="Create a project and connect a GitHub repository or upload engineering documents to begin automated knowledge extraction."
           actionText="Create New Project"
           onAction={() => navigate('/projects?new=1')}
-          secondaryActionText={loadingDemo ? 'Loading Demo...' : 'Load Sample Dataset'}
-          onSecondaryAction={handleLoadDemo}
         />
       ) : (
         <>
