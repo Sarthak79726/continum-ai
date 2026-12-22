@@ -70,7 +70,7 @@ export const IncomingWorkspacePage: React.FC = () => {
     queryKey: queryKeys.handovers(selectedProjectId),
     queryFn: ({ signal }) => employeeApi.listHandovers(selectedProjectId!, signal),
     enabled: !!selectedProjectId,
-    staleTime: 60_000,
+    staleTime: 120_000,
   });
 
   // 2. Main Incoming Workspace payload
@@ -79,7 +79,7 @@ export const IncomingWorkspacePage: React.FC = () => {
     queryFn: ({ signal }) =>
       employeeApi.getIncomingWorkspace(selectedProjectId!, selectedHandoverId, signal),
     enabled: !!selectedProjectId,
-    staleTime: 30_000,
+    staleTime: 120_000,
   });
 
   // 3. Snapshot details on demand

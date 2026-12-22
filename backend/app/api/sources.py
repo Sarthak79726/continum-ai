@@ -563,10 +563,32 @@ def list_project_sources(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """List all connected sources for a project (GitHub, Docs, Jira, Slack)."""
+    """List all connected sources for a project without duplicating heavy AST inventory payloads."""
     check_project_access(project_id, current_user, db)
     sources = db.query(SourceConnection).filter(SourceConnection.project_id == project_id).all()
-    return sources
+    results: List[SourceConnectionResponse] = []
+    for src in sources:
+        raw_meta = dict(src.metadata_json or {})
+        raw_meta.pop("code_inventory", None)
+        results.append(
+            SourceConnectionResponse(
+                id=src.id,
+                project_id=src.project_id,
+                source_type=src.source_type,
+                connection_name=src.connection_name,
+                repository_url=src.repository_url,
+                branch=src.branch or "main",
+                auth_token_preview=src.auth_token_preview,
+                installation_id=src.installation_id,
+                auth_method=src.auth_method or "public",
+                retention_policy=src.retention_policy or "preserve_snapshots",
+                sync_status=src.sync_status or "connected",
+                last_synced_at=src.last_synced_at,
+                metadata_json=raw_meta,
+                created_at=src.created_at,
+            )
+        )
+    return results
 
 
 @router.post("/project/{project_id}/github/connect")

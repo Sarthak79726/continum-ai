@@ -59,7 +59,7 @@ export const ProjectsPage: React.FC = () => {
   } = useQuery({
     queryKey: queryKeys.projects,
     queryFn: projectApi.list,
-    staleTime: 45_000,
+    staleTime: 120_000,
   });
 
   useEffect(() => {

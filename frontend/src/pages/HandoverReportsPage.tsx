@@ -62,14 +62,14 @@ export const HandoverReportsPage: React.FC = () => {
     queryKey: queryKeys.handovers(selectedProjectId),
     queryFn: () => handoverApi.list(selectedProjectId!),
     enabled: !!selectedProjectId,
-    staleTime: 45_000,
+    staleTime: 120_000,
   });
 
   const employeesQuery = useQuery({
     queryKey: queryKeys.employees(selectedProjectId),
     queryFn: () => employeeApi.listByProject(selectedProjectId!),
     enabled: !!selectedProjectId,
-    staleTime: 60_000,
+    staleTime: 120_000,
   });
 
   const reports = reportsQuery.data || [];

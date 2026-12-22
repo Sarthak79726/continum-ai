@@ -43,14 +43,14 @@ export const TeamPage: React.FC = () => {
     queryKey: queryKeys.teamMembers(selectedProjectId),
     queryFn: () => teamApi.listMembers(selectedProjectId!),
     enabled: !!selectedProjectId,
-    staleTime: 45_000,
+    staleTime: 120_000,
   });
 
   const auditQuery = useQuery({
     queryKey: queryKeys.teamAudit(selectedProjectId),
     queryFn: () => teamApi.getAudit(selectedProjectId!),
     enabled: !!selectedProjectId && activeTab === 'audit',
-    staleTime: 30_000,
+    staleTime: 60_000,
   });
 
   const refreshTeam = async () => {

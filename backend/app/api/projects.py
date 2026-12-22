@@ -3,7 +3,7 @@ import shutil
 from datetime import datetime, timezone
 from typing import List, Optional, Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import func
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import settings
@@ -316,17 +316,27 @@ def get_project_overview_bundle(
     """Consolidated architecture, stack, deployment, repositories, and coverage snapshot for a project."""
     project = check_project_access(project_id, current_user, db)
     sources = db.query(SourceConnection).filter(SourceConnection.project_id == project.id).all()
-    employees = db.query(EmployeeProfile).filter(EmployeeProfile.project_id == project.id).all()
-    apis = db.query(APIEndpointRecord).filter(APIEndpointRecord.project_id == project.id).all()
-    risks = db.query(Risk).filter(Risk.project_id == project.id).all()
-    handovers = db.query(EmployeeHandover).filter(EmployeeHandover.project_id == project.id).all()
     comp_nodes = (
         db.query(KnowledgeGraphNode)
         .filter(KnowledgeGraphNode.project_id == project.id, KnowledgeGraphNode.node_type.in_(["component", "service", "deployment"]))
         .all()
     )
-    ev_total = db.query(func.count(Evidence.id)).filter(Evidence.project_id == project.id).scalar() or 0
-    ev_verified = db.query(func.count(Evidence.id)).filter(Evidence.project_id == project.id, Evidence.verification_status == "VERIFIED").scalar() or 0
+    overview_counts = db.execute(
+        select(
+            select(func.count(EmployeeProfile.id)).where(EmployeeProfile.project_id == project.id).scalar_subquery().label("employees"),
+            select(func.count(APIEndpointRecord.id)).where(APIEndpointRecord.project_id == project.id).scalar_subquery().label("apis"),
+            select(func.count(Risk.id)).where(Risk.project_id == project.id).scalar_subquery().label("risks"),
+            select(func.count(EmployeeHandover.id)).where(EmployeeHandover.project_id == project.id).scalar_subquery().label("handovers"),
+            select(func.count(Evidence.id)).where(Evidence.project_id == project.id).scalar_subquery().label("ev_total"),
+            select(func.count(Evidence.id)).where(Evidence.project_id == project.id, Evidence.verification_status == "VERIFIED").scalar_subquery().label("ev_verified"),
+        )
+    ).one()
+    employees_cnt = int(overview_counts.employees or 0)
+    apis_cnt = int(overview_counts.apis or 0)
+    risks_cnt = int(overview_counts.risks or 0)
+    handovers_cnt = int(overview_counts.handovers or 0)
+    ev_total = int(overview_counts.ev_total or 0)
+    ev_verified = int(overview_counts.ev_verified or 0)
 
     languages: List[str] = []
     dependencies: List[str] = []
@@ -370,12 +380,12 @@ def get_project_overview_bundle(
             }
             for s in sources
         ],
-        "contributors_count": len(employees),
-        "apis_count": len(apis),
-        "risks_count": len(risks),
-        "handovers_count": len(handovers),
-        "evidence_total": int(ev_total),
-        "evidence_verified": int(ev_verified),
+        "contributors_count": employees_cnt,
+        "apis_count": apis_cnt,
+        "risks_count": risks_cnt,
+        "handovers_count": handovers_cnt,
+        "evidence_total": ev_total,
+        "evidence_verified": ev_verified,
         "evidence_coverage_pct": round((ev_verified / ev_total) * 100, 1) if ev_total > 0 else 0.0,
     }
 

@@ -53,14 +53,14 @@ export const ConflictsPage: React.FC = () => {
     queryKey: queryKeys.conflicts(selectedProjectId),
     queryFn: () => conflictApi.listByProject(selectedProjectId!),
     enabled: !!selectedProjectId,
-    staleTime: 45_000,
+    staleTime: 120_000,
   });
 
   const membersQuery = useQuery({
     queryKey: queryKeys.teamMembers(selectedProjectId),
     queryFn: () => teamApi.listMembers(selectedProjectId!),
     enabled: !!selectedProjectId,
-    staleTime: 60_000,
+    staleTime: 120_000,
   });
 
   const refreshConflicts = async () => {

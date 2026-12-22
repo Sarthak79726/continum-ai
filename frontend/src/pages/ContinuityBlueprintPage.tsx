@@ -49,7 +49,7 @@ export const ContinuityBlueprintPage: React.FC = () => {
     queryKey: queryKeys.tasks(selectedProjectId),
     queryFn: () => taskApi.list(selectedProjectId!),
     enabled: !!selectedProjectId,
-    staleTime: 45_000,
+    staleTime: 120_000,
   });
 
   const refreshTasks = async () => {

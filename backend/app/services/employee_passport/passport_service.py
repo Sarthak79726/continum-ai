@@ -854,26 +854,48 @@ class EmployeePassportService:
             "continuation_plan": actions
         }
 
-    def _serialize_handover(self, handover: EmployeeHandover, db: Session) -> Dict[str, Any]:
+    def _serialize_handover(
+        self,
+        handover: EmployeeHandover,
+        db: Session,
+        *,
+        emp_map: Optional[Dict[int, EmployeeProfile]] = None,
+        commits_by_emp: Optional[Dict[int, int]] = None,
+        bugs_by_emp: Optional[Dict[int, int]] = None,
+        gaps_by_emp: Optional[Dict[int, int]] = None,
+    ) -> Dict[str, Any]:
         """Serializes an explicit directional EmployeeHandover with departing/successor metadata."""
-        departing = db.query(EmployeeProfile).filter(EmployeeProfile.id == handover.departing_employee_id).first()
-        successor = (
-            db.query(EmployeeProfile).filter(EmployeeProfile.id == handover.successor_employee_id).first()
-            if handover.successor_employee_id
-            else None
-        )
-        commits_count = db.query(CommitRecord).filter(
-            CommitRecord.project_id == handover.project_id,
-            CommitRecord.employee_id == handover.departing_employee_id,
-        ).count()
-        bugs_count = db.query(BugDebtItem).filter(
-            BugDebtItem.project_id == handover.project_id,
-            BugDebtItem.employee_id == handover.departing_employee_id,
-        ).count()
-        gaps_count = db.query(KnowledgeGapItem).filter(
-            KnowledgeGapItem.project_id == handover.project_id,
-            KnowledgeGapItem.employee_id == handover.departing_employee_id,
-        ).count()
+        if emp_map is not None:
+            departing = emp_map.get(handover.departing_employee_id)
+            successor = emp_map.get(handover.successor_employee_id) if handover.successor_employee_id else None
+        else:
+            departing = db.query(EmployeeProfile).filter(EmployeeProfile.id == handover.departing_employee_id).first()
+            successor = (
+                db.query(EmployeeProfile).filter(EmployeeProfile.id == handover.successor_employee_id).first()
+                if handover.successor_employee_id
+                else None
+            )
+        if commits_by_emp is not None:
+            commits_count = int(commits_by_emp.get(handover.departing_employee_id, 0))
+        else:
+            commits_count = db.query(CommitRecord).filter(
+                CommitRecord.project_id == handover.project_id,
+                CommitRecord.employee_id == handover.departing_employee_id,
+            ).count()
+        if bugs_by_emp is not None:
+            bugs_count = int(bugs_by_emp.get(handover.departing_employee_id, 0))
+        else:
+            bugs_count = db.query(BugDebtItem).filter(
+                BugDebtItem.project_id == handover.project_id,
+                BugDebtItem.employee_id == handover.departing_employee_id,
+            ).count()
+        if gaps_by_emp is not None:
+            gaps_count = int(gaps_by_emp.get(handover.departing_employee_id, 0))
+        else:
+            gaps_count = db.query(KnowledgeGapItem).filter(
+                KnowledgeGapItem.project_id == handover.project_id,
+                KnowledgeGapItem.employee_id == handover.departing_employee_id,
+            ).count()
 
         return EmployeeHandoverResponse(
             id=handover.id,
@@ -964,7 +986,7 @@ class EmployeePassportService:
             db.commit()
 
     def list_project_handovers(self, project_id: int, db: Session) -> List[Dict[str, Any]]:
-        """List explicit directional handovers for a project, ordered newest first."""
+        """List explicit directional handovers for a project using batched aggregations."""
         self._ensure_legacy_handovers_synced(project_id, db)
         handovers = (
             db.query(EmployeeHandover)
@@ -972,7 +994,42 @@ class EmployeePassportService:
             .order_by(EmployeeHandover.updated_at.desc(), EmployeeHandover.id.desc())
             .all()
         )
-        return [self._serialize_handover(h, db) for h in handovers]
+        if not handovers:
+            return []
+        from sqlalchemy import func
+        emp_map = {
+            e.id: e
+            for e in db.query(EmployeeProfile).filter(EmployeeProfile.project_id == project_id).all()
+        }
+        commits_by_emp = dict(
+            db.query(CommitRecord.employee_id, func.count(CommitRecord.id))
+            .filter(CommitRecord.project_id == project_id)
+            .group_by(CommitRecord.employee_id)
+            .all()
+        )
+        bugs_by_emp = dict(
+            db.query(BugDebtItem.employee_id, func.count(BugDebtItem.id))
+            .filter(BugDebtItem.project_id == project_id)
+            .group_by(BugDebtItem.employee_id)
+            .all()
+        )
+        gaps_by_emp = dict(
+            db.query(KnowledgeGapItem.employee_id, func.count(KnowledgeGapItem.id))
+            .filter(KnowledgeGapItem.project_id == project_id)
+            .group_by(KnowledgeGapItem.employee_id)
+            .all()
+        )
+        return [
+            self._serialize_handover(
+                h,
+                db,
+                emp_map=emp_map,
+                commits_by_emp=commits_by_emp,
+                bugs_by_emp=bugs_by_emp,
+                gaps_by_emp=gaps_by_emp,
+            )
+            for h in handovers
+        ]
 
     def get_incoming_workspace(
         self,
@@ -1005,9 +1062,14 @@ class EmployeePassportService:
         passport = self.get_full_passport(handover.departing_employee_id, db)
 
         # Scope approved formal handover reports to departing employee (or project-wide fallback)
+        from sqlalchemy.orm import selectinload
         project = db.query(Project).filter(Project.id == project_id).first()
         reports = (
             db.query(HandoverReport)
+            .options(
+                selectinload(HandoverReport.creator),
+                selectinload(HandoverReport.reviews).selectinload(Review.reviewer),
+            )
             .filter(
                 HandoverReport.project_id == project_id,
                 HandoverReport.status == ReportStatus.APPROVED.value,

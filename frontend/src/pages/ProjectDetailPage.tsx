@@ -59,10 +59,10 @@ export const ProjectDetailPage: React.FC = () => {
 
   // Keep global selector aligned when visiting /projects/:id directly
   useEffect(() => {
-    if (projectId && !Number.isNaN(projectId)) {
+    if (projectId && !Number.isNaN(projectId) && selectedProjectId !== projectId) {
       setSelectedProjectId(projectId);
     }
-  }, [projectId]);
+  }, [projectId, selectedProjectId, setSelectedProjectId]);
 
   // Background Analysis Job state
   const [activeJobId, setActiveJobId] = useState<number | null>(null);
@@ -100,54 +100,47 @@ export const ProjectDetailPage: React.FC = () => {
 
   const [generatingReport, setGeneratingReport] = useState(false);
 
-  // Queries
+  // Queries (core overview queries load immediately; tab lists load lazily when selected)
   const projectQuery = useQuery({
     queryKey: ['projectDetail', projectId],
     queryFn: () => projectApi.get(projectId),
     enabled: !!projectId && !Number.isNaN(projectId),
-    staleTime: 60_000,
+    staleTime: 120_000,
   });
 
   const overviewQuery = useQuery({
     queryKey: queryKeys.projectOverview(projectId),
     queryFn: () => projectApi.getOverview(projectId),
     enabled: !!projectId && !Number.isNaN(projectId),
-    staleTime: 60_000,
+    staleTime: 120_000,
   });
 
   const documentsQuery = useQuery({
     queryKey: queryKeys.documents(projectId),
     queryFn: () => documentApi.list(projectId),
-    enabled: !!projectId && !Number.isNaN(projectId),
-    staleTime: 45_000,
+    enabled: !!projectId && !Number.isNaN(projectId) && activeTab === 'documents',
+    staleTime: 120_000,
   });
 
   const tasksQuery = useQuery({
     queryKey: queryKeys.tasks(projectId),
     queryFn: () => taskApi.list(projectId),
-    enabled: !!projectId && !Number.isNaN(projectId),
-    staleTime: 45_000,
-  });
-
-  const evidenceQuery = useQuery({
-    queryKey: queryKeys.evidence(projectId),
-    queryFn: () => evidenceApi.list(projectId),
-    enabled: !!projectId && !Number.isNaN(projectId),
-    staleTime: 45_000,
+    enabled: !!projectId && !Number.isNaN(projectId) && activeTab === 'tasks',
+    staleTime: 120_000,
   });
 
   const handoversQuery = useQuery({
     queryKey: queryKeys.handovers(projectId),
     queryFn: () => handoverApi.list(projectId),
-    enabled: !!projectId && !Number.isNaN(projectId),
-    staleTime: 45_000,
+    enabled: !!projectId && !Number.isNaN(projectId) && activeTab === 'handovers',
+    staleTime: 120_000,
   });
 
   const knowledgeQuery = useQuery({
     queryKey: queryKeys.knowledge(projectId),
     queryFn: () => aiApi.getKnowledge(projectId).catch(() => ({ project_id: projectId, categories: {} })),
     enabled: !!projectId && !Number.isNaN(projectId),
-    staleTime: 45_000,
+    staleTime: 120_000,
   });
 
   // Poll active analysis job
@@ -412,10 +405,13 @@ export const ProjectDetailPage: React.FC = () => {
 
   const documents = documentsQuery.data || [];
   const tasks = tasksQuery.data || [];
-  const evidenceList = evidenceQuery.data || [];
   const handovers = handoversQuery.data || [];
   const knowledgeData: Record<string, any> = knowledgeQuery.data?.categories || {};
   const overviewBundle = overviewQuery.data;
+  const documentsTotalCount = documentsQuery.data?.length ?? project.document_count ?? 0;
+  const tasksTotalCount = tasksQuery.data?.length ?? project.task_count ?? 0;
+  const evidenceTotalCount = overviewBundle?.evidence_total ?? 0;
+  const handoversTotalCount = handoversQuery.data?.length ?? overviewBundle?.handovers_count ?? 0;
 
   const overview = knowledgeData?.overview?.content;
   const decisions = knowledgeData?.important_decisions?.content || [];
@@ -475,7 +471,7 @@ export const ProjectDetailPage: React.FC = () => {
             <button
               type="button"
               onClick={handleRunAnalysis}
-              disabled={!!activeJobId || (documents.length === 0 && !(overviewBundle?.counts?.sources > 0))}
+              disabled={!!activeJobId || (documentsTotalCount === 0 && !(overviewBundle?.counts?.sources > 0) && !(overviewBundle?.connected_repos?.length > 0))}
               className="px-4 py-2 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-600 rounded-lg shadow-sm flex items-center gap-1.5 transition-all disabled:opacity-50"
               title="Run asynchronous project knowledge reconstruction"
             >
@@ -534,13 +530,13 @@ export const ProjectDetailPage: React.FC = () => {
         <nav className="flex space-x-6 overflow-x-auto text-xs font-medium">
           {[
             { id: 'overview', label: '1. Overview' },
-            { id: 'documents', label: `2. Documents (${documents.length})` },
-            { id: 'tasks', label: `3. Tasks (${tasks.length})` },
+            { id: 'documents', label: `2. Documents (${documentsTotalCount})` },
+            { id: 'tasks', label: `3. Tasks (${tasksTotalCount})` },
             { id: 'decisions', label: `4. Decisions (${decisions.length})` },
             { id: 'dependencies', label: `5. Dependencies (${dependencies.length})` },
             { id: 'risks', label: `6. Risks (${risks.length})` },
             { id: 'graph', label: '7. Knowledge Graph' },
-            { id: 'handovers', label: `8. Handovers (${handovers.length})` },
+            { id: 'handovers', label: `8. Handovers (${handoversTotalCount})` },
           ].map((tab) => (
             <button
               type="button"
@@ -578,7 +574,7 @@ export const ProjectDetailPage: React.FC = () => {
                 </h3>
                 <Badge variant="in_progress">
                   {overview?.current_development_stage ||
-                    (documents.length > 0 ? 'Sources Uploaded — Run AI Analysis' : 'Awaiting Project Evidence')}
+                    (documentsTotalCount > 0 ? 'Sources Uploaded — Run AI Analysis' : 'Awaiting Project Evidence')}
                 </Badge>
               </div>
 
@@ -651,15 +647,15 @@ export const ProjectDetailPage: React.FC = () => {
               <div className="space-y-3 text-xs">
                 <div className="flex items-center justify-between">
                   <span className="text-slate-600">Documents Processed</span>
-                  <span className="font-semibold text-slate-900">{documents.length}</span>
+                  <span className="font-semibold text-slate-900">{documentsTotalCount}</span>
                 </div>
                 <div className="flex items-center justify-between">
                   <span className="text-slate-600">Extracted Claims</span>
-                  <span className="font-semibold text-slate-900">{evidenceList.length}</span>
+                  <span className="font-semibold text-slate-900">{evidenceTotalCount}</span>
                 </div>
                 <div className="flex items-center justify-between">
                   <span className="text-slate-600">Tasks Reconstructed</span>
-                  <span className="font-semibold text-slate-900">{tasks.length}</span>
+                  <span className="font-semibold text-slate-900">{tasksTotalCount}</span>
                 </div>
                 <div className="flex items-center justify-between">
                   <span className="text-slate-600">Identified Risks</span>

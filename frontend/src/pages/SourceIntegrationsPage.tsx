@@ -89,42 +89,42 @@ export const SourceIntegrationsPage: React.FC = () => {
   } = useQuery({
     queryKey: ['github-app-status'],
     queryFn: () => sourceApi.getGitHubAppStatus(),
-    staleTime: 20_000,
+    staleTime: 120_000,
   });
 
   const { data: sources = [], isLoading: loadingSources, error: sourcesErr, refetch: refetchSources } = useQuery({
     queryKey: queryKeys.sources(selectedProjectId),
     queryFn: () => sourceApi.listByProject(selectedProjectId!),
     enabled: !!selectedProjectId,
-    staleTime: 30_000,
+    staleTime: 120_000,
   });
 
   const { data: documents = [] } = useQuery({
     queryKey: queryKeys.documents(selectedProjectId),
     queryFn: () => documentApi.list(selectedProjectId!),
     enabled: !!selectedProjectId,
-    staleTime: 45_000,
+    staleTime: 120_000,
   });
 
   const { data: employees = [] } = useQuery({
     queryKey: queryKeys.employees(selectedProjectId),
     queryFn: () => employeeApi.listByProject(selectedProjectId!),
     enabled: !!selectedProjectId,
-    staleTime: 45_000,
+    staleTime: 120_000,
   });
 
   const { data: tasks = [] } = useQuery({
     queryKey: queryKeys.tasks(selectedProjectId),
     queryFn: () => taskApi.list(selectedProjectId!),
     enabled: !!selectedProjectId,
-    staleTime: 45_000,
+    staleTime: 120_000,
   });
 
   const { data: inventory } = useQuery({
     queryKey: queryKeys.inventory(selectedProjectId),
     queryFn: () => sourceApi.getInventory(selectedProjectId!),
     enabled: !!selectedProjectId,
-    staleTime: 45_000,
+    staleTime: 120_000,
   });
 
   // Poll active background sync job without freezing page navigation

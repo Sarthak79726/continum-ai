@@ -41,7 +41,7 @@ export const ReviewCentrePage: React.FC = () => {
   const reviewsQuery = useQuery({
     queryKey: queryKeys.reviews(selectedProjectId),
     queryFn: () => reviewApi.listReviews(selectedProjectId),
-    staleTime: 30_000,
+    staleTime: 120_000,
   });
 
   const reportCommentsQuery = useQuery({

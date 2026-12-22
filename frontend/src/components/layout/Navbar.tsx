@@ -46,13 +46,13 @@ export const Navbar: React.FC<NavbarProps> = ({ onToggleSidebar }) => {
   const prevRunningRef = useRef<Set<number>>(new Set());
 
   const { data: jobs = [], refetch: refetchJobs } = useQuery({
-    queryKey: queryKeys.jobs(selectedProjectId),
+    queryKey: queryKeys.jobs(null),
     queryFn: () => jobApi.list(null),
     refetchInterval: (query) => {
       const list = (query.state.data as BackgroundJobItem[] | undefined) || [];
       return list.some((j) => j.status === 'queued' || j.status === 'running') ? 2500 : false;
     },
-    staleTime: 10_000,
+    staleTime: 45_000,
   });
 
   const activeJobsCount = jobs.filter((j) => j.status === 'queued' || j.status === 'running').length;

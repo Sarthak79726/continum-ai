@@ -1,6 +1,6 @@
 from typing import Dict, Any, List
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import func
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.database.session import get_db
@@ -64,66 +64,64 @@ def get_dashboard_analytics(
         )
 
     active_projects = sum(1 for p in projects if (p.status or "active").lower() == "active")
-    connected_repos = (
-        db.query(func.count(SourceConnection.id))
-        .filter(SourceConnection.project_id.in_(proj_ids), SourceConnection.source_type == "github")
-        .scalar()
-        or 0
-    )
-    contributors = (
-        db.query(func.count(EmployeeProfile.id))
-        .filter(EmployeeProfile.project_id.in_(proj_ids))
-        .scalar()
-        or 0
-    )
-    total_docs = (
-        db.query(func.count(Document.id))
-        .filter(Document.project_id.in_(proj_ids), Document.processing_status == "processed")
-        .scalar()
-        or 0
-    )
-    synced_commits = (
-        db.query(func.count(CommitRecord.id))
-        .filter(CommitRecord.project_id.in_(proj_ids))
-        .scalar()
-        or 0
-    )
-    extracted_apis = (
-        db.query(func.count(APIEndpointRecord.id))
-        .filter(APIEndpointRecord.project_id.in_(proj_ids))
-        .scalar()
-        or 0
-    )
-    identified_components = (
-        db.query(func.count(KnowledgeGraphNode.id))
-        .filter(
-            KnowledgeGraphNode.project_id.in_(proj_ids),
-            KnowledgeGraphNode.node_type.in_(["component", "service", "module"]),
+
+    # Fetch all standalone scalar counts in ONE SQL roundtrip to minimize Neon PostgreSQL RTT
+    counts_row = db.execute(
+        select(
+            select(func.count(SourceConnection.id))
+            .where(SourceConnection.project_id.in_(proj_ids), SourceConnection.source_type == "github")
+            .scalar_subquery()
+            .label("connected_repos"),
+            select(func.count(EmployeeProfile.id))
+            .where(EmployeeProfile.project_id.in_(proj_ids))
+            .scalar_subquery()
+            .label("contributors"),
+            select(func.count(Document.id))
+            .where(Document.project_id.in_(proj_ids), Document.processing_status == "processed")
+            .scalar_subquery()
+            .label("total_docs"),
+            select(func.count(CommitRecord.id))
+            .where(CommitRecord.project_id.in_(proj_ids))
+            .scalar_subquery()
+            .label("synced_commits"),
+            select(func.count(APIEndpointRecord.id))
+            .where(APIEndpointRecord.project_id.in_(proj_ids))
+            .scalar_subquery()
+            .label("extracted_apis"),
+            select(func.count(KnowledgeGraphNode.id))
+            .where(
+                KnowledgeGraphNode.project_id.in_(proj_ids),
+                KnowledgeGraphNode.node_type.in_(["component", "service", "module"]),
+            )
+            .scalar_subquery()
+            .label("identified_components"),
+            select(func.count(BlockerItem.id))
+            .where(BlockerItem.project_id.in_(proj_ids), BlockerItem.status != "resolved")
+            .scalar_subquery()
+            .label("active_blockers"),
+            select(func.count(KnowledgeGapItem.id))
+            .where(KnowledgeGapItem.project_id.in_(proj_ids))
+            .scalar_subquery()
+            .label("knowledge_gaps"),
         )
-        .scalar()
-        or 0
-    )
-    confirmed_bugs = (
-        db.query(func.count(BugDebtItem.id))
-        .filter(
-            BugDebtItem.project_id.in_(proj_ids),
-            BugDebtItem.classification == BugClassification.CONFIRMED_UNRESOLVED.value,
-        )
-        .scalar()
-        or 0
-    )
-    active_blockers = (
-        db.query(func.count(BlockerItem.id))
-        .filter(BlockerItem.project_id.in_(proj_ids), BlockerItem.status != "resolved")
-        .scalar()
-        or 0
-    )
-    knowledge_gaps = (
-        db.query(func.count(KnowledgeGapItem.id))
-        .filter(KnowledgeGapItem.project_id.in_(proj_ids))
-        .scalar()
-        or 0
-    )
+    ).one()
+    connected_repos = int(counts_row.connected_repos or 0)
+    contributors = int(counts_row.contributors or 0)
+    total_docs = int(counts_row.total_docs or 0)
+    synced_commits = int(counts_row.synced_commits or 0)
+    extracted_apis = int(counts_row.extracted_apis or 0)
+    identified_components = int(counts_row.identified_components or 0)
+    active_blockers = int(counts_row.active_blockers or 0)
+    knowledge_gaps = int(counts_row.knowledge_gaps or 0)
+
+    bug_counts = {
+        cls_val: int(cnt)
+        for cls_val, cnt in db.query(BugDebtItem.classification, func.count(BugDebtItem.id))
+        .filter(BugDebtItem.project_id.in_(proj_ids))
+        .group_by(BugDebtItem.classification)
+        .all()
+    }
+    confirmed_bugs = bug_counts.get(BugClassification.CONFIRMED_UNRESOLVED.value, 0)
 
     # SQL GROUP BY aggregations to prevent N+1 / full-table Python scans
     task_counts = {
@@ -149,14 +147,10 @@ def get_dashboard_analytics(
     high_count = risk_counts.get("high", 0)
     med_count = risk_counts.get("medium", 0)
     low_count = risk_counts.get("low", 0)
-    potential_risks = total_risks + (
-        db.query(func.count(BugDebtItem.id))
-        .filter(
-            BugDebtItem.project_id.in_(proj_ids),
-            BugDebtItem.classification.in_([BugClassification.POTENTIAL_BUG.value, BugClassification.TECH_DEBT.value]),
-        )
-        .scalar()
-        or 0
+    potential_risks = (
+        total_risks
+        + bug_counts.get(BugClassification.POTENTIAL_BUG.value, 0)
+        + bug_counts.get(BugClassification.TECH_DEBT.value, 0)
     )
 
     report_counts = {

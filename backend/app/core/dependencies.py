@@ -55,19 +55,6 @@ def get_current_user(
             detail="Invalid user identifier.",
         )
         
-    user = db.query(User).filter(User.id == user_id).first()
-    if not user:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="User account no longer exists.",
-        )
-    
-    if not user.is_active:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Account is deactivated. Please contact your system administrator.",
-        )
-
     session_id = payload.get("sid")
     if session_id is not None:
         try:
@@ -77,10 +64,34 @@ def get_current_user(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid session identifier.",
             )
-        session = db.query(UserSession).filter(
-            UserSession.id == sid_int,
-            UserSession.user_id == user.id,
-        ).first()
+        row = (
+            db.query(User, UserSession)
+            .outerjoin(
+                UserSession,
+                (UserSession.user_id == User.id) & (UserSession.id == sid_int),
+            )
+            .filter(User.id == user_id)
+            .first()
+        )
+        user = row[0] if row else None
+        session = row[1] if row else None
+    else:
+        user = db.query(User).filter(User.id == user_id).first()
+        session = None
+
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User account no longer exists.",
+        )
+
+    if not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account is deactivated. Please contact your system administrator.",
+        )
+
+    if session_id is not None:
         exp_dt = session.expires_at if session else None
         if exp_dt is not None and exp_dt.tzinfo is None:
             exp_dt = exp_dt.replace(tzinfo=timezone.utc)

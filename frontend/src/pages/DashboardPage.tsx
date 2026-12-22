@@ -55,7 +55,7 @@ export const DashboardPage: React.FC = () => {
   } = useQuery({
     queryKey: queryKeys.dashboard(effectiveScopeId),
     queryFn: () => analyticsApi.getStats(effectiveScopeId),
-    staleTime: 45_000,
+    staleTime: 120_000,
   });
 
   if (isLoading && !stats) {

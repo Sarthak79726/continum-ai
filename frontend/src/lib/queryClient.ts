@@ -3,8 +3,8 @@ import { QueryClient } from '@tanstack/react-query';
 export const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
-      staleTime: 45_000,
-      gcTime: 5 * 60_000,
+      staleTime: 120_000,
+      gcTime: 10 * 60_000,
       refetchOnWindowFocus: false,
       retry: 1,
     },
@@ -101,10 +101,15 @@ export function removeProjectFromCache(
 }
 
 const _prefetchedRoutes = new Set<string>();
+let _idleChunksWarmed = false;
 
 export function prefetchRouteModule(path: string): void {
   if (_prefetchedRoutes.has(path)) return;
   _prefetchedRoutes.add(path);
+  if (/^\/projects\/\d+/.test(path)) {
+    void import('../pages/ProjectDetailPage');
+    return;
+  }
   switch (path) {
     case '/':
       void import('../pages/DashboardPage');
@@ -137,6 +142,7 @@ export function prefetchRouteModule(path: string): void {
       void import('../pages/EvidencePassportPage');
       break;
     case '/tasks':
+    case '/blueprint':
       void import('../pages/ContinuityBlueprintPage');
       break;
     case '/handovers':
@@ -151,5 +157,21 @@ export function prefetchRouteModule(path: string): void {
     case '/settings':
       void import('../pages/SettingsPage');
       break;
+  }
+}
+
+export function warmIdleRouteChunks(): void {
+  if (_idleChunksWarmed || typeof window === 'undefined') return;
+  _idleChunksWarmed = true;
+  const run = () => {
+    for (const p of ['/projects', '/sources', '/employees', '/incoming-workspace', '/documents', '/conflicts', '/evidence', '/tasks', '/handovers', '/reviews']) {
+      prefetchRouteModule(p);
+    }
+  };
+  const ric = (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => void }).requestIdleCallback;
+  if (typeof ric === 'function') {
+    ric(run, { timeout: 2500 });
+  } else {
+    window.setTimeout(run, 1200);
   }
 }

@@ -53,7 +53,7 @@ export const EvidencePassportPage: React.FC = () => {
         flagged_only: flaggedOnly || undefined,
       }),
     enabled: !!selectedProjectId,
-    staleTime: 45_000,
+    staleTime: 120_000,
   });
 
   const refreshAll = async () => {

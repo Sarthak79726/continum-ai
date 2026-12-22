@@ -105,7 +105,7 @@ export const EmployeePassportPage: React.FC = () => {
     queryKey: queryKeys.employees(selectedProjectId),
     queryFn: () => employeeApi.listByProject(selectedProjectId!),
     enabled: !!selectedProjectId,
-    staleTime: 60_000,
+    staleTime: 120_000,
   });
 
   const employees: EmployeeProfile[] = employeesQuery.data || [];
@@ -137,7 +137,7 @@ export const EmployeePassportPage: React.FC = () => {
     queryKey: queryKeys.passport(selectedEmployeeId),
     queryFn: ({ signal }) => employeeApi.getPassport(selectedEmployeeId!, signal),
     enabled: !!selectedEmployeeId && employees.some((e) => e.id === selectedEmployeeId),
-    staleTime: 60_000,
+    staleTime: 120_000,
   });
 
   // Poll active reconstruction background job

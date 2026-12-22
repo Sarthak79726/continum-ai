@@ -16,6 +16,9 @@ import { EmployeePassportPage } from '../pages/EmployeePassportPage';
 import { SettingsPage } from '../pages/SettingsPage';
 import { LoginPage } from '../pages/LoginPage';
 import { Sidebar } from '../components/layout/Sidebar';
+import { KnowledgeGraphPage } from '../pages/KnowledgeGraphPage';
+import { SourceIntegrationsPage } from '../pages/SourceIntegrationsPage';
+import { ProjectDetailPage } from '../pages/ProjectDetailPage';
 import * as apiModule from '../services/api';
 
 const mockUser = {
@@ -816,5 +819,157 @@ describe('Continuum AI Platform Upgrade Integration Tests', () => {
     expect(screen.queryByText(/Sample Sandbox/i)).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Load Demo/i })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Purge Demo Data/i })).not.toBeInTheDocument();
+  });
+
+  it('caches Knowledge Graph, Source Integrations, and defers ProjectDetail tab queries across back-and-forth navigation', async () => {
+    const graphSpy = vi.spyOn(apiModule.graphApi, 'getGraph').mockResolvedValue({
+      nodes: [
+        {
+          id: 'proj_42',
+          type: 'project',
+          label: 'Smart-Review-Analyzer',
+          confidence: 'VERIFIED',
+          data: { description: 'Root project' },
+        },
+      ],
+      edges: [],
+      view: 'overview',
+      available_views: ['overview'],
+      summary: { total_nodes: 1, visible_nodes: 1, visible_edges: 0 },
+      coverage: { sources_connected: 1, files_discovered: 10, files_analyzed: 8, commits_synced: 34, limitations: [] },
+      filters: { contributors: [], node_types: ['project'] },
+    } as any);
+    const ghStatusSpy = vi.spyOn(apiModule.sourceApi, 'getGitHubAppStatus').mockResolvedValue({
+      github_app: { configured: false },
+      installations: [],
+    } as any);
+    const sourcesSpy = vi.spyOn(apiModule.sourceApi, 'listByProject').mockResolvedValue([]);
+    const inventorySpy = vi.spyOn(apiModule.sourceApi, 'getInventory').mockResolvedValue({
+      project_id: 42,
+      endpoints: [],
+      schemas: [],
+      env_vars: [],
+      todos: [],
+      dependencies: [],
+      architecture_layers: [],
+      analyzed_languages: [],
+      has_database_schema: false,
+      database_notice: 'No supported database schema detected in the inspected files.',
+    } as any);
+    vi.spyOn(apiModule.documentApi, 'list').mockResolvedValue([]);
+    vi.spyOn(apiModule.employeeApi, 'listByProject').mockResolvedValue([]);
+    vi.spyOn(apiModule.taskApi, 'list').mockResolvedValue([]);
+
+    const projDetailSpy = vi.spyOn(apiModule.projectApi, 'get').mockResolvedValue(mockProject as any);
+    const overviewSpy = vi.spyOn(apiModule.projectApi, 'getOverview').mockResolvedValue({
+      project_id: 42,
+      name: 'Smart-Review-Analyzer',
+      status: 'active',
+      languages: ['Python'],
+      dependencies: ['fastapi'],
+      components: ['API'],
+      deployments: [],
+      connected_repos: [],
+      contributors_count: 2,
+      apis_count: 5,
+      risks_count: 1,
+      handovers_count: 1,
+      evidence_total: 4,
+      evidence_verified: 4,
+      evidence_coverage_pct: 100,
+    } as any);
+    const knowledgeSpy = vi.spyOn(apiModule.aiApi, 'getKnowledge').mockResolvedValue({ project_id: 42, categories: {} });
+    const evidenceSpy = vi.spyOn(apiModule.evidenceApi, 'list').mockResolvedValue([]);
+    const handoverListSpy = vi.spyOn(apiModule.handoverApi, 'list').mockResolvedValue([]);
+    vi.spyOn(apiModule.projectApi, 'list').mockResolvedValue([mockProject]);
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AuthContext.Provider
+          value={{
+            user: mockUser,
+            token: 'fake-jwt',
+            isAuthenticated: true,
+            isLoading: false,
+            login: vi.fn(),
+            register: vi.fn(),
+            logout: vi.fn(),
+          }}
+        >
+          <MemoryRouter initialEntries={['/graph']}>
+            <ProjectProvider>
+              <Routes>
+                <Route element={<Layout />}>
+                  <Route path="/graph" element={<KnowledgeGraphPage />} />
+                  <Route path="/sources" element={<SourceIntegrationsPage />} />
+                  <Route path="/projects/:id" element={<ProjectDetailPage />} />
+                </Route>
+              </Routes>
+            </ProjectProvider>
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </QueryClientProvider>
+    );
+
+    await waitFor(() => expect(graphSpy).toHaveBeenCalledTimes(1));
+
+    // Navigate to Source Integrations
+    fireEvent.click(screen.getByRole('link', { name: /Source Integrations/i }));
+    await waitFor(() => expect(sourcesSpy).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(ghStatusSpy).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(inventorySpy).toHaveBeenCalledTimes(1));
+
+    // Navigate back to Knowledge Graph -> serves from React Query cache with zero duplicate fetch
+    fireEvent.click(screen.getByRole('link', { name: /Knowledge Graph/i }));
+    await waitFor(() => expect(screen.getByText(/Institutional Knowledge & Architecture Graph/i)).toBeInTheDocument());
+    expect(graphSpy).toHaveBeenCalledTimes(1);
+
+    // Revisit Source Integrations -> zero duplicate API calls
+    fireEvent.click(screen.getByRole('link', { name: /Source Integrations/i }));
+    await waitFor(() => expect(screen.getByText(/Source Integrations & Repository Onboarding/i)).toBeInTheDocument());
+    expect(sourcesSpy).toHaveBeenCalledTimes(1);
+    expect(ghStatusSpy).toHaveBeenCalledTimes(1);
+    expect(inventorySpy).toHaveBeenCalledTimes(1);
+
+    // Verify ProjectDetailPage loads core overview without eagerly downloading Evidence or Handovers lists
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AuthContext.Provider
+          value={{
+            user: mockUser,
+            token: 'fake-jwt',
+            isAuthenticated: true,
+            isLoading: false,
+            login: vi.fn(),
+            register: vi.fn(),
+            logout: vi.fn(),
+          }}
+        >
+          <ProjectContext.Provider
+            value={{
+              projects: [mockProject],
+              selectedProjectId: 42,
+              selectedProject: mockProject,
+              setSelectedProjectId: vi.fn(),
+              loadingProjects: false,
+              projectsError: null,
+              refreshProjects: vi.fn().mockResolvedValue([mockProject]),
+            }}
+          >
+            <MemoryRouter initialEntries={['/projects/42']}>
+              <Routes>
+                <Route path="/projects/:id" element={<ProjectDetailPage />} />
+              </Routes>
+            </MemoryRouter>
+          </ProjectContext.Provider>
+        </AuthContext.Provider>
+      </QueryClientProvider>
+    );
+
+    await waitFor(() => expect(projDetailSpy).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(overviewSpy).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(knowledgeSpy).toHaveBeenCalledTimes(1));
+    expect(evidenceSpy).not.toHaveBeenCalled();
+    expect(handoverListSpy).not.toHaveBeenCalled();
   });
 });

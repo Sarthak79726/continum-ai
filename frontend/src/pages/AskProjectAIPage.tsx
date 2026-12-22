@@ -81,14 +81,14 @@ export const AskProjectAIPage: React.FC = () => {
     queryKey: queryKeys.employees(selectedProjectId),
     queryFn: () => employeeApi.listByProject(selectedProjectId!),
     enabled: !!selectedProjectId,
-    staleTime: 60_000,
+    staleTime: 120_000,
   });
 
   const conversationsQuery = useQuery({
     queryKey: queryKeys.askAiConversations(selectedProjectId),
     queryFn: () => askAiApi.listConversations(selectedProjectId!),
     enabled: !!selectedProjectId,
-    staleTime: 30_000,
+    staleTime: 120_000,
   });
 
   const employees: EmployeeProfile[] = employeesQuery.data || [];

@@ -4,6 +4,7 @@ import { Sidebar } from './Sidebar';
 import { Navbar } from './Navbar';
 import { PageSkeletonFallback } from '../common/Skeleton';
 import { BrandLogo } from '../common/BrandLogo';
+import { warmIdleRouteChunks } from '../../lib/queryClient';
 
 export const PageLoadingFallback: React.FC = () => <PageSkeletonFallback />;
 
@@ -37,6 +38,10 @@ export const Layout: React.FC = () => {
       mainRef.current.scrollTop = 0;
     }
   }, [location.pathname]);
+
+  useEffect(() => {
+    warmIdleRouteChunks();
+  }, []);
 
   return (
     <div className="flex h-screen bg-slate-50 text-slate-900 overflow-hidden">

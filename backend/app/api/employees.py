@@ -28,16 +28,13 @@ def list_project_employees(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    """List all employees associated with a project."""
+    """List all employees associated with a project without N+1 successor lookups."""
     check_project_access(project_id, current_user, db)
     employees = db.query(EmployeeProfile).filter(EmployeeProfile.project_id == project_id).all()
+    emp_name_by_id = {e.id: e.name for e in employees}
     results = []
     for emp in employees:
-        succ_name = None
-        if emp.assigned_successor_id:
-            succ = db.query(EmployeeProfile).filter(EmployeeProfile.id == emp.assigned_successor_id).first()
-            if succ:
-                succ_name = succ.name
+        succ_name = emp_name_by_id.get(emp.assigned_successor_id) if emp.assigned_successor_id else None
         res = EmployeeProfileResponse.model_validate(emp)
         res.successor_name = succ_name
         results.append(res)

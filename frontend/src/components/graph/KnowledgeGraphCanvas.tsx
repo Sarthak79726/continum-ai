@@ -26,7 +26,9 @@ import {
   Sun,
   X,
 } from 'lucide-react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { graphApi } from '../../services/api';
+import { queryKeys } from '../../lib/queryClient';
 import {
   GraphEdge,
   GraphNode,
@@ -80,12 +82,11 @@ const GraphStudioInner: React.FC<KnowledgeGraphCanvasProps> = ({
   onOpenFullStudio,
 }) => {
   const { fitView } = useReactFlow();
+  const queryClient = useQueryClient();
   const containerRef = useRef<HTMLDivElement>(null);
 
-  const [graphData, setGraphData] = useState<KnowledgeGraphData | null>(null);
-  const [loading, setLoading] = useState(false);
   const [rebuilding, setRebuilding] = useState(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   // Interactive Controls State
   const [activeView, setActiveView] = useState<GraphViewMode>(initialView);
@@ -110,25 +111,26 @@ const GraphStudioInner: React.FC<KnowledgeGraphCanvasProps> = ({
   const [detailsLoading, setDetailsLoading] = useState(false);
   const [traceDirection, setTraceDirection] = useState<'off' | 'both' | 'upstream' | 'downstream'>('off');
 
-  const loadGraph = useCallback(async (projId: number, view: GraphViewMode, contribId?: number | null) => {
-    try {
-      setLoading(true);
-      setErrorMsg(null);
-      const data = await graphApi.getGraph(projId, {
-        view,
-        contributor_id: contribId ?? undefined,
-      });
-      setGraphData(data);
-      setSelectedNode(null);
-      setNodeDetails(null);
-      setTraceDirection('off');
-    } catch (err: any) {
-      console.error('Failed to load Knowledge Graph:', err);
-      setErrorMsg(err?.response?.data?.detail || 'Failed to load project knowledge graph.');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const contribParam = contributorFilter !== 'all' ? Number(contributorFilter) : null;
+
+  const graphQuery = useQuery({
+    queryKey: queryKeys.graph(projectId, activeView, contribParam),
+    queryFn: () =>
+      graphApi.getGraph(projectId, {
+        view: activeView,
+        contributor_id: contribParam ?? undefined,
+      }),
+    enabled: !!projectId,
+    staleTime: 120_000,
+  });
+
+  const graphData: KnowledgeGraphData | null = graphQuery.data ?? null;
+  const loading = graphQuery.isLoading && !graphData;
+  const errorMsg =
+    actionError ||
+    (graphQuery.error
+      ? ((graphQuery.error as any)?.response?.data?.detail || 'Failed to load project knowledge graph.')
+      : null);
 
   useEffect(() => {
     setActiveView(initialView);
@@ -145,27 +147,33 @@ const GraphStudioInner: React.FC<KnowledgeGraphCanvasProps> = ({
     setConfidenceFilter('all');
     setCollapsedComponents(new Set());
     setContributorFilter(initialContributorId ? String(initialContributorId) : 'all');
+    setSelectedNode(null);
+    setNodeDetails(null);
+    setTraceDirection('off');
+    setActionError(null);
   }, [projectId]);
 
   useEffect(() => {
-    if (!projectId) return;
-    const contribParam = contributorFilter !== 'all' ? Number(contributorFilter) : null;
-    loadGraph(projectId, activeView, contribParam);
+    setSelectedNode(null);
+    setNodeDetails(null);
+    setTraceDirection('off');
+    setActionError(null);
     if (activeView === 'contributors' || activeView === 'timeline') {
       setLayoutDir('LR');
     } else {
       setLayoutDir('TB');
     }
-  }, [projectId, activeView, contributorFilter, loadGraph]);
+  }, [activeView, contributorFilter]);
 
   const handleRebuild = async () => {
     try {
       setRebuilding(true);
+      setActionError(null);
       await graphApi.rebuildGraph(projectId);
-      const contribParam = contributorFilter !== 'all' ? Number(contributorFilter) : null;
-      await loadGraph(projectId, activeView, contribParam);
+      await queryClient.invalidateQueries({ queryKey: ['graph', projectId] });
+      await graphQuery.refetch();
     } catch (err: any) {
-      setErrorMsg(err?.response?.data?.detail || 'Graph rebuild failed.');
+      setActionError(err?.response?.data?.detail || 'Graph rebuild failed.');
     } finally {
       setRebuilding(false);
     }
@@ -176,7 +184,11 @@ const GraphStudioInner: React.FC<KnowledgeGraphCanvasProps> = ({
       setSelectedNode(gNode);
       setDetailsLoading(true);
       try {
-        const det = await graphApi.getNodeDetails(projectId, gNode.id);
+        const det = await queryClient.fetchQuery({
+          queryKey: ['graph-node', projectId, gNode.id],
+          queryFn: () => graphApi.getNodeDetails(projectId, gNode.id),
+          staleTime: 5 * 60_000,
+        });
         setNodeDetails(det);
       } catch {
         setNodeDetails(null);
@@ -184,7 +196,7 @@ const GraphStudioInner: React.FC<KnowledgeGraphCanvasProps> = ({
         setDetailsLoading(false);
       }
     },
-    [projectId]
+    [projectId, queryClient]
   );
 
   const toggleCollapseComponent = useCallback((compId: string) => {

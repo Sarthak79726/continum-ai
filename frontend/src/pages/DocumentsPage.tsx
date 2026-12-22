@@ -60,14 +60,14 @@ export const DocumentsPage: React.FC = () => {
     queryKey: queryKeys.documents(selectedProjectId),
     queryFn: () => documentApi.list(selectedProjectId!),
     enabled: !!selectedProjectId,
-    staleTime: 30_000,
+    staleTime: 120_000,
   });
 
   const { data: employees = [] } = useQuery({
     queryKey: queryKeys.employees(selectedProjectId),
     queryFn: () => employeeApi.listByProject(selectedProjectId!),
     enabled: !!selectedProjectId,
-    staleTime: 45_000,
+    staleTime: 120_000,
   });
 
   const handleFilesSelected = async (files: FileList | null) => {

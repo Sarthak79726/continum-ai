@@ -20,7 +20,7 @@ import {
   ChevronLeft,
   ChevronRight,
 } from 'lucide-react';
-import { analyticsApi, employeeApi, documentApi, sourceApi, conflictApi, evidenceApi, handoverApi, reviewApi, taskApi } from '../../services/api';
+import { analyticsApi, employeeApi, documentApi, sourceApi, conflictApi, evidenceApi, handoverApi, reviewApi, taskApi, graphApi, projectApi } from '../../services/api';
 import { queryClient, queryKeys, prefetchRouteModule } from '../../lib/queryClient';
 import { useAuth } from '../../context/AuthContext';
 import { useProject } from '../../context/ProjectContext';
@@ -44,17 +44,34 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, collapsed = false,
     const pid = selectedProjectId;
     if (path === '/') {
       void queryClient.prefetchQuery({ queryKey: queryKeys.dashboard(null), queryFn: () => analyticsApi.getStats() });
+    } else if (path === '/projects') {
+      void queryClient.prefetchQuery({ queryKey: queryKeys.projects, queryFn: () => projectApi.list() });
     } else if (path === '/reviews') {
-      void queryClient.prefetchQuery({ queryKey: queryKeys.reviews(null), queryFn: () => reviewApi.listReviews() });
+      void queryClient.prefetchQuery({ queryKey: queryKeys.reviews(pid), queryFn: () => reviewApi.listReviews(pid) });
     } else if (pid) {
-      if (path === '/employees') void queryClient.prefetchQuery({ queryKey: queryKeys.employees(pid), queryFn: () => employeeApi.listByProject(pid) });
-      else if (path === '/documents') void queryClient.prefetchQuery({ queryKey: queryKeys.documents(pid), queryFn: () => documentApi.list(pid) });
-      else if (path === '/sources') void queryClient.prefetchQuery({ queryKey: queryKeys.sources(pid), queryFn: () => sourceApi.listByProject(pid) });
-      else if (path === '/conflicts') void queryClient.prefetchQuery({ queryKey: queryKeys.conflicts(pid), queryFn: () => conflictApi.listByProject(pid) });
-      else if (path === '/evidence') void queryClient.prefetchQuery({ queryKey: queryKeys.evidence(pid), queryFn: () => evidenceApi.list(pid) });
-      else if (path === '/tasks') void queryClient.prefetchQuery({ queryKey: queryKeys.tasks(pid), queryFn: () => taskApi.list(pid) });
-      else if (path === '/handovers') void queryClient.prefetchQuery({ queryKey: queryKeys.reports(pid), queryFn: () => handoverApi.list(pid) });
-      else if (path === '/incoming-workspace') void queryClient.prefetchQuery({ queryKey: queryKeys.incomingWorkspace(pid, null), queryFn: () => employeeApi.getIncomingWorkspace(pid) });
+      if (path === '/employees') {
+        void queryClient.prefetchQuery({ queryKey: queryKeys.employees(pid), queryFn: () => employeeApi.listByProject(pid) });
+      } else if (path === '/documents') {
+        void queryClient.prefetchQuery({ queryKey: queryKeys.documents(pid), queryFn: () => documentApi.list(pid) });
+      } else if (path === '/sources') {
+        void queryClient.prefetchQuery({ queryKey: ['github-app-status'], queryFn: () => sourceApi.getGitHubAppStatus() });
+        void queryClient.prefetchQuery({ queryKey: queryKeys.sources(pid), queryFn: () => sourceApi.listByProject(pid) });
+        void queryClient.prefetchQuery({ queryKey: queryKeys.inventory(pid), queryFn: () => sourceApi.getInventory(pid) });
+      } else if (path === '/conflicts') {
+        void queryClient.prefetchQuery({ queryKey: queryKeys.conflicts(pid), queryFn: () => conflictApi.listByProject(pid) });
+      } else if (path === '/graph') {
+        void queryClient.prefetchQuery({ queryKey: queryKeys.graph(pid, 'overview', null), queryFn: () => graphApi.getGraph(pid, { view: 'overview' }) });
+      } else if (path === '/evidence') {
+        void queryClient.prefetchQuery({ queryKey: queryKeys.evidence(pid, { statusFilter: 'all', flaggedOnly: false }), queryFn: () => evidenceApi.list(pid) });
+      } else if (path === '/tasks') {
+        void queryClient.prefetchQuery({ queryKey: queryKeys.tasks(pid), queryFn: () => taskApi.list(pid) });
+      } else if (path === '/handovers') {
+        void queryClient.prefetchQuery({ queryKey: queryKeys.reports(pid), queryFn: () => handoverApi.list(pid) });
+        void queryClient.prefetchQuery({ queryKey: queryKeys.handovers(pid), queryFn: () => employeeApi.listHandovers(pid) });
+      } else if (path === '/incoming-workspace') {
+        void queryClient.prefetchQuery({ queryKey: queryKeys.handovers(pid), queryFn: () => employeeApi.listHandovers(pid) });
+        void queryClient.prefetchQuery({ queryKey: queryKeys.incomingWorkspace(pid, null), queryFn: () => employeeApi.getIncomingWorkspace(pid) });
+      }
     }
   };
 
