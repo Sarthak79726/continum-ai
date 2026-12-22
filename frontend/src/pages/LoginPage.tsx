@@ -6,13 +6,13 @@ import {
   checkBackendHealthWithRetry,
   classifyApiError,
 } from '../services/api';
-import { ArrowRight, Lock, Mail, User, Eye, EyeOff, AlertCircle, RefreshCw, Sparkles, Clock } from 'lucide-react';
+import { ArrowRight, Lock, Mail, User, Eye, EyeOff, AlertCircle, RefreshCw, Clock } from 'lucide-react';
 import { BrandLogo, ContinuumSymbol } from '../components/common/BrandLogo';
 
 export const LoginPage: React.FC = () => {
   const navigate = useNavigate();
   const location = useLocation();
-  const { user, login, register, loginDemo } = useAuth();
+  const { user, login, register } = useAuth();
 
   const getPostLoginTarget = useCallback(() => {
     const fromState = (location.state as { from?: string } | null)?.from;
@@ -142,24 +142,6 @@ export const LoginPage: React.FC = () => {
       } else {
         await login(email.trim(), password);
       }
-      setBackendStatus('online');
-      navigate(consumePostLoginTarget(), { replace: true });
-    } catch (err: any) {
-      handleAuthFailure(err);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleDemoLogin = async () => {
-    setError(null);
-    setErrorCategory(null);
-    setIsSignUp(false);
-    setEmail('demo@continuum.ai');
-    setPassword('password123');
-    setLoading(true);
-    try {
-      await loginDemo();
       setBackendStatus('online');
       navigate(consumePostLoginTarget(), { replace: true });
     } catch (err: any) {
@@ -387,19 +369,6 @@ export const LoginPage: React.FC = () => {
             <ArrowRight className="w-3.5 h-3.5" />
           </button>
         </form>
-
-        <div className="mt-6 pt-6 border-t border-slate-800 text-center">
-          <p className="text-[11px] text-slate-400 mb-2.5">Evaluating with sample workspace data?</p>
-          <button
-            type="button"
-            onClick={handleDemoLogin}
-            disabled={loading}
-            className="w-full py-2 px-3 bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700/80 rounded-lg text-xs font-medium transition-colors flex items-center justify-center gap-2 cursor-pointer"
-          >
-            <Sparkles className="w-3.5 h-3.5 text-teal-400" />
-            1-Click Demo Login (demo@continuum.ai)
-          </button>
-        </div>
       </div>
 
       <div className="mt-6 text-center text-slate-400 text-[11px] flex items-center gap-2 relative z-10">

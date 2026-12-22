@@ -56,7 +56,6 @@ function renderWithProviders(
           isLoading: false,
           login: vi.fn(),
           register: vi.fn(),
-          loginDemo: vi.fn(),
           logout: vi.fn(),
         }}
       >
@@ -151,7 +150,6 @@ describe('Continuum AI Platform Upgrade Integration Tests', () => {
             isLoading: false,
             login: vi.fn(),
             register: vi.fn(),
-            loginDemo: vi.fn(),
             logout: vi.fn(),
           }}
         >
@@ -688,7 +686,6 @@ describe('Continuum AI Platform Upgrade Integration Tests', () => {
             isLoading: false,
             login: loginErrSpy,
             register: vi.fn(),
-            loginDemo: vi.fn(),
             logout: vi.fn(),
           }}
         >
@@ -709,9 +706,11 @@ describe('Continuum AI Platform Upgrade Integration Tests', () => {
     await waitFor(() => expect(loginErrSpy).toHaveBeenCalled());
     await waitFor(() => expect(screen.getByText(/Invalid Credentials/i)).toBeInTheDocument());
     expect(screen.getByText(/Backend API Connected|Backend Connected/i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /1-Click Demo Login/i })).not.toBeInTheDocument();
+    expect(screen.queryByText(/demo@continuum\.ai/i)).not.toBeInTheDocument();
   });
 
-  it('deletes demo project with confirmation, loading lock, cache cleanup, project fallback, and supports reloading demo', async () => {
+  it('deletes project with confirmation, loading lock, cache cleanup, project fallback, and hides demo sandbox controls', async () => {
     const user = userEvent.setup();
     const demoProj = { ...mockProject, id: 2, name: 'Smart Campus Management System (DEMO)', is_demo: true };
     const realProj = { ...mockProject, id: 4, name: 'Smart-Review-Analyzer', is_demo: false };
@@ -741,7 +740,6 @@ describe('Continuum AI Platform Upgrade Integration Tests', () => {
             isLoading: false,
             login: vi.fn(),
             register: vi.fn(),
-            loginDemo: vi.fn(),
             logout: vi.fn(),
           }}
         >
@@ -782,17 +780,7 @@ describe('Continuum AI Platform Upgrade Integration Tests', () => {
     expect(setSelSpy).toHaveBeenCalledWith(4);
     unmount();
 
-    // Sidebar Sample Sandbox Purge Demo -> clears cache, updates fallback selection, and allows reload
-    vi.stubGlobal('confirm', vi.fn().mockReturnValue(true));
-    const purgeSpy = vi.spyOn(apiModule.demoApi, 'purgeDemo').mockResolvedValue({ status: 'success', message: 'Removed' });
-    const loadSpy = vi.spyOn(apiModule.demoApi, 'loadDemo').mockResolvedValue({
-      status: 'success',
-      message: 'Loaded',
-      project_id: 99,
-      project_name: 'Smart Campus Management System (DEMO)',
-    });
-
-    const setSelSidebarSpy = vi.fn();
+    // Sidebar no longer renders Sample Sandbox or Load Demo controls
     render(
       <QueryClientProvider client={queryClient}>
         <AuthContext.Provider
@@ -803,16 +791,15 @@ describe('Continuum AI Platform Upgrade Integration Tests', () => {
             isLoading: false,
             login: vi.fn(),
             register: vi.fn(),
-            loginDemo: vi.fn(),
             logout: vi.fn(),
           }}
         >
           <ProjectContext.Provider
             value={{
-              projects: [demoProj, realProj],
-              selectedProjectId: 2,
-              selectedProject: demoProj,
-              setSelectedProjectId: setSelSidebarSpy,
+              projects: [realProj],
+              selectedProjectId: 4,
+              selectedProject: realProj,
+              setSelectedProjectId: vi.fn(),
               loadingProjects: false,
               projectsError: null,
               refreshProjects: vi.fn().mockResolvedValue([realProj]),
@@ -826,13 +813,8 @@ describe('Continuum AI Platform Upgrade Integration Tests', () => {
       </QueryClientProvider>
     );
 
-    await user.click(screen.getByRole('button', { name: /Purge Demo Data/i }));
-    await waitFor(() => expect(purgeSpy).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(setSelSidebarSpy).toHaveBeenCalledWith(4));
-    expect(screen.getByText(/Demo removed/i)).toBeInTheDocument();
-
-    // Can reload demo again right after deletion
-    await user.click(screen.getByRole('button', { name: /Load Demo/i }));
-    await waitFor(() => expect(loadSpy).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText(/Sample Sandbox/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Load Demo/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Purge Demo Data/i })).not.toBeInTheDocument();
   });
 });

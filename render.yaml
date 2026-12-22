@@ -33,6 +33,8 @@ services:
         sync: false
       - key: LOW_MEMORY_MODE
         value: "true"  # Recommended for Render Free (512 MB RAM); set to "false" on >=2 GB plans
+      - key: AUTO_SEED_DEMO
+        value: "false"
       - key: AI_PROVIDER
         value: gemini
       - key: AI_API_KEY

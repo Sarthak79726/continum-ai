@@ -10,7 +10,6 @@ interface AuthContextType {
   isLoading: boolean;
   login: (email: string, password: string) => Promise<void>;
   register: (name: string, email: string, password: string, role?: string) => Promise<void>;
-  loginDemo: () => Promise<void>;
   logout: () => void;
 }
 
@@ -103,10 +102,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setUser(res.user);
   };
 
-  const loginDemo = async () => {
-    await login('demo@continuum.ai', 'password123');
-  };
-
   const logout = () => {
     void authApi.logout();
     clearAuthSession();
@@ -121,7 +116,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         isLoading,
         login,
         register,
-        loginDemo,
         logout,
       }}
     >

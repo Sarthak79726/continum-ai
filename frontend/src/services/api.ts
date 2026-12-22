@@ -518,13 +518,6 @@ export const analyticsApi = {
     api.get<DashboardStats>('/analytics', { params: projectId ? { project_id: projectId } : undefined }).then((res) => res.data),
 };
 
-export const demoApi = {
-  loadDemo: () =>
-    api.post<{ status: string; message: string; project_id: number; project_name: string }>('/demo/load').then((res) => res.data),
-  purgeDemo: () =>
-    api.delete<{ status: string; message: string }>('/demo/purge').then((res) => res.data),
-};
-
 export const settingsApi = {
   getStatus: () =>
     api.get<any>('/settings/status').then((res) => res.data),

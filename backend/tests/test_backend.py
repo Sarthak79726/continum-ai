@@ -15,7 +15,7 @@ from app.services.sample_data.generator import generate_sample_files_on_disk
 from app.services.handover_generator.pdf_exporter import generate_handover_pdf
 
 Base.metadata.create_all(bind=engine)
-ensure_demo_admin_user()
+ensure_demo_admin_user(force=True)
 client = TestClient(app)
 
 def test_cleaner_and_chunker():

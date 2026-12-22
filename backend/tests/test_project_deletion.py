@@ -472,7 +472,7 @@ def test_repeated_demo_purge_reload_and_no_auto_reseed():
                         iso_db.add(AuditLog(action="DEMO_PROJECT_DELETED", details="Deleted demo"))
                         iso_db.commit()
                         iso_db.close()
-                        _run_background_demo_seed()
+                        _run_background_demo_seed(force=True)
                         assert _startup_state["background_seed"] == "skipped_previously_deleted"
                     iso_eng.dispose()
     finally:

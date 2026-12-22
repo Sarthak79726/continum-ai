@@ -27,7 +27,7 @@ class Settings(BaseSettings):
     AI_MODEL: str = "gemini-2.5-flash"
     EMBEDDING_MODEL: str = "all-MiniLM-L6-v2"
     LOW_MEMORY_MODE: bool = False  # Set true on <=512MB RAM plans to avoid PyTorch OOM
-    AUTO_SEED_DEMO: bool = True    # Background-seeds baseline demo account/project when DB is empty
+    AUTO_SEED_DEMO: bool = False   # Disabled by default; never auto-seed synthetic demo data on live deployments
 
     # Vector Store Configuration (chroma | qdrant)
     VECTOR_STORE_PROVIDER: str = "chroma"

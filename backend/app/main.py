@@ -51,9 +51,9 @@ _startup_state = {
 }
 
 
-def ensure_demo_admin_user() -> None:
-    """Fast, idempotent single-row check ensuring demo@continuum.ai exists when AUTO_SEED_DEMO is enabled."""
-    if not settings.AUTO_SEED_DEMO:
+def ensure_demo_admin_user(force: bool = False) -> None:
+    """Fast, idempotent single-row check ensuring demo@continuum.ai exists only when AUTO_SEED_DEMO is enabled or forced in tests."""
+    if not force and not settings.AUTO_SEED_DEMO:
         _startup_state["demo_admin"] = "disabled"
         return
 
@@ -78,12 +78,12 @@ def ensure_demo_admin_user() -> None:
         db.close()
 
 
-def _run_background_demo_seed() -> None:
+def _run_background_demo_seed(force: bool = False) -> None:
     """
     Runs non-essential sample project ingestion and vector indexing in a background thread
     AFTER Uvicorn binds the listening port, preventing cloud port-scan timeouts.
     """
-    if not settings.AUTO_SEED_DEMO:
+    if not force and not settings.AUTO_SEED_DEMO:
         _startup_state["background_seed"] = "disabled"
         return
 

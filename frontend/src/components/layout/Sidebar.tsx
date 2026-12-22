@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { NavLink, useNavigate } from 'react-router-dom';
+import React from 'react';
+import { NavLink } from 'react-router-dom';
 import {
   LayoutDashboard,
   FolderGit2,
@@ -11,9 +11,7 @@ import {
   Users2,
   Settings,
   Sparkles,
-  Trash2,
   CheckCircle2,
-  Layers,
   UserCheck,
   Compass,
   GitBranch,
@@ -21,10 +19,9 @@ import {
   X,
   ChevronLeft,
   ChevronRight,
-  Loader2,
 } from 'lucide-react';
-import { demoApi, analyticsApi, employeeApi, documentApi, sourceApi, conflictApi, evidenceApi, handoverApi, reviewApi, taskApi } from '../../services/api';
-import { queryClient, queryKeys, invalidateProjectScope, removeProjectFromCache, prefetchRouteModule } from '../../lib/queryClient';
+import { analyticsApi, employeeApi, documentApi, sourceApi, conflictApi, evidenceApi, handoverApi, reviewApi, taskApi } from '../../services/api';
+import { queryClient, queryKeys, prefetchRouteModule } from '../../lib/queryClient';
 import { useAuth } from '../../context/AuthContext';
 import { useProject } from '../../context/ProjectContext';
 import { BrandLogo } from '../common/BrandLogo';
@@ -37,12 +34,8 @@ interface SidebarProps {
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, collapsed = false, onToggleCollapse, onClose }) => {
-  const navigate = useNavigate();
   const { user, isAuthenticated } = useAuth();
-  const { projects, selectedProjectId, selectedProject, refreshProjects, setSelectedProjectId } = useProject();
-  const [loadingDemo, setLoadingDemo] = useState(false);
-  const [purgingDemo, setPurgingDemo] = useState(false);
-  const [demoNotice, setDemoNotice] = useState<{ text: string; isError?: boolean } | null>(null);
+  const { selectedProjectId } = useProject();
 
   const isIncoming = user?.role === 'INCOMING_MEMBER';
 
@@ -88,64 +81,6 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, collapsed = false,
     { label: 'Team & Access', path: '/team', icon: Users2 },
     { label: 'Settings', path: '/settings', icon: Settings },
   ];
-
-  const handleLoadDemo = async () => {
-    if (loadingDemo || purgingDemo) return;
-    try {
-      setLoadingDemo(true);
-      setDemoNotice(null);
-      const res = await demoApi.loadDemo();
-      await refreshProjects();
-      invalidateProjectScope(res.project_id);
-      setSelectedProjectId(res.project_id);
-      setDemoNotice({ text: 'Demo loaded' });
-      setTimeout(() => setDemoNotice(null), 3500);
-      navigate(`/projects/${res.project_id}`);
-      onClose();
-    } catch (err: any) {
-      setDemoNotice({
-        text: err?.response?.data?.detail || 'Load failed',
-        isError: true,
-      });
-    } finally {
-      setLoadingDemo(false);
-    }
-  };
-
-  const handlePurgeDemo = async () => {
-    if (purgingDemo || loadingDemo) return;
-    if (!window.confirm('Remove synthetic demonstration project from your workspace?')) return;
-    try {
-      setPurgingDemo(true);
-      setDemoNotice(null);
-      const demoIds = projects.filter((p) => p.is_demo).map((p) => p.id);
-      const wasDemoActive = Boolean(selectedProject?.is_demo);
-      await demoApi.purgeDemo();
-      for (const did of demoIds) {
-        removeProjectFromCache(queryClient, did);
-      }
-      if (selectedProjectId && !demoIds.includes(selectedProjectId)) {
-        invalidateProjectScope(selectedProjectId);
-      } else {
-        invalidateProjectScope(null);
-      }
-      const updated = await refreshProjects();
-      if (wasDemoActive || (selectedProjectId && demoIds.includes(selectedProjectId))) {
-        setSelectedProjectId(updated[0]?.id ?? null);
-      }
-      setDemoNotice({ text: 'Demo removed' });
-      setTimeout(() => setDemoNotice(null), 3500);
-      navigate('/projects');
-      onClose();
-    } catch (err: any) {
-      setDemoNotice({
-        text: err?.response?.data?.detail || 'Remove failed',
-        isError: true,
-      });
-    } finally {
-      setPurgingDemo(false);
-    }
-  };
 
   return (
     <>
@@ -311,53 +246,6 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, collapsed = false,
             })}
           </div>
         </nav>
-
-        {/* Demo Sandbox Controls (hidden for Incoming Members or collapsed) */}
-        {!isIncoming && !collapsed && (
-          <div className="p-3 border-t border-slate-800 bg-slate-950/40">
-            <div className="p-2.5 rounded-lg bg-slate-800/80 border border-slate-700/60 text-xs">
-              <div className="flex items-center justify-between mb-1.5 gap-2">
-                <span className="text-[11px] font-semibold text-slate-200 flex items-center gap-1.5">
-                  <Layers className="w-3.5 h-3.5 text-teal-400" />
-                  Sample Sandbox
-                </span>
-                {demoNotice && (
-                  <span
-                    className={`text-[10px] font-mono ${
-                      demoNotice.isError ? 'text-rose-400' : 'text-teal-400'
-                    }`}
-                  >
-                    {demoNotice.text}
-                  </span>
-                )}
-              </div>
-              <p className="text-[10px] text-slate-400 leading-tight mb-2.5">
-                Isolated synthetic Smart Campus demo project for evaluation without touching real repos.
-              </p>
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={handleLoadDemo}
-                  disabled={loadingDemo || purgingDemo}
-                  className="flex-1 py-1 px-2 bg-teal-700 hover:bg-teal-600 text-white rounded text-[11px] font-medium transition-colors flex items-center justify-center gap-1 shadow-xs disabled:opacity-50"
-                >
-                  <Sparkles className="w-3 h-3" />
-                  {loadingDemo ? 'Loading...' : 'Load Demo'}
-                </button>
-                <button
-                  type="button"
-                  onClick={handlePurgeDemo}
-                  disabled={loadingDemo || purgingDemo}
-                  title={purgingDemo ? 'Removing Demo Data...' : 'Purge Demo Data'}
-                  aria-label="Purge Demo Data"
-                  className="p-1 text-slate-400 hover:text-rose-400 rounded hover:bg-slate-700/50 transition-colors disabled:opacity-50"
-                >
-                  {purgingDemo ? <Loader2 className="w-3.5 h-3.5 animate-spin text-rose-400" /> : <Trash2 className="w-3.5 h-3.5" />}
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
       </aside>
     </>
   );
