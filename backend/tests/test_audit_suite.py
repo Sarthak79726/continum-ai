@@ -65,6 +65,14 @@ def admin_user(db_session: Session):
         db_session.refresh(admin)
     return admin
 
+
+def _get_sample_project_id(db_session: Session, admin_user: User) -> int:
+    projects = list_projects(db=db_session, current_user=admin_user)
+    sample = next((p for p in projects if "smart campus" in p.name.lower() or getattr(p, "is_demo", False)), None)
+    if sample is None:
+        sample = load_sample_dataset(db_session, admin_user)
+    return sample.id
+
 def test_1_user_registration_and_login(db_session: Session):
     unique_email = f"engineer_{uuid.uuid4().hex[:6]}@continuum.ai"
     reg_data = UserRegister(
@@ -174,9 +182,7 @@ def test_5_ai_knowledge_reconstruction_pipeline(db_session: Session, admin_user:
     assert len(decisions) >= 1
 
 def test_6_evidence_verifier_grounding_rules(db_session: Session, admin_user: User):
-    projects = list_projects(db=db_session, current_user=admin_user)
-    assert len(projects) >= 1
-    proj_id = projects[0].id
+    proj_id = _get_sample_project_id(db_session, admin_user)
 
     verifier = EvidenceVerifier(db_session, proj_id)
 
@@ -213,8 +219,7 @@ def test_7_evidence_verifier_conflicts_detection(db_session: Session):
     assert "Contradiction detected" in conflicts[0]["question"]
 
 def test_8_knowledge_graph_generation(db_session: Session, admin_user: User):
-    projects = list_projects(db=db_session, current_user=admin_user)
-    proj_id = projects[0].id
+    proj_id = _get_sample_project_id(db_session, admin_user)
 
     graph = get_project_knowledge_graph(proj_id, db=db_session, current_user=admin_user)
     assert len(graph.nodes) >= 3
@@ -225,8 +230,7 @@ def test_8_knowledge_graph_generation(db_session: Session, admin_user: User):
     assert "task" in node_types
 
 def test_9_handover_report_and_approval_workflow(db_session: Session, admin_user: User):
-    projects = list_projects(db=db_session, current_user=admin_user)
-    proj_id = projects[0].id
+    proj_id = _get_sample_project_id(db_session, admin_user)
 
     ho_in = HandoverCreate(
         title="Comprehensive Production Handover Dossier",
@@ -242,8 +246,7 @@ def test_9_handover_report_and_approval_workflow(db_session: Session, admin_user
     assert len(approved.reviews) >= 1
 
 def test_10_pdf_export_generation(db_session: Session, admin_user: User):
-    projects = list_projects(db=db_session, current_user=admin_user)
-    proj_id = projects[0].id
+    proj_id = _get_sample_project_id(db_session, admin_user)
     reports = db_session.query(HandoverReport).filter(HandoverReport.project_id == proj_id).all()
     assert len(reports) >= 1
 
@@ -290,15 +293,13 @@ def test_12_settings_and_audit_logs(db_session: Session, admin_user: User):
     status_data = get_system_settings_status(current_user=admin_user)
     assert status_data["ai_engine"]["provider"] == "demo"
 
-    projects = list_projects(db=db_session, current_user=admin_user)
-    proj_id = projects[0].id
+    proj_id = _get_sample_project_id(db_session, admin_user)
     logs = get_project_audit_logs(proj_id, db=db_session, current_user=admin_user)
     assert len(logs) >= 1
     assert any("RECONSTRUCTION" in log["action"] or "PROJECT" in log["action"] for log in logs)
 
 def test_13_employee_passport_and_reconstruction(db_session: Session, admin_user: User):
-    projects = list_projects(db=db_session, current_user=admin_user)
-    proj_id = projects[0].id
+    proj_id = _get_sample_project_id(db_session, admin_user)
     employees = list_project_employees(proj_id, db=db_session, current_user=admin_user)
     assert len(employees) >= 1
 
@@ -313,8 +314,7 @@ def test_13_employee_passport_and_reconstruction(db_session: Session, admin_user
     assert len(passport["continuation_plan"]) >= 1
 
 def test_14_handover_initiation_and_acknowledgement(db_session: Session, admin_user: User):
-    projects = list_projects(db=db_session, current_user=admin_user)
-    proj_id = projects[0].id
+    proj_id = _get_sample_project_id(db_session, admin_user)
     employees = list_project_employees(proj_id, db=db_session, current_user=admin_user)
     rahul = next((e for e in employees if "rahul" in e.name.lower()), employees[0])
     maya = next((e for e in employees if "maya" in e.name.lower()), employees[-1])
@@ -345,8 +345,7 @@ def test_14_handover_initiation_and_acknowledgement(db_session: Session, admin_u
         assert toggled.is_completed != initial_completed
 
 def test_15_source_connection_and_conflicts(db_session: Session, admin_user: User):
-    projects = list_projects(db=db_session, current_user=admin_user)
-    proj_id = projects[0].id
+    proj_id = _get_sample_project_id(db_session, admin_user)
 
     sources = list_project_sources(proj_id, db=db_session, current_user=admin_user)
     assert len(sources) >= 1
@@ -366,8 +365,7 @@ def test_15_source_connection_and_conflicts(db_session: Session, admin_user: Use
     assert resolved.resolved_by == admin_user.name
 
 def test_16_ask_project_ai_grounded_rag(db_session: Session, admin_user: User):
-    projects = list_projects(db=db_session, current_user=admin_user)
-    proj_id = projects[0].id
+    proj_id = _get_sample_project_id(db_session, admin_user)
     employees = list_project_employees(proj_id, db=db_session, current_user=admin_user)
     rahul = next((e for e in employees if "rahul" in e.name.lower()), employees[0])
 
