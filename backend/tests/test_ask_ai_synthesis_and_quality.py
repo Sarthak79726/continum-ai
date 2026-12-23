@@ -12,15 +12,20 @@ from app.core.security import create_access_token, get_password_hash
 from app.database.session import SessionLocal
 from app.main import app
 from app.models.all_models import (
+    BugClassification,
+    BugDebtItem,
     Document,
     DocumentChunk,
     DocumentStatus,
+    PriorityLevel,
     SourceConnection,
     User,
     UserRole,
 )
+from app.services.ai_engine.ask_project_ai import _normalize_endpoint_items
 from app.services.ai_engine.provider import GeminiProvider
 from app.services.code_analysis.analyzer import analyze_repository_files
+from app.services.sources.github_service import extract_static_code_signals
 
 
 def _build_smart_review_report_pdf(path: str) -> None:
@@ -341,6 +346,128 @@ def test_gemini_fast_failover_on_timeout_and_ask_ai_synthesis_six_questions(monk
             assert "**Supporting Evidence:**" not in fb_res["answer"]
             assert "### Sources" in fb_res["answer"]
             assert any(c["title"] == "main.py" and "main.py:" in c["reference"] for c in fb_res["citations"])
+
+        # 3. Verify API endpoint AST normalization & trailing-slash deduplication (never 'GET None in None:309')
+        multi_alias_files = {
+            "main.py": "\n".join([
+                "from fastapi import FastAPI",
+                "app = FastAPI()",
+                "@app.get('/health')",
+                "@app.get('/health/')",
+                "@app.get('/api/health')",
+                "@app.get('/api/health/')",
+                "def health_check():",
+                "    return {'ok': True}",
+            ])
+        }
+        signals = extract_static_code_signals(multi_alias_files, ["main.py"])
+        assert len(signals["endpoints"]) == 2  # /health and /api/health collapsed cleanly without trailing-slash duplicates
+        norm_eps = _normalize_endpoint_items(signals["endpoints"])
+        assert len(norm_eps) == 1
+        assert norm_eps[0]["method"] == "GET"
+        assert norm_eps[0]["paths"] == ["/health", "/api/health"]
+        assert norm_eps[0]["file_path"] == "main.py"
+
+        # Seed repetitive test coverage debt + real bug + alias AST endpoints into project to inspect long handover prompt
+        from sqlalchemy.orm.attributes import flag_modified
+        conn_row = db.query(SourceConnection).filter(SourceConnection.project_id == proj_id).first()
+        conn_meta = dict(conn_row.metadata_json or {})
+        new_inv = dict(conn_meta.get("code_inventory") or {})
+        new_inv["endpoints"] = [
+            {"method": "GET", "endpoint_path": "/health", "backend_module": "main.py", "handler": "health_check", "line_number": 309},
+            {"method": "GET", "endpoint_path": "/health/", "backend_module": "main.py", "handler": "health_check", "line_number": 309},
+            {"method": "GET", "endpoint_path": None, "backend_module": None, "line_number": 309},
+            {"method": "POST", "endpoint_path": "/analyze/single", "backend_module": "main.py", "handler": "analyze_single_review", "line_number": 332},
+        ]
+        conn_meta["code_inventory"] = new_inv
+        conn_row.metadata_json = conn_meta
+        flag_modified(conn_row, "metadata_json")
+        db.add_all([
+            BugDebtItem(
+                project_id=proj_id,
+                issue_code="DEBT-10",
+                title="Verify automated test coverage for main.py",
+                description="Coverage check",
+                classification=BugClassification.NEEDS_INVESTIGATION.value,
+                severity=PriorityLevel.LOW.value,
+                file_path="main.py",
+                affected_module="Backend",
+            ),
+            BugDebtItem(
+                project_id=proj_id,
+                issue_code="DEBT-11",
+                title="Verify automated test coverage for ml_trainer.py",
+                description="Coverage check",
+                classification=BugClassification.NEEDS_INVESTIGATION.value,
+                severity=PriorityLevel.LOW.value,
+                file_path="ml_trainer.py",
+                affected_module="ML",
+            ),
+            BugDebtItem(
+                project_id=proj_id,
+                issue_code="BUG-1",
+                title="Batch CSV upload fails on UTF-16 BOM encoding",
+                description="Confirmed parser failure on UTF-16 files.",
+                classification=BugClassification.CONFIRMED_UNRESOLVED.value,
+                severity=PriorityLevel.HIGH.value,
+                affected_module="Document Ingestion",
+                file_path="main.py",
+                line_number=531,
+                evidence_snippet="UnicodeDecodeError observed on UTF-16 CSV upload",
+            ),
+        ])
+        db.commit()
+
+        long_handover_q = (
+            "Provide a complete technical handover for Smart Review Analyzer: explain the overall architecture, "
+            "all verified API endpoints, how SQLite persistence works, which NLP and ML techniques are implemented, "
+            "confirmed bugs vs technical debt, and Day-1 successor onboarding priorities."
+        )
+        long_prompts = []
+
+        def _long_mock_post(url, headers=None, json=None):
+            long_prompts.append(json)
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": (
+                                            "## Smart Review Analyzer Handover\n\n"
+                                            "### Architecture\n"
+                                            "```mermaid\nflowchart TD\n  API[\"FastAPI main.py\"] --> NLP[\"nlp_engine.py\"]\n```\n\n"
+                                            "### Verified API Endpoints\n- `GET /health` (`main.py:309`)\n- `POST /analyze/single` (`main.py:332`)\n\n"
+                                            "### Confirmed Bugs vs Investigation Tasks\n"
+                                            "- **Confirmed:** Batch CSV UTF-16 BOM failure (`main.py:531`).\n"
+                                            "- **Coverage check (not a bug):** Direct test mapping for `main.py` and `ml_trainer.py`.\n\n"
+                                            "### Sources\n- `main.py` — main.py:309, 332, 531"
+                                        )
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+            )
+
+        with patch("app.services.ai_engine.provider.httpx.Client") as mock_cls:
+            mock_cls.return_value.__enter__.return_value.post.side_effect = _long_mock_post
+            long_res = client.post(
+                "/api/ai/ask",
+                json={"project_id": proj_id, "question": long_handover_q, "role_scope": "ALL"},
+                headers=headers,
+            ).json()
+
+        assert long_res["evidence_coverage"]["llm_request_status"] == "success"
+        assert len(long_res["evidence_coverage"]["subtopics_evaluated"]) >= 3
+        long_prompt_blob = long_prompts[0]["contents"][-1]["parts"][0]["text"]
+        assert "GET None in None" not in long_prompt_blob
+        assert "/health" in long_prompt_blob and "main.py:309" in long_prompt_blob
+        assert "[CONFIRMED UNRESOLVED BUGS]" in long_prompt_blob
+        assert "[UNVERIFIED TEST COVERAGE (NOT CONFIRMED APPLICATION BUGS)]" in long_prompt_blob
     finally:
         settings.AI_PROVIDER, settings.AI_API_KEY, settings.AI_MODEL = orig_prov, orig_key, orig_model
         try:

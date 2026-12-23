@@ -35,6 +35,26 @@ def _tokenize_search_text(text: str) -> List[str]:
     return tokens
 
 
+def _is_low_signal_boilerplate_chunk(text: str) -> bool:
+    """Detects pure table-of-contents, HTML badge blocks, or bare section headings lacking substance."""
+    txt = (text or "").strip()
+    if not txt:
+        return True
+    if txt.startswith("<div") and "img.shields.io" in txt and len(txt) < 900:
+        return True
+    non_empty = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+    if non_empty and all(
+        re.match(r"^(?:#{1,4}\s+|(?:\d+\.)?\s*\[[^\]]+\]\(#[^)]+\)|---+|\[!\[.*\])$", ln)
+        for ln in non_empty
+    ):
+        return True
+    # Bare 1-2 line heading with under 8 words of real content
+    stripped_no_hdr = re.sub(r"^#{1,4}\s+.*$", "", txt, flags=re.M).strip()
+    if not stripped_no_hdr or len(stripped_no_hdr.split()) < 5:
+        return True
+    return False
+
+
 class ProjectRetriever:
     def __init__(self, db: Session, project_id: int):
         self.db = db
@@ -310,6 +330,10 @@ class ProjectRetriever:
                 meta_boost -= 0.15
 
             v_sc = float(cand.get("vector_score") or 0.0)
+            # Penalize pure TOC / badge boilerplate / bare heading chunks so real technical content outranks them
+            if _is_low_signal_boilerplate_chunk(cand.get("text") or ""):
+                meta_boost -= 0.25
+
             # Combine semantic vector + weighted lexical + bigram + metadata relevance
             combined = (0.35 * v_sc) + (0.65 * kw_score) + bigram_boost + meta_boost
             if matched_terms == 0 and v_sc < 0.25 and not explicit_doc_hits:
@@ -400,6 +424,188 @@ class ProjectRetriever:
             "total_retrieval_ms": round((time.perf_counter() - t_total) * 1000.0, 1),
         }
         return deduped_out
+
+    def retrieve_for_subtopics(
+        self,
+        subtopics: List[Tuple[str, str]],
+        per_topic_k: int = 3,
+        max_total: int = 10,
+        contributor_files: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Retrieves balanced, deduplicated evidence across decomposed subtopics of a comprehensive question
+        while loading project Document & DocumentChunk records only once to minimize database latency.
+        """
+        if not subtopics:
+            return []
+        if len(subtopics) == 1:
+            return self.retrieve_relevant_chunks(
+                query=subtopics[0][1],
+                top_k=max_total,
+                contributor_files=contributor_files,
+            )
+
+        t_total = time.perf_counter()
+        t_db = time.perf_counter()
+        live_docs = (
+            self.db.query(Document)
+            .filter(Document.project_id == self.project_id)
+            .order_by(Document.id.desc())
+            .all()
+        )
+        db_ms = (time.perf_counter() - t_db) * 1000.0
+        if not live_docs:
+            self.last_timings_ms = {"vector_search_ms": 0.0, "db_query_ms": round(db_ms, 1), "lexical_rank_ms": 0.0, "total_retrieval_ms": round((time.perf_counter() - t_total) * 1000.0, 1)}
+            return []
+
+        doc_by_id: Dict[int, Document] = {d.id: d for d in live_docs}
+        live_doc_ids = set(doc_by_id.keys())
+        uploaded_doc_ids = [d.id for d in live_docs if not (d.filename or "").startswith("[GitHub] ")]
+        github_doc_ids = [d.id for d in live_docs if (d.filename or "").startswith("[GitHub] ")]
+
+        all_scan_chunks: List[DocumentChunk] = []
+        t_db2 = time.perf_counter()
+        if uploaded_doc_ids:
+            all_scan_chunks.extend(
+                self.db.query(DocumentChunk)
+                .filter(DocumentChunk.project_id == self.project_id, DocumentChunk.document_id.in_(uploaded_doc_ids))
+                .order_by(DocumentChunk.document_id.desc(), DocumentChunk.chunk_index.asc())
+                .limit(250)
+                .all()
+            )
+        if github_doc_ids:
+            all_scan_chunks.extend(
+                self.db.query(DocumentChunk)
+                .filter(DocumentChunk.project_id == self.project_id, DocumentChunk.document_id.in_(github_doc_ids))
+                .order_by(DocumentChunk.document_id.asc(), DocumentChunk.chunk_index.asc())
+                .limit(150)
+                .all()
+            )
+        db_ms += (time.perf_counter() - t_db2) * 1000.0
+
+        # Single combined semantic search across all subtopics
+        t_vec = time.perf_counter()
+        combined_query = " ".join(q for _, q in subtopics)[:500]
+        try:
+            vector_hits = vector_store.search(project_id=self.project_id, query=combined_query, n_results=max(16, max_total * 2))
+        except Exception:
+            vector_hits = []
+        vec_ms = (time.perf_counter() - t_vec) * 1000.0
+
+        vec_scores: Dict[str, float] = {}
+        for hit in vector_hits:
+            hit_doc_raw = (hit.get("metadata") or {}).get("document_id")
+            try:
+                hit_doc_id = int(hit_doc_raw) if hit_doc_raw is not None else None
+            except (TypeError, ValueError):
+                hit_doc_id = None
+            if hit_doc_id is None or hit_doc_id not in live_doc_ids:
+                continue
+            cid = str(hit.get("chunk_id") or "")
+            vec_scores[cid] = max(vec_scores.get(cid, 0.0), max(0.0, min(1.0, float(hit.get("score") or 0.0))))
+
+        t_rank = time.perf_counter()
+        contrib_paths = [p.lower() for p in (contributor_files or []) if p]
+        doc_freq: Dict[str, int] = {}
+        chunk_rows: List[Dict[str, Any]] = []
+        for ch in all_scan_chunks:
+            d_obj = doc_by_id.get(ch.document_id)
+            if not d_obj:
+                continue
+            fname = d_obj.filename or "Document"
+            txt = ch.extracted_text or ""
+            raw_hay = f"{fname} {ch.section_title or ''} {txt}"
+            norm_hay = re.sub(r"(?<=\d),(?=\d)", "", raw_hay.lower())
+            toks = set(_tokenize_search_text(raw_hay))
+            for t in toks:
+                doc_freq[t] = doc_freq.get(t, 0) + 1
+            chunk_rows.append({
+                "chunk_id": ch.id,
+                "chunk_index": ch.chunk_index or 0,
+                "document_id": ch.document_id,
+                "document_name": fname,
+                "file_type": (d_obj.file_type or "").lower(),
+                "is_uploaded": not fname.startswith("[GitHub] "),
+                "page_number": ch.page_number or 1,
+                "section_title": ch.section_title,
+                "text": txt,
+                "vector_score": round(vec_scores.get(str(ch.id), 0.0), 4),
+                "_toks": toks,
+                "_norm_hay": norm_hay,
+                "_low_signal": _is_low_signal_boilerplate_chunk(txt),
+            })
+
+        total_n = max(1, len(chunk_rows))
+        selected_by_id: Dict[str, Dict[str, Any]] = {}
+        seen_sigs: Set[str] = set()
+
+        for topic_label, sub_q in subtopics:
+            q_toks_list = _tokenize_search_text(sub_q)
+            q_toks = set(q_toks_list)
+            q_bigrams = {
+                f"{q_toks_list[i]} {q_toks_list[i + 1]}"
+                for i in range(len(q_toks_list) - 1)
+                if q_toks_list[i] != q_toks_list[i + 1]
+            }
+            scored_topic: List[Tuple[float, Dict[str, Any], int]] = []
+            for row in chunk_rows:
+                idf_sum = 0.0
+                idf_max = 0.0
+                matched = 0
+                for t in q_toks:
+                    idf = math.log((total_n + 1.0) / (doc_freq.get(t, 0) + 1.0)) + 0.5
+                    idf_max += idf
+                    if t in row["_toks"]:
+                        idf_sum += idf
+                        matched += 1
+                kw_sc = (idf_sum / idf_max) if idf_max > 0 else 0.0
+                bg_hits = sum(1 for bg in q_bigrams if bg in row["_norm_hay"])
+                meta_b = 0.0
+                fname_low = row["document_name"].lower()
+                if "__repo_architecture_intelligence" in fname_low:
+                    meta_b -= 0.06
+                if row["_low_signal"]:
+                    meta_b -= 0.25
+                if contrib_paths and any(cp in fname_low for cp in contrib_paths):
+                    meta_b += 0.16
+                if not row["is_uploaded"] and not "__repo_architecture" in fname_low and matched >= 1:
+                    meta_b += 0.08
+                sc = max(0.0, (0.30 * row["vector_score"]) + (0.70 * kw_sc) + min(0.32, 0.15 * bg_hits) + meta_b)
+                if matched > 0 or row["vector_score"] >= 0.30:
+                    scored_topic.append((sc, row, matched))
+
+            scored_topic.sort(key=lambda pair: (pair[0], pair[2]), reverse=True)
+            picked = 0
+            for sc, row, matched in scored_topic:
+                sig = re.sub(r"\s+", " ", row["text"].strip().lower())[:150]
+                key = str(row["chunk_id"])
+                if key in selected_by_id:
+                    selected_by_id[key].setdefault("matched_subtopics", []).append(topic_label)
+                    continue
+                if sig in seen_sigs:
+                    continue
+                seen_sigs.add(sig)
+                clean_copy = {k: v for k, v in row.items() if not k.startswith("_")}
+                clean_copy["keyword_score"] = round(sc, 4)
+                clean_copy["matched_terms"] = matched
+                clean_copy["score"] = round(sc, 4)
+                clean_copy["matched_subtopics"] = [topic_label]
+                selected_by_id[key] = clean_copy
+                picked += 1
+                if picked >= per_topic_k or len(selected_by_id) >= max_total:
+                    break
+            if len(selected_by_id) >= max_total:
+                break
+
+        out_list = sorted(selected_by_id.values(), key=lambda r: float(r.get("score") or 0.0), reverse=True)[:max_total]
+        rank_ms = (time.perf_counter() - t_rank) * 1000.0
+        self.last_timings_ms = {
+            "vector_search_ms": round(vec_ms, 1),
+            "db_query_ms": round(db_ms, 1),
+            "lexical_rank_ms": round(rank_ms, 1),
+            "total_retrieval_ms": round((time.perf_counter() - t_total) * 1000.0, 1),
+        }
+        return out_list
 
     def format_context_for_prompt(self, chunks: List[Dict[str, Any]]) -> str:
         """

@@ -1,4 +1,5 @@
 import React from 'react';
+import { MermaidDiagram } from './MermaidDiagram';
 
 interface MarkdownRendererProps {
   content: string;
@@ -218,6 +219,10 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ content, cla
       }
       if (idx < lines.length && lines[idx].trim().startsWith('```')) {
         idx += 1;
+      }
+      if (lang.toLowerCase() === 'mermaid') {
+        blocks.push(<MermaidDiagram key={`blk-${blockKey++}`} code={codeLines.join('\n')} />);
+        continue;
       }
       blocks.push(
         <div

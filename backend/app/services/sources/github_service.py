@@ -227,13 +227,27 @@ def extract_static_code_signals(files_content: Dict[str, str], tree_paths: List[
 
     ast_result = analyze_repository_files(files_content, tree_paths)
 
-    endpoints = [
-        {
-            "method": str(ep.get("method", "GET"))[:10],
-            "endpoint_path": str(ep.get("path", "/"))[:255],
-            "backend_module": str(ep.get("file_path", "api"))[:100],
+    endpoints: List[Dict[str, Any]] = []
+    seen_ep_keys: set = set()
+    for ep in ast_result.get("api_endpoints", []):
+        raw_path = str(ep.get("path") or ep.get("endpoint_path") or "/").strip()
+        canon_path = raw_path.rstrip("/") or "/"
+        method_u = str(ep.get("method") or "GET").upper()[:10]
+        mod_file = str(ep.get("file_path") or ep.get("backend_module") or "api")
+        line_no = ep.get("line_number")
+        dedup_key = (method_u, canon_path, mod_file, line_no)
+        if dedup_key in seen_ep_keys:
+            continue
+        seen_ep_keys.add(dedup_key)
+        src_ref = f"{mod_file}:{line_no}" if line_no else mod_file
+        endpoints.append({
+            "method": method_u,
+            "path": canon_path[:255],
+            "endpoint_path": canon_path[:255],
+            "file_path": mod_file[:255],
+            "backend_module": mod_file[:100],
             "handler": ep.get("handler", "handler"),
-            "line_number": ep.get("line_number"),
+            "line_number": line_no,
             "request_params": ep.get("request_params") or {},
             "request_body": ep.get("request_body") or {},
             "response_structure": ep.get("response_structure") or {},
@@ -245,15 +259,9 @@ def extract_static_code_signals(files_content: Dict[str, str], tree_paths: List[
             "database_tables": ep.get("database_tables") or [],
             "test_coverage_status": ep.get("test_coverage_status", "MISSING_TESTS"),
             "implementation_status": ep.get("implementation_status", "COMPLETED"),
-            "source_reference": (
-                f"{ep.get('file_path')}:{ep.get('line_number')}"
-                if ep.get("line_number")
-                else ep.get("file_path", "")
-            )[:255],
-            "description": str(ep.get("description") or f"Route discovered in {ep.get('file_path', '')}")[:500],
-        }
-        for ep in ast_result.get("api_endpoints", [])
-    ]
+            "source_reference": src_ref[:255],
+            "description": str(ep.get("description") or f"Route discovered in {mod_file}")[:500],
+        })
 
     schemas = [
         {

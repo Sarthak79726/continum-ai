@@ -73,6 +73,7 @@ class GeminiProvider(BaseLLMProvider):
     provider_name = "gemini"
     analysis_mode = "llm_verified"
     _models_cache: Dict[str, tuple[float, List[str]]] = {}
+    _reroute_cache: Dict[str, tuple[float, str]] = {}
 
     def __init__(self, api_key: str, model: str = "gemini-2.5-flash", retry_backoff_base: float = 0.6):
         self.api_key = (api_key or "").strip()
@@ -82,6 +83,7 @@ class GeminiProvider(BaseLLMProvider):
         self.last_parse_ms: float = 0.0
         self.last_discovery_ms: float = 0.0
         self.last_models_tried: List[Dict[str, Any]] = []
+        self.last_rerouted_from: Optional[str] = None
 
     def _classify_http_failure(self, status_code: int, body_text: str) -> tuple[str, str, bool]:
         low = (body_text or "").lower()
@@ -201,6 +203,7 @@ class GeminiProvider(BaseLLMProvider):
         self.last_parse_ms = 0.0
         self.last_discovery_ms = 0.0
         self.last_models_tried = []
+        self.last_rerouted_from = None
         if not self.api_key:
             self.last_call_status = "error"
             self.last_error_code = "provider_not_configured"
@@ -208,6 +211,15 @@ class GeminiProvider(BaseLLMProvider):
             self.fallback_reason = self.last_error
             self.analysis_mode = "deterministic_fallback"
             return None
+
+        # Reuse recently verified healthy fallback model in production when configured model timed out / 404'd
+        if allow_dynamic_model_discovery and not os.environ.get("PYTEST_CURRENT_TEST"):
+            import hashlib
+            rk = f"{hashlib.sha256(self.api_key.encode('utf-8')).hexdigest()[:10]}:{self.model}"
+            cached_reroute = self._reroute_cache.get(rk)
+            if cached_reroute and (time.monotonic() - cached_reroute[0]) < 300.0 and cached_reroute[1] != self.model:
+                self.last_rerouted_from = self.model
+                self.model = cached_reroute[1]
 
         contents = []
         for m in messages:
@@ -224,9 +236,9 @@ class GeminiProvider(BaseLLMProvider):
             "contents": contents,
             "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens},
         }
-        eff_read_timeout = float(_read_timeout) if _read_timeout is not None else (7.0 if allow_dynamic_model_discovery else 25.0)
+        eff_read_timeout = float(_read_timeout) if _read_timeout is not None else (7.5 if allow_dynamic_model_discovery else 25.0)
         eff_max_attempts = max(1, int(_max_attempts)) if _max_attempts is not None else (2 if allow_dynamic_model_discovery else 3)
-        deadline = _deadline_monotonic if _deadline_monotonic is not None else (time.monotonic() + (20.0 if allow_dynamic_model_discovery else 60.0))
+        deadline = _deadline_monotonic if _deadline_monotonic is not None else (time.monotonic() + (30.0 if allow_dynamic_model_discovery else 60.0))
         t0 = time.perf_counter()
 
         last_code = "provider_temporarily_unavailable"
@@ -355,13 +367,18 @@ class GeminiProvider(BaseLLMProvider):
                         temperature=temperature,
                         max_tokens=max_tokens,
                         allow_dynamic_model_discovery=False,
-                        _read_timeout=min(8.0, max(3.0, deadline - time.monotonic())),
+                        _read_timeout=min(20.0, max(6.0, deadline - time.monotonic())),
                         _max_attempts=1,
                         _deadline_monotonic=deadline,
                     )
                     primary_api_ms = round(primary_api_ms + self.last_api_request_ms, 1)
                     primary_tried.extend(self.last_models_tried)
                     if alt_reply is not None:
+                        self.last_rerouted_from = primary_model
+                        if not os.environ.get("PYTEST_CURRENT_TEST"):
+                            import hashlib
+                            rk = f"{hashlib.sha256(self.api_key.encode('utf-8')).hexdigest()[:10]}:{primary_model}"
+                            self._reroute_cache[rk] = (time.monotonic(), self.model)
                         self.last_api_request_ms = primary_api_ms
                         self.last_discovery_ms = disc_ms_total
                         self.last_models_tried = primary_tried
@@ -374,10 +391,14 @@ class GeminiProvider(BaseLLMProvider):
                         "request_timeout",
                     ):
                         break
+            tried_desc = ", ".join(
+                f"{t.get('model')}:{t.get('status')}/{t.get('code')}({t.get('ms')}ms)"
+                for t in primary_tried
+            )
             self.model = primary_model
             self.last_call_status = "error"
             self.last_error_code = last_code
-            self.last_error = last_detail
+            self.last_error = f"{last_detail} Models tried: [{tried_desc}]" if tried_desc else last_detail
             self.last_http_status = last_http
             self.last_latency_ms = round((time.perf_counter() - t0) * 1000, 1) if primary_tried else primary_latency
             self.last_api_request_ms = primary_api_ms

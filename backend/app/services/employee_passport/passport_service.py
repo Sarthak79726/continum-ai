@@ -224,8 +224,15 @@ class EmployeePassportService:
             APIEndpointRecord.project_id == project_id,
             APIEndpointRecord.employee_id == employee.id,
         ).count() == 0:
+            seen_ep_sigs: Set[Tuple[str, str, str]] = set()
             for ep in repo_endpoints[:80]:
-                mod_path = ep.get("backend_module") or ""
+                mod_path = ep.get("backend_module") or ep.get("file_path") or ""
+                ep_path = (ep.get("endpoint_path") or ep.get("path") or "/").strip().rstrip("/") or "/"
+                method_u = (ep.get("method") or "GET").upper()[:10]
+                sig_ep = (method_u, ep_path, mod_path)
+                if sig_ep in seen_ep_sigs:
+                    continue
+                seen_ep_sigs.add(sig_ep)
                 handler_name = (ep.get("handler") or "").lower()
                 verified_owner = (
                     mod_path in seen_files
@@ -235,11 +242,12 @@ class EmployeePassportService:
                 if not verified_owner and not single_or_top_owner:
                     continue
                 attribution_note = "[VERIFIED AST + commit attribution]" if verified_owner else "[AI-INFERRED repository attribution]"
+                src_ref = ep.get("source_reference") or (f"{mod_path}:{ep.get('line_number')}" if ep.get("line_number") else mod_path)
                 db.add(APIEndpointRecord(
                     project_id=project_id,
                     employee_id=employee.id,
-                    method=(ep.get("method") or "GET")[:10],
-                    endpoint_path=(ep.get("endpoint_path") or "/")[:255],
+                    method=method_u,
+                    endpoint_path=ep_path[:255],
                     description=f"{attribution_note} {ep.get('description') or ''}".strip(),
                     backend_module=mod_path[:100] or "repository",
                     request_params=ep.get("request_params") or {},
@@ -250,7 +258,7 @@ class EmployeePassportService:
                     database_tables=ep.get("database_tables") or [],
                     test_coverage_status=(ep.get("test_coverage_status") or "MISSING_TESTS")[:50],
                     implementation_status=(ep.get("implementation_status") or "COMPLETED")[:50],
-                    source_reference=(ep.get("source_reference") or mod_path)[:255],
+                    source_reference=(src_ref or mod_path)[:255],
                 ))
 
         # 3. Database schemas ONLY if real SQLAlchemy / SQL models were detected in repo files
@@ -313,6 +321,7 @@ class EmployeePassportService:
         ).count()
         if existing_bugs == 0:
             code_idx = 0
+            seen_debt_sigs: Set[Tuple[str, str]] = set()
             file_cov_map: Dict[str, str] = code_inventory.get("file_test_coverage") or {}
 
             # 5A. Incomplete stubs (NotImplementedError / empty pass) in contributor-owned or small-team files
@@ -365,12 +374,16 @@ class EmployeePassportService:
             for c in emp_commits:
                 msg_line = (c.message or "").splitlines()[0]
                 if re.search(r"\b(fix|bug|workaround|hack|todo|hotfix)\b", msg_line, re.I) and not c.has_tests and code_idx < 4:
-                    code_idx += 1
                     code_changed = [
                         f for f in (c.changed_files or [])
                         if not f.lower().endswith((".md", ".txt", ".rst"))
                     ]
                     first_file = (code_changed[0] if code_changed else (c.changed_files[0] if c.changed_files else None))
+                    debt_sig = ("fix_commit", f"{first_file or ''}:{msg_line.lower()[:60]}")
+                    if debt_sig in seen_debt_sigs:
+                        continue
+                    seen_debt_sigs.add(debt_sig)
+                    code_idx += 1
                     affected_mods = _infer_modules_from_files(code_changed, msg_line) if code_changed else (c.affected_modules or ["Repository"])
                     db.add(BugDebtItem(
                         project_id=project_id,
@@ -396,6 +409,9 @@ class EmployeePassportService:
             for fpath in touched_files[:6]:
                 low_f = fpath.lower()
                 if low_f.endswith((".py", ".ts", ".tsx", ".js")) and "test" not in low_f and code_idx < 4:
+                    debt_sig = ("coverage", fpath.lower())
+                    if debt_sig in seen_debt_sigs:
+                        continue
                     ast_cov = file_cov_map.get(fpath)
                     if ast_cov in ("COVERED", "PARTIALLY_TESTED"):
                         continue
@@ -404,6 +420,7 @@ class EmployeePassportService:
                         for tp in tree_paths
                     )
                     if not matching_test:
+                        seen_debt_sigs.add(debt_sig)
                         code_idx += 1
                         db.add(BugDebtItem(
                             project_id=project_id,

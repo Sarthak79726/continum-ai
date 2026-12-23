@@ -1031,4 +1031,47 @@ describe('Continuum AI Platform Upgrade Integration Tests', () => {
     expect(container.querySelector('table')).toBeInTheDocument();
     expect(container.querySelector('td')?.textContent).toBe('NLP');
   });
+
+  it('renders Mermaid diagrams safely via MermaidDiagram and falls back cleanly on invalid syntax', async () => {
+    vi.doMock('mermaid', () => ({
+      default: {
+        initialize: vi.fn(),
+        render: vi.fn(async (_id: string, code: string) => {
+          if (code.includes('BROKEN_SYNTAX')) {
+            throw new Error('Parse error');
+          }
+          return {
+            svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 40"><script>alert(1)</script><g onclick="alert(2)"><text>FastAPI</text></g></svg>',
+          };
+        }),
+      },
+    }));
+
+    const { MarkdownRenderer: DynamicRenderer } = await import('../components/common/MarkdownRenderer');
+    render(
+      <DynamicRenderer
+        content={[
+          '```mermaid',
+          'flowchart TD',
+          '  A[Client] --> B[FastAPI]',
+          '```',
+        ].join('\n')}
+      />
+    );
+
+    const svgHost = await screen.findByTestId('mermaid-diagram-svg');
+    await waitFor(() => expect(svgHost.querySelector('svg')).not.toBeNull());
+    expect(svgHost.textContent).toContain('FastAPI');
+    expect(svgHost.querySelector('script')).toBeNull();
+    expect(svgHost.querySelector('g')?.getAttribute('onclick')).toBeNull();
+
+    // Verify invalid diagram syntax keeps readable source fallback cleanly without crashing
+    render(
+      <DynamicRenderer
+        content={['```mermaid', 'not a valid diagram %%%%', '```'].join('\n')}
+      />
+    );
+    await waitFor(() => expect(screen.getByText(/not a valid diagram/)).toBeInTheDocument());
+    vi.doUnmock('mermaid');
+  });
 });
