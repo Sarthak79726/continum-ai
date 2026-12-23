@@ -24,6 +24,7 @@ import { askAiApi, employeeApi } from '../services/api';
 import { useProject } from '../context/ProjectContext';
 import { queryKeys } from '../lib/queryClient';
 import { SkeletonBlock } from '../components/common/Skeleton';
+import { MarkdownRenderer } from '../components/common/MarkdownRenderer';
 import { ContinuumSymbol } from '../components/common/BrandLogo';
 import { AskCitation, EmployeeProfile } from '../types';
 
@@ -527,7 +528,7 @@ export const AskProjectAIPage: React.FC = () => {
               messages.map((msg, msgIndex) => (
                 <div key={msg.id} className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}>
                   <div
-                    className={`max-w-[85%] rounded-2xl p-4 ${
+                    className={`max-w-[94%] sm:max-w-[85%] min-w-0 rounded-2xl p-4 ${
                       msg.role === 'user'
                         ? 'bg-teal-700 text-white rounded-br-sm'
                         : 'bg-slate-800 border border-slate-700 text-slate-200 rounded-bl-sm space-y-3'
@@ -579,27 +580,13 @@ export const AskProjectAIPage: React.FC = () => {
                     )}
 
                     {/* Text Body */}
-                    <div className="text-xs leading-relaxed font-sans space-y-2 break-words">
-                      {msg.content.split('\n').map((line, lIdx) => {
-                        const trimmed = line.trim();
-                        if (trimmed.startsWith('### ')) {
-                          return (
-                            <h4 key={lIdx} className="text-xs font-bold uppercase tracking-wider text-teal-400 pt-2 first:pt-0">
-                              {trimmed.slice(4)}
-                            </h4>
-                          );
-                        }
-                        if (trimmed.startsWith('- ')) {
-                          return (
-                            <div key={lIdx} className="pl-3 border-l border-slate-700/80 text-slate-200 whitespace-pre-wrap">
-                              {trimmed.slice(2)}
-                            </div>
-                          );
-                        }
-                        if (!trimmed) return <div key={lIdx} className="h-1" />;
-                        return <p key={lIdx} className="whitespace-pre-wrap">{line}</p>;
-                      })}
-                    </div>
+                    {msg.role === 'assistant' ? (
+                      <MarkdownRenderer content={msg.content} />
+                    ) : (
+                      <div className="text-[13px] leading-relaxed font-sans break-words whitespace-pre-wrap">
+                        {msg.content}
+                      </div>
+                    )}
                     {msg.diagnostic_details && (
                       <details className="mt-2.5 text-[11px] text-slate-400 bg-slate-950/70 border border-slate-800 rounded-lg px-2.5 py-1.5">
                         <summary className="cursor-pointer font-medium text-slate-300 select-none">
@@ -649,7 +636,9 @@ export const AskProjectAIPage: React.FC = () => {
                                 <UserCheck className="w-3 h-3 text-teal-400" />
                               )}
                               <span>
-                                {cit.title} ({cit.reference})
+                                {cit.reference && cit.reference.toLowerCase().startsWith(cit.title.toLowerCase())
+                                  ? cit.reference
+                                  : `${cit.title} (${cit.reference})`}
                               </span>
                               <ExternalLink className="w-2.5 h-2.5 opacity-75" />
                             </Link>

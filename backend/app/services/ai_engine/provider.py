@@ -224,9 +224,9 @@ class GeminiProvider(BaseLLMProvider):
             "contents": contents,
             "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens},
         }
-        eff_read_timeout = float(_read_timeout) if _read_timeout is not None else (10.0 if allow_dynamic_model_discovery else 25.0)
+        eff_read_timeout = float(_read_timeout) if _read_timeout is not None else (7.0 if allow_dynamic_model_discovery else 25.0)
         eff_max_attempts = max(1, int(_max_attempts)) if _max_attempts is not None else (2 if allow_dynamic_model_discovery else 3)
-        deadline = _deadline_monotonic if _deadline_monotonic is not None else (time.monotonic() + (16.0 if allow_dynamic_model_discovery else 60.0))
+        deadline = _deadline_monotonic if _deadline_monotonic is not None else (time.monotonic() + (20.0 if allow_dynamic_model_discovery else 60.0))
         t0 = time.perf_counter()
 
         last_code = "provider_temporarily_unavailable"
@@ -298,7 +298,10 @@ class GeminiProvider(BaseLLMProvider):
                 last_code = "request_timeout"
                 last_detail = f"Gemini request timed out using model '{self.model}'."
                 self.last_models_tried.append({"model": self.model, "status": 0, "code": last_code, "ms": call_ms})
-                if attempt < eff_max_attempts - 1 and (not allow_dynamic_model_discovery or (deadline - time.monotonic()) >= 4.0):
+                if allow_dynamic_model_discovery:
+                    # Do not burn a second full timeout waiting on an unresponsive model when discovery fallback is enabled
+                    break
+                if attempt < eff_max_attempts - 1:
                     if self.retry_backoff_base > 0:
                         time.sleep(self.retry_backoff_base * (2 ** attempt))
                     continue

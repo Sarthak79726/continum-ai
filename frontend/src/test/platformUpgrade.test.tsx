@@ -12,6 +12,7 @@ import { DashboardPage } from '../pages/DashboardPage';
 import { ProjectsPage } from '../pages/ProjectsPage';
 import { IncomingWorkspacePage } from '../pages/IncomingWorkspacePage';
 import { AskProjectAIPage } from '../pages/AskProjectAIPage';
+import { MarkdownRenderer } from '../components/common/MarkdownRenderer';
 import { EmployeePassportPage } from '../pages/EmployeePassportPage';
 import { SettingsPage } from '../pages/SettingsPage';
 import { LoginPage } from '../pages/LoginPage';
@@ -971,5 +972,63 @@ describe('Continuum AI Platform Upgrade Integration Tests', () => {
     await waitFor(() => expect(knowledgeSpy).toHaveBeenCalledTimes(1));
     expect(evidenceSpy).not.toHaveBeenCalled();
     expect(handoverListSpy).not.toHaveBeenCalled();
+  });
+
+  it('renders rich Markdown cleanly in AskProjectAIPage without literal ** or backticks and blocks unsafe links', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(apiModule.employeeApi, 'listByProject').mockResolvedValue([]);
+    vi.spyOn(apiModule.askAiApi, 'listConversations').mockResolvedValue([]);
+    vi.spyOn(apiModule.askAiApi, 'ask').mockResolvedValue({
+      answer: [
+        '## Single Review Analysis',
+        '',
+        'The **single-review** module evaluates one review via `analyze_single_review` in `main.py:332`.',
+        '',
+        '### How it works',
+        '1. Receives input text and optional `threshold`.',
+        '2. Runs **VADER** and *TextBlob* sentiment scoring.',
+        '3. Saves results cleanly to SQLite with **unclosed bold tail',
+        '',
+        '```python',
+        'def analyze_single_review(text: str):',
+        '    return sia.polarity_scores(text)',
+        '```',
+        '',
+        '- Verified link: [Repository](https://github.com/surajsingh4507-del/Smart-Review-Analyzer)',
+        '- Unsafe link: [ClickMe](javascript:alert(1))',
+        '',
+        '### Sources',
+        '- `main.py` — main.py:332',
+      ].join('\n'),
+      confidence: 'HIGH',
+      citations: [{ source_type: 'CODE_COMMIT', title: 'main.py', reference: 'main.py:332' }],
+      missing_evidence_notice: null,
+      contradictions_noted: null,
+      recommended_follow_ups: [],
+      diagnostic_details: 'llm=gemini:gemini-2.5-flash:success',
+    });
+
+    renderWithProviders(<AskProjectAIPage />);
+    const input = screen.getByPlaceholderText(/Ask about project architecture & continuity/i);
+    await user.type(input, 'Explain how single-review analysis works.{enter}');
+
+    await waitFor(() => expect(screen.getByText('Single Review Analysis')).toBeInTheDocument());
+    expect(screen.getByText('How it works')).toBeInTheDocument();
+    expect(screen.getByText('single-review').tagName).toBe('STRONG');
+    expect(screen.getByText('analyze_single_review').tagName).toBe('CODE');
+    expect(screen.getByText('TextBlob').tagName).toBe('EM');
+    expect(screen.getByText(/def analyze_single_review\(text: str\):/)).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain('**');
+
+    const safeAnchor = screen.getByRole('link', { name: 'Repository' });
+    expect(safeAnchor).toHaveAttribute('href', 'https://github.com/surajsingh4507-del/Smart-Review-Analyzer');
+    expect(screen.queryByRole('link', { name: 'ClickMe' })).not.toBeInTheDocument();
+    expect(screen.getByText(/Unsafe link: ClickMe/)).toBeInTheDocument();
+
+    const { container } = render(
+      <MarkdownRenderer content={'| Module | Status |\n| --- | --- |\n| NLP | `VADER` |'} />
+    );
+    expect(container.querySelector('table')).toBeInTheDocument();
+    expect(container.querySelector('td')?.textContent).toBe('NLP');
   });
 });

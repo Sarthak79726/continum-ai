@@ -152,6 +152,7 @@ class ProjectRetriever:
             vector_scores_by_chunk[key] = max(vector_scores_by_chunk.get(key, 0.0), v_score)
             candidates[key] = {
                 "chunk_id": chunk_record.id if chunk_record else cid_str,
+                "chunk_index": chunk_record.chunk_index if chunk_record else int((hit.get("metadata") or {}).get("chunk_index") or 0),
                 "document_id": d_obj.id,
                 "document_name": d_obj.filename,
                 "file_type": (d_obj.file_type or "").lower(),
@@ -214,7 +215,23 @@ class ProjectRetriever:
         )
         is_code_query = any(
             k in q_low
-            for k in ("commit", "endpoint", "api route", "function", "class ", "pull request", ".py", ".tsx", ".ts", "github")
+            for k in ("commit", "endpoint", "api route", "function", "class ", "pull request", ".py", ".tsx", ".ts", "github", "source code")
+        )
+        is_impl_query = is_code_query or any(
+            k in q_low
+            for k in (
+                "implement", "implementation", "technique", "sentiment", "pipeline",
+                "persist", "persisted", "save", "store", "single-review", "single review",
+                "batch review", "how does", "how is", "trainer", "nlp", "actually",
+            )
+        )
+        is_compare_docs_vs_code = any(
+            k in q_low
+            for k in (
+                "difference", "differ", "contradict", "mismatch", "discrepancy",
+                "documented vs", "actual implementation", "vs actual", "actually implemented",
+                "does it persist", "persist review",
+            )
         )
 
         # 3. Score every chunk in unified hybrid space
@@ -228,6 +245,7 @@ class ProjectRetriever:
             if ckey not in candidates:
                 candidates[ckey] = {
                     "chunk_id": ch.id,
+                    "chunk_index": ch.chunk_index or 0,
                     "document_id": ch.document_id,
                     "document_name": fname,
                     "file_type": (d_obj.file_type or "").lower(),
@@ -263,19 +281,26 @@ class ProjectRetriever:
             bigram_hits = sum(1 for bg in q_bigrams if bg in norm_hay)
             bigram_boost = min(0.35, 0.16 * bigram_hits)
 
-            # Filename / explicit PDF / uploaded priority
+            # Filename / explicit PDF / uploaded vs implementation code priority
             meta_boost = 0.0
             if cand["document_id"] in explicit_doc_hits:
                 meta_boost += 0.35
             fname_low = cand["document_name"].lower()
+            is_repo_synth_doc = "__repo_architecture_intelligence" in fname_low
             if cand["is_uploaded"] and not is_code_query:
                 meta_boost += 0.08
+            if is_impl_query and not cand["is_uploaded"] and not is_repo_synth_doc and matched_terms >= 1:
+                # Prefer actual source code files when questions ask how implementation works or persists data
+                meta_boost += 0.14
             if is_arch_query and any(h in fname_low for h in ("readme", "architecture", "decision", "__repo_architecture", ".pdf")):
                 meta_boost += 0.08
                 if int(cand.get("page_number") or 1) <= 2 and any(k in q_low for k in ("purpose", "overview", "about", "summary", "main")):
                     meta_boost += 0.14
-            if "__repo_architecture_intelligence" in fname_low and matched_terms == 0 and cand["vector_score"] < 0.3:
+            if is_repo_synth_doc and matched_terms == 0 and cand["vector_score"] < 0.3:
                 meta_boost -= 0.08
+            elif is_repo_synth_doc and not is_arch_query and not is_compare_docs_vs_code:
+                # Keep real source files & uploaded docs ahead of synthesized repo summary on specific code questions
+                meta_boost -= 0.04
             if contrib_paths and any(cp in fname_low for cp in contrib_paths):
                 meta_boost += 0.18
 
@@ -293,6 +318,7 @@ class ProjectRetriever:
 
             cand["keyword_score"] = round(kw_score, 4)
             cand["matched_terms"] = matched_terms
+            cand["chunk_index"] = int(cand.get("chunk_index") or 0)
             cand["score"] = round(max(0.0, combined), 4)
             scored_results.append(cand)
 
@@ -303,45 +329,68 @@ class ProjectRetriever:
             and (int(r.get("matched_terms") or 0) >= 2 or float(r.get("score") or 0.0) >= 0.65)
             for r in scored_results
         )
+        has_strong_any_hit = any(int(r.get("matched_terms") or 0) >= 2 for r in scored_results)
 
         deduped_out: List[Dict[str, Any]] = []
         selected_toks_by_doc: Dict[str, List[Tuple[int, Set[str]]]] = {}
 
-        for item in scored_results:
-            m_terms = int(item.get("matched_terms") or 0)
-            v_score = float(item.get("vector_score") or 0.0)
-
-            # Drop unrelated zero-overlap noise (e.g., irrelevant repo code snippets) when strong evidence matched
-            if has_strong_uploaded_hit and not is_code_query and m_terms == 0 and v_score < 0.35 and not explicit_doc_hits:
-                continue
-            if has_strong_uploaded_hit and not is_code_query and not item.get("is_uploaded") and m_terms < 2 and float(item.get("score") or 0.0) < 0.55:
-                continue
-
+        def _accept_item(item: Dict[str, Any]) -> bool:
             raw_text = (item.get("text") or "").strip()
             sig = re.sub(r"\s+", " ", raw_text.lower())[:160]
             if sig and sig in seen_text_sigs:
-                continue
+                return False
 
             doc_key = (item.get("document_name") or "").lower()
             page_no = int(item.get("page_number") or 1)
             item_toks = set(_tokenize_search_text(raw_text))
-            is_near_dup = False
             if item_toks and doc_key in selected_toks_by_doc:
                 for prev_page, prev_toks in selected_toks_by_doc[doc_key]:
                     if abs(prev_page - page_no) <= 1 and prev_toks:
                         overlap = len(item_toks & prev_toks) / max(1, min(len(item_toks), len(prev_toks)))
                         if overlap >= 0.72:
-                            is_near_dup = True
-                            break
-            if is_near_dup:
-                continue
-
+                            return False
             if sig:
                 seen_text_sigs.add(sig)
             selected_toks_by_doc.setdefault(doc_key, []).append((page_no, item_toks))
             deduped_out.append(item)
+            return True
+
+        # When comparing documented features vs actual implementation, reserve balanced evidence from both docs and code
+        if is_compare_docs_vs_code:
+            doc_budget = max(2, top_k // 2)
+            code_budget = max(2, top_k - doc_budget)
+            doc_picks = [
+                r for r in scored_results
+                if r.get("is_uploaded") and (int(r.get("matched_terms") or 0) >= 1 or float(r.get("vector_score") or 0.0) >= 0.30)
+            ]
+            code_picks = [
+                r for r in scored_results
+                if not r.get("is_uploaded")
+                and "__repo_architecture_intelligence" not in (r.get("document_name") or "").lower()
+                and (int(r.get("matched_terms") or 0) >= 1 or float(r.get("vector_score") or 0.0) >= 0.30)
+            ]
+            for item in doc_picks[:doc_budget]:
+                if len(deduped_out) < top_k:
+                    _accept_item(item)
+            for item in code_picks[:code_budget]:
+                if len(deduped_out) < top_k:
+                    _accept_item(item)
+
+        for item in scored_results:
             if len(deduped_out) >= top_k:
                 break
+            m_terms = int(item.get("matched_terms") or 0)
+            v_score = float(item.get("vector_score") or 0.0)
+
+            # Drop unrelated zero-overlap noise (e.g., irrelevant repo code snippets) when strong evidence matched
+            if has_strong_uploaded_hit and not is_code_query and not is_compare_docs_vs_code and m_terms == 0 and v_score < 0.35 and not explicit_doc_hits:
+                continue
+            if has_strong_uploaded_hit and not is_code_query and not is_compare_docs_vs_code and not item.get("is_uploaded") and m_terms < 2 and float(item.get("score") or 0.0) < 0.55:
+                continue
+            if has_strong_any_hit and not explicit_doc_hits and m_terms == 0 and v_score < 0.30:
+                continue
+
+            _accept_item(item)
 
         rank_ms = (time.perf_counter() - t_rank) * 1000.0
         self.last_timings_ms = {
