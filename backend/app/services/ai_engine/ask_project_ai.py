@@ -331,7 +331,10 @@ def _extract_evidence_units(chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]
             sentences = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9])", blk) if is_uploaded else blk.splitlines()
             for s in sentences:
                 clean_s = _clean_evidence_text(s)
+                clean_s = re.sub(r"^(?:[-•*]+\s*)+", "", clean_s).strip()
                 if len(clean_s) < 12:
+                    continue
+                if "](#" in clean_s or "img.shields.io" in clean_s or "<div " in clean_s:
                     continue
                 # Skip dangling mid-word sentence fragments from wrapped PDF chunks (not code definitions)
                 if is_uploaded and clean_s[0].islower() and not clean_s.startswith(("http", "api", "uvicorn", "fastapi", "python")):

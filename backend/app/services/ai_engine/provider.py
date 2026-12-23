@@ -177,13 +177,15 @@ class GeminiProvider(BaseLLMProvider):
                 return (0, is_preview, name)
             if "flash-latest" in low and "lite" not in low:
                 return (1, is_preview, name)
+            if ("2.5-flash-lite" in low or "flash-lite-latest" in low):
+                return (2, is_preview, name)
+            if "3-flash" in low or "3.1-flash-lite" in low or "2.0-flash" in low:
+                return (3, is_preview, name)
             if "flash" in low and "lite" not in low and not is_preview:
-                return (2, 0, name)
-            if "flash-lite" in low and not is_preview:
-                return (3, 0, name)
+                return (4, 0, name)
             if "flash" in low:
-                return (4, is_preview, name)
-            return (5, is_preview, name)
+                return (5, is_preview, name)
+            return (6, is_preview, name)
 
         candidates.sort(key=_score)
         return candidates[:6]
@@ -355,11 +357,14 @@ class GeminiProvider(BaseLLMProvider):
             primary_tried = list(self.last_models_tried)
             disc_ms_total = 0.0
             if (deadline - time.monotonic()) >= 3.0:
-                candidates = self._rank_fallback_models(primary_model)[:4]
+                candidates = self._rank_fallback_models(primary_model)[:6]
                 disc_ms_total = self.last_discovery_ms
-                for alt_model in candidates:
-                    if (deadline - time.monotonic()) < 2.5:
+                for cand_idx, alt_model in enumerate(candidates):
+                    rem = deadline - time.monotonic()
+                    if rem < 2.5:
                         break
+                    has_more = cand_idx < len(candidates) - 1
+                    per_cand_timeout = min(9.0, max(3.5, rem - 3.0)) if has_more else min(18.0, max(4.0, rem))
                     self.model = alt_model
                     alt_reply = self.synthesize_chat(
                         system_prompt=system_prompt,
@@ -367,7 +372,7 @@ class GeminiProvider(BaseLLMProvider):
                         temperature=temperature,
                         max_tokens=max_tokens,
                         allow_dynamic_model_discovery=False,
-                        _read_timeout=min(20.0, max(6.0, deadline - time.monotonic())),
+                        _read_timeout=per_cand_timeout,
                         _max_attempts=1,
                         _deadline_monotonic=deadline,
                     )
@@ -422,7 +427,7 @@ class GeminiProvider(BaseLLMProvider):
             system_prompt="Connection health probe. Reply briefly.",
             messages=[{"role": "user", "content": "Reply with OK."}],
             temperature=0.0,
-            max_tokens=16,
+            max_tokens=256,
             allow_dynamic_model_discovery=False,
         )
         connected = bool(reply and self.last_call_status == "success")
