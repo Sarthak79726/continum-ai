@@ -339,7 +339,7 @@ class QdrantVectorStore:
         if not self.base_url:
             return []
 
-        col_name = self.get_or_create_collection(project_id)
+        col_name = self.get_collection_name(project_id)
         query_vector = self._embed_texts([str(query)])[0]
 
         payload: Dict[str, Any] = {
@@ -355,10 +355,12 @@ class QdrantVectorStore:
             if must:
                 payload["filter"] = {"must": must}
 
+        search_timeout = httpx.Timeout(connect=3.0, read=6.0, write=4.0, pool=3.0)
         try:
             res = self._request_with_retry(
                 "POST",
                 f"/collections/{col_name}/points/search",
+                timeout=search_timeout,
                 json=payload,
             )
             if res.status_code == 404:

@@ -72,11 +72,16 @@ def _redact_api_key(text: Any, api_key: Optional[str]) -> str:
 class GeminiProvider(BaseLLMProvider):
     provider_name = "gemini"
     analysis_mode = "llm_verified"
+    _models_cache: Dict[str, tuple[float, List[str]]] = {}
 
     def __init__(self, api_key: str, model: str = "gemini-2.5-flash", retry_backoff_base: float = 0.6):
         self.api_key = (api_key or "").strip()
         self.model = (model or "gemini-2.5-flash").strip()
         self.retry_backoff_base = float(retry_backoff_base)
+        self.last_api_request_ms: float = 0.0
+        self.last_parse_ms: float = 0.0
+        self.last_discovery_ms: float = 0.0
+        self.last_models_tried: List[Dict[str, Any]] = []
 
     def _classify_http_failure(self, status_code: int, body_text: str) -> tuple[str, str, bool]:
         low = (body_text or "").lower()
@@ -115,13 +120,22 @@ class GeminiProvider(BaseLLMProvider):
         return (joined, None, None)
 
     def list_available_models(self) -> List[str]:
-        """Dynamically queries Google Gemini v1beta/models for generateContent-capable models."""
+        """Dynamically queries Google Gemini v1beta/models for generateContent-capable models (5m cached)."""
         if not self.api_key:
             return []
+        import hashlib
+        cache_key = hashlib.sha256(self.api_key.encode("utf-8")).hexdigest()[:12]
+        use_cache = not os.environ.get("PYTEST_CURRENT_TEST")
+        cached = self._models_cache.get(cache_key) if use_cache else None
+        now = time.monotonic()
+        if cached and (now - cached[0]) < 300.0:
+            return list(cached[1])
         url = "https://generativelanguage.googleapis.com/v1beta/models"
+        t_disc = time.perf_counter()
         try:
-            with httpx.Client(timeout=httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0)) as client:
+            with httpx.Client(timeout=httpx.Timeout(connect=3.5, read=5.0, write=3.5, pool=3.5)) as client:
                 resp = client.get(url, headers={"x-goog-api-key": self.api_key})
+            self.last_discovery_ms = round((time.perf_counter() - t_disc) * 1000, 1)
             if resp.status_code != 200:
                 return []
             data = resp.json()
@@ -138,8 +152,11 @@ class GeminiProvider(BaseLLMProvider):
                     name = name[len("models/"):]
                 if name and "embedding" not in name.lower() and "aqa" not in name.lower():
                     out.append(name)
+            if out and use_cache:
+                self._models_cache[cache_key] = (now, out)
             return out
         except Exception:
+            self.last_discovery_ms = round((time.perf_counter() - t_disc) * 1000, 1)
             return []
 
     def _rank_fallback_models(self, excluded_model: str) -> List[str]:
@@ -178,7 +195,12 @@ class GeminiProvider(BaseLLMProvider):
         allow_dynamic_model_discovery: bool = False,
         _read_timeout: Optional[float] = None,
         _max_attempts: Optional[int] = None,
+        _deadline_monotonic: Optional[float] = None,
     ) -> Optional[str]:
+        self.last_api_request_ms = 0.0
+        self.last_parse_ms = 0.0
+        self.last_discovery_ms = 0.0
+        self.last_models_tried = []
         if not self.api_key:
             self.last_call_status = "error"
             self.last_error_code = "provider_not_configured"
@@ -202,76 +224,101 @@ class GeminiProvider(BaseLLMProvider):
             "contents": contents,
             "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens},
         }
-        eff_read_timeout = float(_read_timeout) if _read_timeout is not None else (14.0 if allow_dynamic_model_discovery else 25.0)
+        eff_read_timeout = float(_read_timeout) if _read_timeout is not None else (10.0 if allow_dynamic_model_discovery else 25.0)
         eff_max_attempts = max(1, int(_max_attempts)) if _max_attempts is not None else (2 if allow_dynamic_model_discovery else 3)
-        timeout_cfg = httpx.Timeout(connect=5.0, read=eff_read_timeout, write=10.0, pool=5.0)
-        max_attempts = eff_max_attempts
+        deadline = _deadline_monotonic if _deadline_monotonic is not None else (time.monotonic() + (16.0 if allow_dynamic_model_discovery else 60.0))
         t0 = time.perf_counter()
 
         last_code = "provider_temporarily_unavailable"
         last_detail = "Gemini request failed."
         last_http: Optional[int] = None
 
-        with httpx.Client(timeout=timeout_cfg) as client:
-            for attempt in range(max_attempts):
-                self.last_attempts = attempt + 1
-                try:
+        for attempt in range(eff_max_attempts):
+            rem_budget = deadline - time.monotonic()
+            if attempt > 0 and rem_budget < 2.5:
+                break
+            req_read = min(eff_read_timeout, max(3.0, rem_budget)) if allow_dynamic_model_discovery else eff_read_timeout
+            req_timeout = httpx.Timeout(connect=4.0, read=req_read, write=8.0, pool=4.0)
+            self.last_attempts = attempt + 1
+            t_call = time.perf_counter()
+            try:
+                with httpx.Client(timeout=req_timeout) as client:
                     resp = client.post(
                         url,
                         headers={"x-goog-api-key": self.api_key, "Content-Type": "application/json"},
                         json=payload,
                     )
-                    last_http = resp.status_code
-                    if resp.status_code != 200:
-                        code, detail, retryable = self._classify_http_failure(resp.status_code, resp.text)
-                        last_code, last_detail = code, detail
-                        if retryable and attempt < max_attempts - 1:
-                            if self.retry_backoff_base > 0:
-                                time.sleep(self.retry_backoff_base * (2 ** attempt))
-                            continue
+                call_ms = round((time.perf_counter() - t_call) * 1000, 1)
+                self.last_api_request_ms = round(self.last_api_request_ms + call_ms, 1)
+                last_http = resp.status_code
+                if resp.status_code != 200:
+                    code, detail, retryable = self._classify_http_failure(resp.status_code, resp.text)
+                    last_code, last_detail = code, detail
+                    self.last_models_tried.append({"model": self.model, "status": resp.status_code, "code": code, "ms": call_ms})
+                    # Do not waste extra retry roundtrips on HTTP 429 during interactive Q&A fallback discovery
+                    if allow_dynamic_model_discovery and code == "quota_exceeded":
                         break
-
-                    try:
-                        parsed = resp.json()
-                    except Exception as json_exc:
-                        last_code = "response_parsing_failure"
-                        last_detail = f"Invalid JSON from Gemini API ({type(json_exc).__name__})."
-                        break
-
-                    text, err_code, err_detail = self._extract_gemini_text(parsed)
-                    if text is not None:
-                        self.last_latency_ms = round((time.perf_counter() - t0) * 1000, 1)
-                        self.last_call_status = "success"
-                        self.last_error_code = None
-                        self.last_error = None
-                        self.last_http_status = 200
-                        self.fallback_reason = None
-                        self.analysis_mode = "llm_verified"
-                        return text
-
-                    last_code = err_code or "empty_api_response"
-                    last_detail = err_detail or "Gemini returned an empty response."
-                    break
-
-                except httpx.TimeoutException:
-                    last_code = "request_timeout"
-                    last_detail = f"Gemini request timed out using model '{self.model}'."
-                    if attempt < max_attempts - 1 and self.retry_backoff_base > 0:
-                        time.sleep(self.retry_backoff_base * (2 ** attempt))
-                        continue
-                    if attempt < max_attempts - 1:
-                        continue
-                except httpx.TransportError as tex:
-                    last_code = "provider_temporarily_unavailable"
-                    last_detail = f"Network error reaching Gemini API ({type(tex).__name__})."
-                    if attempt < max_attempts - 1:
+                    if retryable and attempt < eff_max_attempts - 1:
                         if self.retry_backoff_base > 0:
-                            time.sleep(self.retry_backoff_base * (2 ** attempt))
+                            time.sleep(min(self.retry_backoff_base * (2 ** attempt), max(0.0, deadline - time.monotonic() - 3.0)))
                         continue
-                except Exception as exc:
-                    last_code = "response_parsing_failure"
-                    last_detail = f"Unexpected Gemini client error ({type(exc).__name__}): {_redact_api_key(str(exc), self.api_key)[:140]}"
                     break
+
+                t_parse = time.perf_counter()
+                try:
+                    parsed = resp.json()
+                except Exception as json_exc:
+                    self.last_parse_ms = round((time.perf_counter() - t_parse) * 1000, 1)
+                    last_code = "response_parsing_failure"
+                    last_detail = f"Invalid JSON from Gemini API ({type(json_exc).__name__})."
+                    self.last_models_tried.append({"model": self.model, "status": 200, "code": last_code, "ms": call_ms})
+                    break
+
+                text, err_code, err_detail = self._extract_gemini_text(parsed)
+                self.last_parse_ms = round((time.perf_counter() - t_parse) * 1000, 1)
+                if text is not None:
+                    self.last_latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+                    self.last_call_status = "success"
+                    self.last_error_code = None
+                    self.last_error = None
+                    self.last_http_status = 200
+                    self.fallback_reason = None
+                    self.analysis_mode = "llm_verified"
+                    self.last_models_tried.append({"model": self.model, "status": 200, "code": "ok", "ms": call_ms})
+                    return text
+
+                last_code = err_code or "empty_api_response"
+                last_detail = err_detail or "Gemini returned an empty response."
+                self.last_models_tried.append({"model": self.model, "status": 200, "code": last_code, "ms": call_ms})
+                break
+
+            except httpx.TimeoutException:
+                call_ms = round((time.perf_counter() - t_call) * 1000, 1)
+                self.last_api_request_ms = round(self.last_api_request_ms + call_ms, 1)
+                last_code = "request_timeout"
+                last_detail = f"Gemini request timed out using model '{self.model}'."
+                self.last_models_tried.append({"model": self.model, "status": 0, "code": last_code, "ms": call_ms})
+                if attempt < eff_max_attempts - 1 and (not allow_dynamic_model_discovery or (deadline - time.monotonic()) >= 4.0):
+                    if self.retry_backoff_base > 0:
+                        time.sleep(self.retry_backoff_base * (2 ** attempt))
+                    continue
+            except httpx.TransportError as tex:
+                call_ms = round((time.perf_counter() - t_call) * 1000, 1)
+                self.last_api_request_ms = round(self.last_api_request_ms + call_ms, 1)
+                last_code = "provider_temporarily_unavailable"
+                last_detail = f"Network error reaching Gemini API ({type(tex).__name__})."
+                self.last_models_tried.append({"model": self.model, "status": 0, "code": last_code, "ms": call_ms})
+                if attempt < eff_max_attempts - 1 and (not allow_dynamic_model_discovery or (deadline - time.monotonic()) >= 4.0):
+                    if self.retry_backoff_base > 0:
+                        time.sleep(self.retry_backoff_base * (2 ** attempt))
+                    continue
+            except Exception as exc:
+                call_ms = round((time.perf_counter() - t_call) * 1000, 1)
+                self.last_api_request_ms = round(self.last_api_request_ms + call_ms, 1)
+                last_code = "response_parsing_failure"
+                last_detail = f"Unexpected Gemini client error ({type(exc).__name__}): {_redact_api_key(str(exc), self.api_key)[:140]}"
+                self.last_models_tried.append({"model": self.model, "status": 0, "code": last_code, "ms": call_ms})
+                break
 
         self.last_latency_ms = round((time.perf_counter() - t0) * 1000, 1)
         self.last_call_status = "error"
@@ -289,32 +336,50 @@ class GeminiProvider(BaseLLMProvider):
         ):
             primary_model = self.model
             primary_latency = self.last_latency_ms
-            for alt_model in self._rank_fallback_models(primary_model):
-                self.model = alt_model
-                alt_reply = self.synthesize_chat(
-                    system_prompt=system_prompt,
-                    messages=messages,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    allow_dynamic_model_discovery=False,
-                    _read_timeout=12.0,
-                    _max_attempts=1,
-                )
-                if alt_reply is not None:
-                    return alt_reply
-                if self.last_error_code not in (
-                    "model_unavailable",
-                    "provider_temporarily_unavailable",
-                    "quota_exceeded",
-                    "request_timeout",
-                ):
-                    break
+            primary_api_ms = self.last_api_request_ms
+            primary_tried = list(self.last_models_tried)
+            disc_ms_total = 0.0
+            if (deadline - time.monotonic()) >= 3.0:
+                candidates = self._rank_fallback_models(primary_model)[:2]
+                disc_ms_total = self.last_discovery_ms
+                for alt_model in candidates:
+                    if (deadline - time.monotonic()) < 2.5:
+                        break
+                    self.model = alt_model
+                    alt_reply = self.synthesize_chat(
+                        system_prompt=system_prompt,
+                        messages=messages,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        allow_dynamic_model_discovery=False,
+                        _read_timeout=min(8.0, max(3.0, deadline - time.monotonic())),
+                        _max_attempts=1,
+                        _deadline_monotonic=deadline,
+                    )
+                    primary_api_ms = round(primary_api_ms + self.last_api_request_ms, 1)
+                    primary_tried.extend(self.last_models_tried)
+                    if alt_reply is not None:
+                        self.last_api_request_ms = primary_api_ms
+                        self.last_discovery_ms = disc_ms_total
+                        self.last_models_tried = primary_tried
+                        self.last_latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+                        return alt_reply
+                    # If account-wide quota/auth rejected even a distinct Flash model, stop failing fast cleanly
+                    if self.last_error_code in ("quota_exceeded", "invalid_api_key") or self.last_error_code not in (
+                        "model_unavailable",
+                        "provider_temporarily_unavailable",
+                        "request_timeout",
+                    ):
+                        break
             self.model = primary_model
             self.last_call_status = "error"
             self.last_error_code = last_code
             self.last_error = last_detail
             self.last_http_status = last_http
-            self.last_latency_ms = primary_latency
+            self.last_latency_ms = round((time.perf_counter() - t0) * 1000, 1) if primary_tried else primary_latency
+            self.last_api_request_ms = primary_api_ms
+            self.last_discovery_ms = disc_ms_total
+            self.last_models_tried = primary_tried
             self.fallback_reason = f"{last_code}: {last_detail}"
             self.analysis_mode = "deterministic_fallback"
         return None

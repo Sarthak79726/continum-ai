@@ -1,6 +1,10 @@
+import logging
+import time
 from typing import Optional, Dict, Any, List
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
+
+logger = logging.getLogger("continuum.ask_ai.router")
 
 from app.database.session import get_db
 from app.core.dependencies import get_current_user, check_project_access, get_effective_project_role
@@ -86,11 +90,13 @@ def ask_project_ai(
     Project-aware conversational assistant answering incoming developer continuity
     questions grounded in project documents, commits, PRs, APIs, and decisions.
     """
+    t_req = time.perf_counter()
     if not req.question or not req.question.strip():
         raise HTTPException(status_code=400, detail="Question cannot be empty")
 
     check_project_access(req.project_id, current_user, db)
     eff_role = get_effective_project_role(req.project_id, current_user, db)
+    auth_access_ms = round((time.perf_counter() - t_req) * 1000.0, 1)
 
     conv_id_val = conversation_id if isinstance(conversation_id, int) else None
 
@@ -103,9 +109,11 @@ def ask_project_ai(
         caller_role=eff_role,
         conversation_id=conv_id_val,
         user_id=current_user.id,
+        auth_and_access_ms=auth_access_ms,
     )
 
     # Persist conversation thread cleanly
+    t_persist = time.perf_counter()
     try:
         conv = None
         if conv_id_val is not None:
@@ -137,6 +145,18 @@ def ask_project_ai(
         db.commit()
     except Exception:
         db.rollback()
+    persist_ms = round((time.perf_counter() - t_persist) * 1000.0, 1)
+    total_ms = round((time.perf_counter() - t_req) * 1000.0, 1)
+    if isinstance(res.get("evidence_coverage"), dict) and isinstance(res["evidence_coverage"].get("stage_timings_ms"), dict):
+        res["evidence_coverage"]["stage_timings_ms"]["db_persist_ms"] = persist_ms
+        res["evidence_coverage"]["stage_timings_ms"]["total_endpoint_ms"] = total_ms
+    logger.info(
+        "POST /api/ai/ask completed project=%s auth_ms=%.1f persist_ms=%.1f total_ms=%.1f",
+        req.project_id,
+        auth_access_ms,
+        persist_ms,
+        total_ms,
+    )
 
     return res
 

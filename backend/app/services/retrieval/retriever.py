@@ -1,5 +1,6 @@
 import math
 import re
+import time
 from typing import List, Dict, Any, Optional, Set, Tuple
 from sqlalchemy.orm import Session
 from app.services.vector_store.chroma_service import vector_store
@@ -38,6 +39,7 @@ class ProjectRetriever:
     def __init__(self, db: Session, project_id: int):
         self.db = db
         self.project_id = project_id
+        self.last_timings_ms: Dict[str, float] = {}
 
     def retrieve_relevant_chunks(
         self,
@@ -50,13 +52,17 @@ class ProjectRetriever:
         (uploaded PDFs/DOCX/TXT/CSV + synced GitHub source files). Preserves strict project isolation,
         page metadata, document provenance, and similarity score diagnostics.
         """
+        t_total = time.perf_counter()
+        t_db_start = time.perf_counter()
         live_docs = (
             self.db.query(Document)
             .filter(Document.project_id == self.project_id)
             .order_by(Document.id.desc())
             .all()
         )
+        db_ms = (time.perf_counter() - t_db_start) * 1000.0
         if not live_docs:
+            self.last_timings_ms = {"vector_search_ms": 0.0, "db_query_ms": round(db_ms, 1), "lexical_rank_ms": 0.0, "total_retrieval_ms": round((time.perf_counter() - t_total) * 1000.0, 1)}
             return []
 
         doc_by_id: Dict[int, Document] = {d.id: d for d in live_docs}
@@ -91,7 +97,8 @@ class ProjectRetriever:
                     explicit_doc_hits.add(did)
 
         # 1. Semantic vector retrieval (Qdrant / Chroma), verified against live SQL Document IDs
-        vector_n = max(16, top_k * 3)
+        vector_n = max(12, top_k * 2)
+        t_vec = time.perf_counter()
         try:
             vector_hits = vector_store.search(
                 project_id=self.project_id,
@@ -100,6 +107,7 @@ class ProjectRetriever:
             )
         except Exception:
             vector_hits = []
+        vec_ms = (time.perf_counter() - t_vec) * 1000.0
 
         vector_scores_by_chunk: Dict[str, float] = {}
         candidates: Dict[str, Dict[str, Any]] = {}
@@ -113,12 +121,14 @@ class ProjectRetriever:
                 pass
         vec_chunk_map: Dict[int, DocumentChunk] = {}
         if vec_int_ids:
+            t_db2 = time.perf_counter()
             for ch_row in (
                 self.db.query(DocumentChunk)
                 .filter(DocumentChunk.id.in_(vec_int_ids), DocumentChunk.project_id == self.project_id)
                 .all()
             ):
                 vec_chunk_map[ch_row.id] = ch_row
+            db_ms += (time.perf_counter() - t_db2) * 1000.0
 
         for hit in vector_hits:
             hit_doc_id_raw = (hit.get("metadata") or {}).get("document_id")
@@ -158,12 +168,13 @@ class ProjectRetriever:
         github_doc_ids = [d.id for d in live_docs if (d.filename or "").startswith("[GitHub] ")]
 
         all_scan_chunks: List[DocumentChunk] = []
+        t_db3 = time.perf_counter()
         if uploaded_doc_ids:
             all_scan_chunks.extend(
                 self.db.query(DocumentChunk)
                 .filter(DocumentChunk.project_id == self.project_id, DocumentChunk.document_id.in_(uploaded_doc_ids))
                 .order_by(DocumentChunk.document_id.desc(), DocumentChunk.chunk_index.asc())
-                .limit(600)
+                .limit(250)
                 .all()
             )
         if github_doc_ids:
@@ -171,9 +182,11 @@ class ProjectRetriever:
                 self.db.query(DocumentChunk)
                 .filter(DocumentChunk.project_id == self.project_id, DocumentChunk.document_id.in_(github_doc_ids))
                 .order_by(DocumentChunk.document_id.asc(), DocumentChunk.chunk_index.asc())
-                .limit(350)
+                .limit(150)
                 .all()
             )
+        db_ms += (time.perf_counter() - t_db3) * 1000.0
+        t_rank = time.perf_counter()
 
         # Compute rough collection document frequency for IDF weighting
         doc_freq: Dict[str, int] = {}
@@ -258,7 +271,9 @@ class ProjectRetriever:
             if cand["is_uploaded"] and not is_code_query:
                 meta_boost += 0.08
             if is_arch_query and any(h in fname_low for h in ("readme", "architecture", "decision", "__repo_architecture", ".pdf")):
-                meta_boost += 0.06
+                meta_boost += 0.08
+                if int(cand.get("page_number") or 1) <= 2 and any(k in q_low for k in ("purpose", "overview", "about", "summary", "main")):
+                    meta_boost += 0.14
             if "__repo_architecture_intelligence" in fname_low and matched_terms == 0 and cand["vector_score"] < 0.3:
                 meta_boost -= 0.08
             if contrib_paths and any(cp in fname_low for cp in contrib_paths):
@@ -328,6 +343,13 @@ class ProjectRetriever:
             if len(deduped_out) >= top_k:
                 break
 
+        rank_ms = (time.perf_counter() - t_rank) * 1000.0
+        self.last_timings_ms = {
+            "vector_search_ms": round(vec_ms, 1),
+            "db_query_ms": round(db_ms, 1),
+            "lexical_rank_ms": round(rank_ms, 1),
+            "total_retrieval_ms": round((time.perf_counter() - t_total) * 1000.0, 1),
+        }
         return deduped_out
 
     def format_context_for_prompt(self, chunks: List[Dict[str, Any]]) -> str:

@@ -653,7 +653,7 @@ export const askAiApi = {
     api.post<AskAIResponse>('/ai/ask', data, {
       params: options?.conversationId ? { conversation_id: options.conversationId } : undefined,
       signal: options?.signal,
-      timeout: 65_000,
+      timeout: 45_000,
     }).then((res) => res.data),
   listConversations: (projectId: number) =>
     api.get<any[]>(`/ai/conversations/${projectId}`).then((res) => res.data),

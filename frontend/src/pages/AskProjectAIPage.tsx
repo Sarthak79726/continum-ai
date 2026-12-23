@@ -63,6 +63,7 @@ export const AskProjectAIPage: React.FC = () => {
   const chatEndRef = useRef<HTMLDivElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const activeProjectRef = useRef<number | null>(selectedProjectId);
+  const inFlightRef = useRef<boolean>(false);
 
   useEffect(() => {
     activeProjectRef.current = selectedProjectId;
@@ -175,8 +176,10 @@ export const AskProjectAIPage: React.FC = () => {
   };
 
   const submitQuestion = async (qText: string, appendUserMessage = true) => {
-    if (!selectedProjectId || !qText.trim() || isAsking) return;
+    if (!selectedProjectId || !qText.trim() || isAsking || inFlightRef.current) return;
     const reqProjectId = selectedProjectId;
+    inFlightRef.current = true;
+    const tClientStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
     if (appendUserMessage) {
       const userMsg: ChatMessage = {
@@ -210,6 +213,17 @@ export const AskProjectAIPage: React.FC = () => {
       );
 
       if (activeProjectRef.current !== reqProjectId) return;
+      const clientDurationMs = Math.round(
+        (typeof performance !== 'undefined' ? performance.now() : Date.now()) - tClientStart
+      );
+      if (typeof console !== 'undefined' && console.info) {
+        console.info('[AskAI Client]', {
+          project_id: reqProjectId,
+          client_duration_ms: clientDurationMs,
+          llm_status: res.evidence_coverage?.llm_request_status,
+          stage_timings_ms: res.evidence_coverage?.stage_timings_ms,
+        });
+      }
 
       const aiMsg: ChatMessage = {
         id: (Date.now() + 1).toString(),
@@ -243,14 +257,17 @@ export const AskProjectAIPage: React.FC = () => {
         return;
       }
       if (activeProjectRef.current === reqProjectId) {
+        const clientDurationMs = Math.round(
+          (typeof performance !== 'undefined' ? performance.now() : Date.now()) - tClientStart
+        );
         const backendDetail = err?.response?.data?.detail;
         const status = err?.response?.status;
         let friendlyError = backendDetail;
         if (!friendlyError) {
           if (err?.code === 'ECONNABORTED' || err?.code === 'ETIMEDOUT') {
-            friendlyError = 'AI request timed out waiting for the backend/Gemini API. Please try again.';
+            friendlyError = `AI request timed out after ${Math.round(clientDurationMs / 1000)}s waiting for backend response. Please retry.`;
           } else if (status && [502, 503, 504].includes(status)) {
-            friendlyError = `Backend AI service temporarily returned HTTP ${status}. Please retry in a moment.`;
+            friendlyError = `Backend AI service returned HTTP ${status} after ${Math.round(clientDurationMs / 1000)}s. Please retry in a moment.`;
           } else if (!err?.response) {
             friendlyError = 'Network error reaching the AI backend. Please verify connection and retry.';
           } else {
@@ -260,6 +277,7 @@ export const AskProjectAIPage: React.FC = () => {
         setAskError(friendlyError);
       }
     } finally {
+      inFlightRef.current = false;
       if (activeProjectRef.current === reqProjectId) {
         setIsAsking(false);
       }

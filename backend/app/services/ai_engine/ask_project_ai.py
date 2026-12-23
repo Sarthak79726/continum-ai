@@ -113,10 +113,16 @@ def _extract_evidence_units(chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]
             # Do not index standalone bare markdown section headings with no factual body
             if re.match(r"^#{1,4}\s+[^\n]{2,80}$", blk) and len(blk.split()) <= 8:
                 continue
+            # Skip synthetic training-dataset array tuples / code constants inside source files
+            if blk.count('", "') >= 2 or blk.lstrip().startswith(('("', "('", "[('", '[("')):
+                continue
             sentences = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9])", blk)
             for s in sentences:
                 clean_s = s.strip()
                 if len(clean_s) < 12:
+                    continue
+                # Skip dangling mid-word sentence fragments from wrapped PDF/code chunks
+                if clean_s[0].islower() and not clean_s.startswith(("http", "api", "uvicorn", "fastapi", "python")):
                     continue
                 units.append({
                     "text": clean_s,
@@ -719,6 +725,7 @@ class AskProjectAIService:
         caller_role: Optional[str] = None,
         conversation_id: Optional[int] = None,
         user_id: Optional[int] = None,
+        auth_and_access_ms: float = 0.0,
     ) -> Dict[str, Any]:
         req_id = uuid.uuid4().hex[:10]
         t_start = time.perf_counter()
@@ -733,6 +740,7 @@ class AskProjectAIService:
         ]
 
         # 1. Resolve Scope cleanly (NEVER fix Whole Project to first employee!)
+        t_scope = time.perf_counter()
         target_emp, scope_err = self._resolve_target_employee(project_id, employee_id, raw_question, project, db)
         if scope_err is not None:
             return scope_err
@@ -753,14 +761,17 @@ class AskProjectAIService:
             cfiles = [f for c in emp_commits for f in (c.changed_files or []) if f]
             if cfiles:
                 contributor_files = list(dict.fromkeys(cfiles))[:30]
+        scope_ms = round((time.perf_counter() - t_scope) * 1000.0, 1)
 
         # 4. Hybrid Multi-Source Retrieval & Reranking
         retriever = ProjectRetriever(db, project_id)
         chunks = retriever.retrieve_relevant_chunks(
             query=retrieval_query,
-            top_k=10,
+            top_k=8,
             contributor_files=contributor_files,
         )
+        retrieval_timings = dict(getattr(retriever, "last_timings_ms", {}) or {})
+        t_ctx = time.perf_counter()
         intel = self._load_project_intelligence(project_id, db)
         structured_blocks, struct_cites = self._build_structured_context_summary(
             project_id=project_id,
@@ -769,6 +780,7 @@ class AskProjectAIService:
             intel=intel,
             db=db,
         )
+        context_assembly_ms = round((time.perf_counter() - t_ctx) * 1000.0, 1)
 
         citations: List[Dict[str, Any]] = []
         seen_cite_refs: Set[Tuple[str, str]] = set()
@@ -933,6 +945,7 @@ class AskProjectAIService:
             llm_error_code = getattr(ai_engine, "last_error_code", None)
             fallback_reason = getattr(ai_engine, "fallback_reason", None) or getattr(ai_engine, "last_error", None)
 
+        t_cite_start = time.perf_counter()
         if llm_answer:
             answer = llm_answer.strip()
             confidence = "HIGH" if prompt_chunks else "MEDIUM"
@@ -980,8 +993,27 @@ class AskProjectAIService:
                 for sc in struct_cites:
                     if target_emp is not None or any(i in intents for i in ("contributor", "api", "bugs_risks")):
                         _add_cite(sc)
+        citation_processing_ms = round((time.perf_counter() - t_cite_start) * 1000.0, 1)
+
+        gemini_api_ms = float(getattr(ai_engine, "last_api_request_ms", 0.0) or 0.0)
+        gemini_parse_ms = float(getattr(ai_engine, "last_parse_ms", 0.0) or 0.0)
+        gemini_discovery_ms = float(getattr(ai_engine, "last_discovery_ms", 0.0) or 0.0)
+        models_tried = list(getattr(ai_engine, "last_models_tried", []) or [])
 
         latency_ms = round((time.perf_counter() - t_start) * 1000, 1)
+        stage_timings = {
+            "auth_and_access_ms": round(auth_and_access_ms, 1),
+            "scope_and_history_ms": scope_ms,
+            "vector_search_ms": retrieval_timings.get("vector_search_ms", 0.0),
+            "db_retrieval_ms": retrieval_timings.get("db_query_ms", 0.0),
+            "lexical_rank_ms": retrieval_timings.get("lexical_rank_ms", 0.0),
+            "context_assembly_ms": context_assembly_ms,
+            "gemini_api_ms": round(gemini_api_ms, 1),
+            "gemini_discovery_ms": round(gemini_discovery_ms, 1),
+            "gemini_parse_ms": round(gemini_parse_ms, 1),
+            "citation_processing_ms": citation_processing_ms,
+            "total_service_ms": latency_ms,
+        }
         doc_ids = list(dict.fromkeys([c.get("document_id") for c in prompt_chunks if c.get("document_id") is not None]))
         src_types = sorted({("uploaded_doc" if c.get("is_uploaded") else "github_code") for c in prompt_chunks})
         sim_scores = [{"doc": c.get("document_name"), "page": c.get("page_number"), "score": c.get("score")} for c in prompt_chunks[:5]]
@@ -989,7 +1021,8 @@ class AskProjectAIService:
         diag_str = (
             f"req={req_id} | scope={scope_lbl} | intent={','.join(intents)} | "
             f"chunks={len(prompt_chunks)} | docs={doc_ids} | llm={provider_name}:{active_model}:{llm_status} | "
-            f"err={llm_error_code or 'none'} | latency={latency_ms}ms | cache=miss"
+            f"err={llm_error_code or 'none'} | vec={stage_timings['vector_search_ms']}ms | "
+            f"db={stage_timings['db_retrieval_ms']}ms | gem={stage_timings['gemini_api_ms']}ms | latency={latency_ms}ms"
         )
         logger.info("ask_ai %s", diag_str)
 
@@ -1016,7 +1049,9 @@ class AskProjectAIService:
                 "llm_config_source": config_source,
                 "llm_request_status": llm_status,
                 "llm_error_code": llm_error_code,
+                "models_tried": models_tried,
                 "inference_latency_ms": latency_ms,
+                "stage_timings_ms": stage_timings,
                 "fallback_reason": fallback_reason,
                 "cache_status": "miss",
             },
