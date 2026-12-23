@@ -40,7 +40,9 @@ def _is_low_signal_boilerplate_chunk(text: str) -> bool:
     txt = (text or "").strip()
     if not txt:
         return True
-    if txt.startswith("<div") and "img.shields.io" in txt and len(txt) < 900:
+    if txt.count("img.shields.io") >= 2 or ("<div align=" in txt and "[![" in txt):
+        return True
+    if txt.count("](#") >= 3:
         return True
     non_empty = [ln.strip() for ln in txt.splitlines() if ln.strip()]
     if non_empty and all(

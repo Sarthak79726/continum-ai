@@ -186,7 +186,7 @@ class GeminiProvider(BaseLLMProvider):
             return (5, is_preview, name)
 
         candidates.sort(key=_score)
-        return candidates[:4]
+        return candidates[:6]
 
     def synthesize_chat(
         self,
@@ -355,7 +355,7 @@ class GeminiProvider(BaseLLMProvider):
             primary_tried = list(self.last_models_tried)
             disc_ms_total = 0.0
             if (deadline - time.monotonic()) >= 3.0:
-                candidates = self._rank_fallback_models(primary_model)[:2]
+                candidates = self._rank_fallback_models(primary_model)[:4]
                 disc_ms_total = self.last_discovery_ms
                 for alt_model in candidates:
                     if (deadline - time.monotonic()) < 2.5:
@@ -384,12 +384,8 @@ class GeminiProvider(BaseLLMProvider):
                         self.last_models_tried = primary_tried
                         self.last_latency_ms = round((time.perf_counter() - t0) * 1000, 1)
                         return alt_reply
-                    # If account-wide quota/auth rejected even a distinct Flash model, stop failing fast cleanly
-                    if self.last_error_code in ("quota_exceeded", "invalid_api_key") or self.last_error_code not in (
-                        "model_unavailable",
-                        "provider_temporarily_unavailable",
-                        "request_timeout",
-                    ):
+                    # Stop immediately only on invalid credentials; per-model quota/404/timeout may still succeed on sibling Flash models
+                    if self.last_error_code == "invalid_api_key":
                         break
             tried_desc = ", ".join(
                 f"{t.get('model')}:{t.get('status')}/{t.get('code')}({t.get('ms')}ms)"
@@ -431,7 +427,7 @@ class GeminiProvider(BaseLLMProvider):
         )
         connected = bool(reply and self.last_call_status == "success")
         available_models: Optional[List[str]] = None
-        if not connected and self.last_error_code == "model_unavailable":
+        if not connected:
             available_models = self.list_available_models()[:15]
         return {
             "connected": connected,

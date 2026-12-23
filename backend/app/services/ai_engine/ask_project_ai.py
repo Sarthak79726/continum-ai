@@ -284,8 +284,11 @@ def _extract_evidence_units(chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]
     """
     units: List[Dict[str, Any]] = []
     for ch in chunks:
-        txt = str(ch.get("text") or "").strip()
-        if not txt:
+        raw_chunk_txt = str(ch.get("text") or "").strip()
+        # Strip embedded fenced diagram/code blocks & shield badge lines from extractive sentence units so fallback prose stays readable
+        txt = re.sub(r"```[\s\S]*?```", " ", raw_chunk_txt).strip()
+        txt = re.sub(r"```[\s\S]*$", " ", txt).strip()
+        if not txt or txt.count("img.shields.io") >= 2 or txt.count("](#") >= 3:
             continue
         doc_name = str(ch.get("document_name") or "Project Source")
         page_num = int(ch.get("page_number") or 1)
@@ -298,8 +301,8 @@ def _extract_evidence_units(chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]
         merged_blocks: List[str] = []
         buf = ""
         for ln in raw_lines:
-            # Skip pure Python triple-quote delimiter lines and pure import boilerplate
-            if ln in ('"""', "'''"):
+            # Skip pure Python triple-quote delimiter lines, markdown TOC anchor links, badges, and pure import boilerplate
+            if ln in ('"""', "'''") or ln.startswith(("<div", "[![")) or "](#" in ln:
                 continue
             if re.match(r"^(?:from\s+\S+\s+import|import\s+\S+)", ln):
                 continue
